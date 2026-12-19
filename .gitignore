@@ -1,0 +1,5 @@
+.superpowers/
+kora.exe
+*.exe
+*.obj
+*.o
