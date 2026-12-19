@@ -702,8 +702,8 @@ fn main() {
 		t.Errorf("expected >=4 RvalueSliceTemps entries, got %d", len(info.RvalueSliceTemps))
 	}
 	// Verify mut param recorded in FuncSig.
-	if sig := info.Funcs["bump"]; sig == nil || len(sig.ParamModes) != 1 || !sig.ParamModes[0] {
-		t.Errorf("expected bump ParamModes=[true], got %+v", sig)
+	if sig := info.Funcs["bump"]; sig == nil || len(sig.ParamModes) != 1 || sig.ParamModes[0] != ast.PassMut {
+		t.Errorf("expected bump ParamModes=[PassMut], got %+v", sig)
 	}
 	// Verify s1 init recorded in SliceAutoCoerce.
 	s1 := prog.Funcs[3].Body.Stmts[2].(*ast.LetStmt)
@@ -711,8 +711,7 @@ fn main() {
 		t.Errorf("expected s1 init to be marked in SliceAutoCoerce")
 	}
 
-	badSrc := `fn mut_param(mut x: i32) {}
-fn take_mut(mut xs: []i32) {}
+	badSrc := `fn take_mut(mut xs: []i32) {}
 fn make_arr() -> [i32; 2] { return [1, 2] }
 fn main() {
 	let imm = [1, 2, 3]
@@ -729,7 +728,7 @@ fn main() {
 }`
 	_, _, diags = checkSource(t, badSrc)
 	if !hasCode(diags, "E2008") {
-		t.Errorf("expected E2008 for mut-on-i32, slice rebind, imm->mut slice, .len assign:\n%s", diags.FormatHuman(badSrc))
+		t.Errorf("expected E2008 for slice rebind, imm->mut slice, .len assign:\n%s", diags.FormatHuman(badSrc))
 	}
 	if !hasCode(diags, "E2013") {
 		t.Errorf("expected E2013 for rvalue->mut slice:\n%s", diags.FormatHuman(badSrc))
@@ -1138,5 +1137,484 @@ fn main() {}`
 	_, _, badDiags := checkSource(t, badSrc)
 	if n := countCode(badDiags, "E2002"); n != 4 {
 		t.Errorf("expected 4 E2002 errors for reserved struct/enum names (int, byte, float), got %d:\n%s", n, badDiags.FormatHuman(badSrc))
+	}
+}
+
+// --- v0.3 tests: pass modes, exclusivity, moves, List, String, Arena ---
+
+func TestV03ReservedNamesAndUsesAlloc(t *testing.T) {
+	// v0.2 program must leave UsesAlloc == false.
+	v02Src := `struct Vec2 { x: float, y: float }
+fn add(a: Vec2, b: Vec2) -> float { return a.x + b.y }
+fn main() {
+	let v = Vec2 { x: 1.0, y: 2.0 }
+	println(add(v, v))
+}`
+	_, v02Info, v02Diags := checkSource(t, v02Src)
+	if v02Diags.HasErrors() {
+		t.Fatalf("unexpected v0.2 errors:\n%s", v02Diags.FormatHuman(v02Src))
+	}
+	if v02Info.UsesAlloc {
+		t.Errorf("expected UsesAlloc=false on v0.2 program")
+	}
+
+	// Each v0.3 type/expr must set UsesAlloc == true.
+	allocCases := []string{
+		`struct Holder { items: List<int> } fn main() {}`,
+		`fn f(s: String) {} fn main() {}`,
+		`fn f() -> Arena { return Arena(64) } fn main() {}`,
+		`fn main() { let xs = List<int>() }`,
+		`fn main() { let s = String() }`,
+		`fn main() { let s = to_string("hi") }`,
+		`fn main() { let mut p = Arena(64); arena p {} }`,
+	}
+	for i, src := range allocCases {
+		_, info, diags := checkSource(t, src)
+		if diags.HasErrors() {
+			t.Errorf("case %d unexpected errors:\n%s", i, diags.FormatHuman(src))
+		}
+		if !info.UsesAlloc {
+			t.Errorf("case %d expected UsesAlloc=true for %q", i, src)
+		}
+	}
+
+	// Reserved type names: List, String, Arena.
+	badTypes := `struct List { x: int }
+struct String { x: int }
+enum Arena { A }
+fn main() {}`
+	_, _, typeDiags := checkSource(t, badTypes)
+	if n := countCode(typeDiags, "E2002"); n != 3 {
+		t.Errorf("expected 3 E2002 errors for reserved type names, got %d:\n%s", n, typeDiags.FormatHuman(badTypes))
+	}
+
+	// Reserved func names.
+	badFuncs := `fn push() {}
+fn pop() {}
+fn clear() {}
+fn to_string() {}
+fn push_str() {}
+fn clear_str() {}
+fn arena_reset() {}
+fn arena_used() {}
+fn arena_cap() {}
+fn List() {}
+fn String() {}
+fn Arena() {}
+fn main() {}`
+	_, _, fnDiags := checkSource(t, badFuncs)
+	if n := countCode(fnDiags, "E2002"); n != 12 {
+		t.Errorf("expected 12 E2002 errors for reserved func names, got %d:\n%s", n, fnDiags.FormatHuman(badFuncs))
+	}
+}
+
+func TestV03RecursiveListAndListElementRules(t *testing.T) {
+	okSrc := `struct Node {
+	val: int
+	kids: List<Node>
+}
+fn main() {
+	let mut root = Node { val: 1, kids: List<Node>() }
+	let child = Node { val: 2, kids: List<Node>() }
+	push(root.kids, child)
+	println(root.kids.len)
+}`
+	_, info, diags := checkSource(t, okSrc)
+	if diags.HasErrors() {
+		t.Fatalf("expected recursive List<Node> to pass, got:\n%s", diags.FormatHuman(okSrc))
+	}
+	if !info.UsesAlloc {
+		t.Errorf("expected UsesAlloc=true")
+	}
+
+	badSrc := `fn main() {
+	let a = List<void>()
+	let b = List<[]int>()
+}`
+	_, _, badDiags := checkSource(t, badSrc)
+	if !hasCode(badDiags, "E2003") {
+		t.Errorf("expected E2003 for List<void>, got:\n%s", badDiags.FormatHuman(badSrc))
+	}
+	if !hasCode(badDiags, "E2013") {
+		t.Errorf("expected E2013 for List<[]int>, got:\n%s", badDiags.FormatHuman(badSrc))
+	}
+}
+
+func TestV03PassModesMutOnCopyAndBorrowedParamMoves(t *testing.T) {
+	okSrc := `struct MotorCmd { torque: float }
+fn bump(mut x: int) { x = x + 1 }
+fn scale(mut cmd: MotorCmd, k: float) { cmd.torque = cmd.torque * k }
+fn take_copy(take n: int) -> int { return n + 1 }
+fn take_owned(take xs: List<int>) -> int { return xs.len }
+fn add_lens(a: List<int>, b: List<int>) -> int { return a.len + b.len }
+fn main() {
+	let mut n = 10
+	bump(n)
+	let mut m = MotorCmd { torque: 2.0 }
+	scale(m, 3.0)
+	let _k = take_copy(n)
+	let _k2 = take_copy(n)
+	let xs = List<int>()
+	let _l = add_lens(xs, xs)
+	let _z = take_owned(xs)
+}`
+	_, info, diags := checkSource(t, okSrc)
+	if diags.HasErrors() {
+		t.Fatalf("expected valid pass-modes program to pass, got:\n%s", diags.FormatHuman(okSrc))
+	}
+	if info.Funcs["bump"].ParamModes[0] != ast.PassMut {
+		t.Errorf("expected bump mode PassMut")
+	}
+	if info.Funcs["take_owned"].ParamModes[0] != ast.PassTake {
+		t.Errorf("expected take_owned mode PassTake")
+	}
+	if info.Funcs["add_lens"].ParamModes[0] != ast.PassRead || info.Funcs["add_lens"].ParamModes[1] != ast.PassRead {
+		t.Errorf("expected add_lens modes [PassRead, PassRead]")
+	}
+
+	// Reject moving/returning/passing-to-take on read/mut owning params,
+	// and reject passing immutable var as mut, and reject projections on take.
+	badSrc := `struct Holder { items: List<int> }
+fn consume(take xs: List<int>) {}
+fn bad_move_read(xs: List<int>) { let y = xs }
+fn bad_ret_read(xs: List<int>) -> List<int> { return xs }
+fn bad_take_mut(mut xs: List<int>) { consume(xs) }
+fn bad_match_read(r: Result<String, str>) {
+	match r {
+		Ok(s) => println(s)
+		Err(e) => println(e)
+	}
+}
+fn bump(mut x: int) { x = x + 1 }
+fn main() {
+	let imm = 5
+	bump(imm)
+	let h = Holder { items: List<int>() }
+	consume(h.items)
+	let mut grid = List<List<int>>()
+	push(grid, List<int>())
+	consume(grid[0])
+}`
+	_, _, badDiags := checkSource(t, badSrc)
+	if n := countCode(badDiags, "E2017"); n < 6 {
+		t.Errorf("expected >=6 E2017 errors (read/mut moves, match payload out of read param, field/index take projections), got %d:\n%s", n, badDiags.FormatHuman(badSrc))
+	}
+	if !hasCode(badDiags, "E2008") {
+		t.Errorf("expected E2008 for immutable arg passed to mut:\n%s", badDiags.FormatHuman(badSrc))
+	}
+}
+
+func TestV03LawOfExclusivity(t *testing.T) {
+	okSrc := `fn read_two(xs: List<int>, ys: []int) {}
+fn main() {
+	let xs = List<int>()
+	read_two(xs, xs[..])
+}`
+	_, _, okDiags := checkSource(t, okSrc)
+	if okDiags.HasErrors() {
+		t.Fatalf("expected multiple read borrows of same root to pass, got:\n%s", okDiags.FormatHuman(okSrc))
+	}
+
+	badSrc := `struct Pair { a: int, b: int }
+fn swap_int(mut x: int, mut y: int) {
+	let tmp = x
+	x = y
+	y = tmp
+}
+fn mut_and_slice(mut xs: List<int>, ys: []int) {}
+fn take_and_read(take s: String, r: String) {}
+fn main() {
+	let mut a = 1
+	swap_int(a, a)
+	let mut p = Pair { a: 1, b: 2 }
+	swap_int(p.a, p.b)
+	let mut s = to_string("hi")
+	push_str(s, s)
+	let mut xs = List<int>()
+	mut_and_slice(xs, xs[..])
+	let t = to_string("yo")
+	take_and_read(t, t)
+	push(xs, xs[0])
+}`
+	_, _, diags := checkSource(t, badSrc)
+	if n := countCode(diags, "E2018"); n != 6 {
+		t.Errorf("expected 6 E2018 exclusivity errors, got %d:\n%s", n, diags.FormatHuman(badSrc))
+	}
+}
+
+func TestV03MovesConditionalLoopAndOverwrite(t *testing.T) {
+	okSrc := `fn consume(take s: String) {}
+fn transform(take s: String) -> String {
+	let mut out = s
+	push_str(out, "!")
+	return out
+}
+fn make_new(s: String) -> String {
+	return to_string(s)
+}
+fn test_if_diverge(flag: bool) -> String {
+	let s = to_string("hi")
+	if flag {
+		return s
+	}
+	return s
+}
+fn main() {
+	// Overwrite while target is still live.
+	let mut a = to_string("hello")
+	a = transform(a)
+	a = make_new(a)
+	println(a)
+
+	// Reassign after move.
+	consume(a)
+	a = to_string("reborn")
+	println(a)
+
+	// Reassign every loop iteration.
+	let mut loop_s = to_string("x")
+	for i in 0..3 {
+		loop_s = transform(loop_s)
+	}
+	println(loop_s)
+
+	// Immutable conditional move allowed when not used after merge.
+	let imm = to_string("once")
+	if true {
+		consume(imm)
+	}
+
+	// Move before break is valid if not used after loop.
+	let brk = to_string("bye")
+	while true {
+		consume(brk)
+		break
+	}
+}`
+	_, _, diags := checkSource(t, okSrc)
+	if diags.HasErrors() {
+		t.Fatalf("expected valid move/overwrite program to pass, got:\n%s", diags.FormatHuman(okSrc))
+	}
+
+	badSrc := `fn consume(take s: String) {}
+fn main() {
+	// Simple use-after-move.
+	let a = to_string("a")
+	let b = a
+	println(a)
+
+	// Conditional move then use after merge.
+	let c = to_string("c")
+	if true {
+		consume(c)
+	}
+	println(c)
+
+	// Move inside loop without reassign.
+	let d = to_string("d")
+	for i in 0..3 {
+		consume(d)
+	}
+
+	// Move before continue without reassign.
+	let mut e = to_string("e")
+	for i in 0..3 {
+		consume(e)
+		if i == 0 {
+			continue
+		}
+		e = to_string("e2")
+	}
+
+	// ArrayRepeatLit of owning type with N > 1.
+	let s = to_string("dup")
+	let arr = [s; 4]
+
+	// Partial move out of List.
+	let mut xs = List<String>()
+	push(xs, to_string("one"))
+	let first = xs[0]
+
+	// Use after move out of break.
+	let g = to_string("g")
+	while true {
+		consume(g)
+		break
+	}
+	println(g)
+}`
+	_, _, badDiags := checkSource(t, badSrc)
+	if n := countCode(badDiags, "E2017"); n < 7 {
+		t.Errorf("expected >=7 E2017 move errors, got %d:\n%s", n, badDiags.FormatHuman(badSrc))
+	}
+}
+
+func TestV03MatchOwningPayloadMove(t *testing.T) {
+	okSrc := `fn consume(take s: String) {}
+fn main() {
+	let mut xs = List<String>()
+	push(xs, to_string("a"))
+	let r: Result<String, str> = pop(xs)
+	match r {
+		Ok(s) => consume(s)
+		Err(e) => println(e)
+	}
+}`
+	_, _, diags := checkSource(t, okSrc)
+	if diags.HasErrors() {
+		t.Fatalf("expected valid owning match to pass, got:\n%s", diags.FormatHuman(okSrc))
+	}
+
+	badSrc := `struct Wrap { res: Result<String, str> }
+fn main() {
+	let mut xs = List<String>()
+	push(xs, to_string("a"))
+	let r: Result<String, str> = pop(xs)
+	match r {
+		Ok(s) => println(s)
+		Err(e) => println(e)
+	}
+	let _use_after = r
+
+	let w = Wrap { res: Ok(to_string("b")) }
+	match w.res {
+		Ok(s) => println(s)
+		Err(e) => println(e)
+	}
+}`
+	_, _, badDiags := checkSource(t, badSrc)
+	if n := countCode(badDiags, "E2017"); n < 2 {
+		t.Errorf("expected >=2 E2017 errors (use after owning match, projection match), got %d:\n%s", n, badDiags.FormatHuman(badSrc))
+	}
+}
+
+func TestV03ListStringArenaBuiltinsAndAutoBorrow(t *testing.T) {
+	okSrc := `fn read_str(s: str) -> int { return 1 }
+fn sum_slice(xs: []int) -> int {
+	let mut acc = 0
+	for i in 0..xs.len {
+		acc = acc + xs[i]
+	}
+	return acc
+}
+fn main() {
+	let mut s = String()
+	push_str(s, "hello")
+	let t = to_string(" world")
+	push_str(s, t)
+	println(s)
+	print(s)
+	let _n = read_str(s)
+	let _eq = s == t
+	let _ne = s != t
+	let _slen = s.len
+	clear_str(s)
+
+	let mut xs = List<int>()
+	push(xs, 10)
+	push(xs, 20)
+	xs[0] = 30
+	let _sl: []int = xs
+	let _s2 = sum_slice(xs)
+	let _s3 = sum_slice(xs[..])
+	let _s4 = sum_slice(xs[0..1])
+	let _popped = pop(xs)
+	clear(xs)
+
+	let mut names = List<String>()
+	push(names, to_string("kora"))
+	println(names[0])
+	push_str(names[0], "!")
+	let _nl = names[0].len
+	names[0] = to_string("updated")
+}`
+	_, info, diags := checkSource(t, okSrc)
+	if diags.HasErrors() {
+		t.Fatalf("expected valid List/String program to pass, got:\n%s", diags.FormatHuman(okSrc))
+	}
+	if len(info.StringAutoBorrow) < 5 {
+		t.Errorf("expected >=5 StringAutoBorrow entries (push_str, println, print, read_str, names[0]), got %d", len(info.StringAutoBorrow))
+	}
+	if len(info.SliceAutoCoerce) < 2 {
+		t.Errorf("expected >=2 SliceAutoCoerce entries for List->[]int, got %d", len(info.SliceAutoCoerce))
+	}
+
+	// String -> str auto-borrow is call-argument-only.
+	badSrc := `struct S { view: str }
+fn bad_ret(s: String) -> str { return s }
+fn main() {
+	let owned = to_string("hi")
+	let v: str = owned
+	let st = S { view: owned }
+}`
+	_, _, badDiags := checkSource(t, badSrc)
+	if n := countCode(badDiags, "E2004"); n != 3 {
+		t.Errorf("expected 3 E2004 errors for non-call-arg String->str, got %d:\n%s", n, badDiags.FormatHuman(badSrc))
+	}
+}
+
+func TestV03ArenaOriginsEscapeAndActivePoolProtection(t *testing.T) {
+	okSrc := `fn main() {
+	let mut pool = Arena(4096)
+	let mut pool2 = Arena(1024)
+	let heap_list = List<int>()
+	let mut heap_str = to_string("outer")
+	arena pool {
+		let xs = List<int>()
+		let s = String()
+		let t = to_string("in-arena")
+		push_str(heap_str, t)
+		let _u = arena_used(pool)
+		let _c = arena_cap(pool)
+		arena pool2 {
+			let inner = List<String>()
+			let is = to_string("nested")
+			println(is)
+		}
+	}
+	arena_reset(pool)
+	println(heap_list.len)
+}`
+	_, info, diags := checkSource(t, okSrc)
+	if diags.HasErrors() {
+		t.Fatalf("expected valid arena program to pass, got:\n%s", diags.FormatHuman(okSrc))
+	}
+	if len(info.ArenaOrigins) != 5 {
+		t.Errorf("expected 5 ArenaOrigins entries (xs, s, t, inner, is), got %d", len(info.ArenaOrigins))
+	}
+
+	badSrc := `fn take_arena(take a: Arena) {}
+fn mut_arena(mut a: Arena) {}
+fn bad_escape_ret() -> List<int> {
+	let mut pool = Arena(1024)
+	arena pool {
+		let xs = List<int>()
+		return xs
+	}
+	return List<int>()
+}
+fn main() {
+	let imm_pool = Arena(512)
+	arena imm_pool {}
+
+	let mut pool = Arena(1024)
+	let mut outer_list = List<String>()
+	let mut outer_str = String()
+	arena pool {
+		let inner = to_string("escape")
+		outer_str = inner
+		push(outer_list, to_string("escape2"))
+		arena_reset(pool)
+		mut_arena(pool)
+		arena pool {}
+		take_arena(pool)
+	}
+}`
+	_, _, badDiags := checkSource(t, badSrc)
+	if !hasCode(badDiags, "E2008") {
+		t.Errorf("expected E2008 for immutable arena pool:\n%s", badDiags.FormatHuman(badSrc))
+	}
+	if n := countCode(badDiags, "E2019"); n < 6 {
+		t.Errorf("expected >=6 E2019 arena safety errors, got %d:\n%s", n, badDiags.FormatHuman(badSrc))
 	}
 }

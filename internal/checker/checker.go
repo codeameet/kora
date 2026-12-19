@@ -1,5 +1,6 @@
 // Package checker performs semantic analysis, bidirectional type checking,
-// slice safety validation, and match exhaustiveness checking for Kora v0.2.
+// slice safety validation, match exhaustiveness checking, pass-mode &
+// exclusivity checks, move tracking, and arena escape analysis for Kora v0.3.
 package checker
 
 import (
@@ -21,12 +22,12 @@ type ParamInfo struct {
 }
 
 // FuncSig describes a resolved top-level function signature.
-// Params and ParamModes have identical lengths; ParamModes[i] is true when
-// parameter i is declared with `mut`.
+// Params and ParamModes have identical lengths; ParamModes[i] records the
+// parameter passing mode (PassRead, PassMut, or PassTake).
 type FuncSig struct {
 	Name       string
 	Params     []*types.Type
-	ParamModes []bool
+	ParamModes []ast.PassMode
 	Return     *types.Type
 	Span       diag.Span
 }
@@ -41,36 +42,71 @@ type Info struct {
 	Funcs            map[string]*FuncSig
 	SliceAutoCoerce  map[ast.Expr]bool
 	RvalueSliceTemps map[ast.Expr]*types.Type
+	StringAutoBorrow map[ast.Expr]bool
+	ArenaOrigins     map[ast.Expr]*ast.ArenaStmt
 	MatchArmValues   map[*ast.MatchExpr]bool
+	UsesAlloc        bool
 }
 
 type binding struct {
-	name    string
-	typ     *types.Type
-	mutable bool
-	node    ast.Node
-	span    diag.Span
+	name       string
+	typ        *types.Type
+	mutable    bool
+	isParam    bool
+	paramMode  ast.PassMode
+	node       ast.Node
+	span       diag.Span
+	moved      bool
+	movedAt    diag.Span
+	arenaDepth int
+}
+
+func (b *binding) isBorrowedParam() bool {
+	return b != nil && b.isParam && b.paramMode != ast.PassTake
 }
 
 type scope struct {
 	parent *scope
-	vars   map[string]binding
+	vars   map[string]*binding
 }
 
 func newScope(parent *scope) *scope {
 	return &scope{
 		parent: parent,
-		vars:   make(map[string]binding),
+		vars:   make(map[string]*binding),
 	}
 }
 
-func (s *scope) lookup(name string) (binding, bool) {
+func (s *scope) lookup(name string) (*binding, bool) {
 	for cur := s; cur != nil; cur = cur.parent {
 		if b, ok := cur.vars[name]; ok {
 			return b, true
 		}
 	}
-	return binding{}, false
+	return nil, false
+}
+
+type moveEntry struct {
+	moved   bool
+	movedAt diag.Span
+}
+
+type activeArena struct {
+	poolBinding *binding
+	stmt        *ast.ArenaStmt
+	depth       int
+}
+
+type loopState struct {
+	entryMoved map[*binding]moveEntry
+	contMoved  map[*binding]moveEntry
+	breakMoved map[*binding]moveEntry
+}
+
+type callArgAccess struct {
+	arg  ast.Expr
+	mode ast.PassMode
+	root *binding
 }
 
 type funcEntry struct {
@@ -84,11 +120,14 @@ type flowResult struct {
 }
 
 type checker struct {
-	diags     *diag.Bag
-	info      *Info
-	scope     *scope
-	curFunc   *FuncSig
-	loopDepth int
+	diags      *diag.Bag
+	info       *Info
+	scope      *scope
+	curFunc    *FuncSig
+	loopDepth  int
+	loopStack  []*loopState
+	arenaStack []activeArena
+	arenaDepth map[ast.Expr]int
 }
 
 // Check type-checks prog using a three-pass semantic check (type declarations,
@@ -101,14 +140,17 @@ func Check(prog *ast.Program, diags *diag.Bag) *Info {
 		Funcs:            make(map[string]*FuncSig),
 		SliceAutoCoerce:  make(map[ast.Expr]bool),
 		RvalueSliceTemps: make(map[ast.Expr]*types.Type),
+		StringAutoBorrow: make(map[ast.Expr]bool),
+		ArenaOrigins:     make(map[ast.Expr]*ast.ArenaStmt),
 		MatchArmValues:   make(map[*ast.MatchExpr]bool),
 	}
 	if prog == nil {
 		return info
 	}
 	c := &checker{
-		diags: diags,
-		info:  info,
+		diags:      diags,
+		info:       info,
+		arenaDepth: make(map[ast.Expr]int),
 	}
 
 	// Pass 1: collect and validate struct/enum declarations and check cycles.
@@ -138,7 +180,8 @@ func isReservedTypeName(name string) bool {
 		"u8", "u16", "u32", "u64", "byte",
 		"f32", "f64", "float",
 		"bool", "str", "void", "never",
-		"Result", "Ok", "Err":
+		"Result", "Ok", "Err",
+		"List", "String", "Arena":
 		return true
 	default:
 		return false
@@ -147,11 +190,135 @@ func isReservedTypeName(name string) bool {
 
 func isReservedFuncName(name string) bool {
 	switch name {
-	case "print", "println", "Ok", "Err", "Result":
+	case "print", "println", "Ok", "Err", "Result",
+		"List", "String", "Arena",
+		"push", "pop", "clear",
+		"to_string", "push_str", "clear_str",
+		"arena_reset", "arena_used", "arena_cap":
 		return true
 	default:
 		return false
 	}
+}
+
+func (c *checker) markAllocIfNeeded(t *types.Type) {
+	if t != nil && c.info.Registry.UsesAllocType(t) {
+		c.info.UsesAlloc = true
+	}
+}
+
+func (c *checker) isActiveArenaPool(b *binding) bool {
+	if b == nil {
+		return false
+	}
+	for _, a := range c.arenaStack {
+		if a.poolBinding == b {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *checker) currentArenaDepth() int {
+	return len(c.arenaStack)
+}
+
+func (c *checker) setExprArenaDepth(expr ast.Expr, depth int) {
+	if expr != nil && depth > 0 {
+		c.arenaDepth[expr] = depth
+	}
+}
+
+func (c *checker) exprArenaDepth(expr ast.Expr) int {
+	if expr == nil {
+		return 0
+	}
+	if d, ok := c.arenaDepth[expr]; ok {
+		return d
+	}
+	switch e := expr.(type) {
+	case *ast.IdentExpr:
+		if b, ok := c.scope.lookup(e.Name); ok && c.info.Registry.IsOwning(b.typ) {
+			return b.arenaDepth
+		}
+	case *ast.FieldExpr:
+		if !c.isEnumUnitOrPayloadRef(e) {
+			return c.exprArenaDepth(e.Object)
+		}
+	case *ast.IndexExpr:
+		return c.exprArenaDepth(e.Object)
+	case *ast.TryExpr:
+		return c.exprArenaDepth(e.Value)
+	}
+	return 0
+}
+
+func (c *checker) snapshotMoved() map[*binding]moveEntry {
+	snap := make(map[*binding]moveEntry)
+	for cur := c.scope; cur != nil; cur = cur.parent {
+		for _, b := range cur.vars {
+			snap[b] = moveEntry{moved: b.moved, movedAt: b.movedAt}
+		}
+	}
+	return snap
+}
+
+func (c *checker) restoreMoved(snap map[*binding]moveEntry) {
+	for b, st := range snap {
+		b.moved = st.moved
+		b.movedAt = st.movedAt
+	}
+}
+
+func (c *checker) applyMoved(snap map[*binding]moveEntry) {
+	c.restoreMoved(snap)
+}
+
+func copyMoved(snap map[*binding]moveEntry) map[*binding]moveEntry {
+	out := make(map[*binding]moveEntry, len(snap))
+	for k, v := range snap {
+		out[k] = v
+	}
+	return out
+}
+
+func mergeMovedInto(dst, src map[*binding]moveEntry) {
+	for b, st := range src {
+		if !st.moved {
+			continue
+		}
+		if cur, ok := dst[b]; !ok || !cur.moved {
+			dst[b] = st
+		}
+	}
+}
+
+func mergeExistingMovedInto(dst, src, tracked map[*binding]moveEntry) {
+	for b := range tracked {
+		st := src[b]
+		if !st.moved {
+			continue
+		}
+		if cur, ok := dst[b]; !ok || !cur.moved {
+			dst[b] = st
+		}
+	}
+}
+
+func isPlaceProjection(expr ast.Expr) bool {
+	switch expr.(type) {
+	case *ast.FieldExpr, *ast.IndexExpr:
+		return true
+	default:
+		return false
+	}
+}
+
+func conflictMode(a, b ast.PassMode) string {
+	if a == ast.PassTake || b == ast.PassTake {
+		return "take"
+	}
+	return "mut"
 }
 
 func isPrintBuiltin(name string) bool {
@@ -349,6 +516,7 @@ func (c *checker) resolveType(te ast.TypeExpr, fallback diag.Span) *types.Type {
 	switch t := te.(type) {
 	case *ast.NamedType:
 		if pt, ok := types.LookupPrimitive(t.Name); ok {
+			c.markAllocIfNeeded(pt)
 			return pt
 		}
 		if _, ok := c.info.Registry.LookupStruct(t.Name); ok {
@@ -361,7 +529,7 @@ func (c *checker) resolveType(te ast.TypeExpr, fallback diag.Span) *types.Type {
 			t.Span,
 			"E2003",
 			fmt.Sprintf("unknown type '%s'", t.Name),
-			"use a primitive type (i8..i64, u8..u64, f32, f64, bool, str), Result<T, E>, or a declared struct/enum",
+			"use a primitive type (i8..i64, u8..u64, f32, f64, bool, str, String, Arena), List<T>, Result<T, E>, or a declared struct/enum",
 		)
 		return types.TypeUnknown
 
@@ -439,6 +607,32 @@ func (c *checker) resolveType(te ast.TypeExpr, fallback diag.Span) *types.Type {
 		}
 		return types.NewResult(okT, errT)
 
+	case *ast.ListType:
+		c.info.UsesAlloc = true
+		elem := c.resolveType(t.Elem, t.Span)
+		if elem.Kind == types.Void {
+			c.error(
+				t.Span,
+				"E2003",
+				"List element type cannot be 'void'",
+				"use a concrete value type as the List element",
+			)
+			return types.TypeUnknown
+		}
+		if elem.Kind != types.Unknown && c.info.Registry.TypeContainsSlice(elem) {
+			c.error(
+				t.Span,
+				"E2013",
+				fmt.Sprintf("List cannot contain slice type '%s'", elem.String()),
+				"use an owning type or fixed-size array '[T; N]' inside List<T>",
+			)
+			return types.TypeUnknown
+		}
+		if elem.Kind == types.Unknown {
+			return types.TypeUnknown
+		}
+		return types.NewList(elem)
+
 	default:
 		_ = fallback
 		return types.TypeUnknown
@@ -487,7 +681,7 @@ func (c *checker) collectFuncs(prog *ast.Program) []funcEntry {
 		}
 
 		paramTypes := make([]*types.Type, len(fn.Params))
-		paramModes := make([]bool, len(fn.Params))
+		paramModes := make([]ast.PassMode, len(fn.Params))
 		for i := range fn.Params {
 			p := &fn.Params[i]
 			pt := c.resolveType(p.Type, p.Span)
@@ -500,16 +694,13 @@ func (c *checker) collectFuncs(prog *ast.Program) []funcEntry {
 				)
 				pt = types.TypeUnknown
 			}
-			if p.Mutable && pt.Kind != types.Unknown && pt.Kind != types.Slice {
-				c.error(
-					p.Span,
-					"E2008",
-					fmt.Sprintf("'mut' on parameter '%s' is only allowed for slice types '[]T' in v0.2, got '%s'", p.Name, pt.String()),
-					"remove 'mut' or copy the parameter to a 'let mut' local variable",
-				)
+			c.markAllocIfNeeded(pt)
+			mode := p.Mode
+			if p.Mutable && mode == ast.PassRead {
+				mode = ast.PassMut
 			}
 			paramTypes[i] = pt
-			paramModes[i] = p.Mutable
+			paramModes[i] = mode
 			c.info.VarTypes[p] = pt
 		}
 
@@ -525,6 +716,7 @@ func (c *checker) collectFuncs(prog *ast.Program) []funcEntry {
 				)
 				retType = types.TypeUnknown
 			}
+			c.markAllocIfNeeded(retType)
 		}
 
 		sig := &FuncSig{
@@ -579,9 +771,13 @@ func (c *checker) checkFunc(fn *ast.FuncDecl, sig *FuncSig) {
 	prevFunc := c.curFunc
 	prevScope := c.scope
 	prevLoop := c.loopDepth
+	prevLoopStack := c.loopStack
+	prevArenaStack := c.arenaStack
 
 	c.curFunc = sig
 	c.loopDepth = 0
+	c.loopStack = nil
+	c.arenaStack = nil
 	fnScope := newScope(nil)
 	c.scope = fnScope
 
@@ -596,12 +792,15 @@ func (c *checker) checkFunc(fn *ast.FuncDecl, sig *FuncSig) {
 			)
 			continue
 		}
-		fnScope.vars[p.Name] = binding{
-			name:    p.Name,
-			typ:     sig.Params[i],
-			mutable: p.Mutable && sig.Params[i].Kind == types.Slice,
-			node:    p,
-			span:    p.Span,
+		mode := sig.ParamModes[i]
+		fnScope.vars[p.Name] = &binding{
+			name:      p.Name,
+			typ:       sig.Params[i],
+			mutable:   mode == ast.PassMut,
+			isParam:   true,
+			paramMode: mode,
+			node:      p,
+			span:      p.Span,
 		}
 	}
 
@@ -622,6 +821,8 @@ func (c *checker) checkFunc(fn *ast.FuncDecl, sig *FuncSig) {
 	c.curFunc = prevFunc
 	c.scope = prevScope
 	c.loopDepth = prevLoop
+	c.loopStack = prevLoopStack
+	c.arenaStack = prevArenaStack
 }
 
 func (c *checker) checkBlockFlow(block *ast.BlockStmt) flowResult {
@@ -676,11 +877,12 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 
 		initType, initFlow := c.checkValueExprFlow(s.Init, expected)
 		varType := types.TypeUnknown
+		movedInit := false
 
 		if s.Type != nil {
 			varType = annotType
 			if varType.Kind != types.Unknown && initType.Kind != types.Unknown && initType.Kind != types.Never {
-				if varType.Kind == types.Slice && initType.Kind == types.Array && varType.Elem.Equal(initType.Elem) {
+				if varType.Kind == types.Slice && (initType.Kind == types.Array || initType.Kind == types.List) && varType.Elem.Equal(initType.Elem) {
 					c.info.SliceAutoCoerce[s.Init] = true
 					c.checkSliceSource(s.Init, s.Mutable, s.Span)
 				} else if varType.Kind == types.Slice && initType.Kind == types.Slice && varType.Elem.Equal(initType.Elem) {
@@ -692,6 +894,9 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 						fmt.Sprintf("cannot initialize variable '%s' of type '%s' with '%s'", s.Name, varType.String(), initType.String()),
 						expectedMismatchSuggestion(varType, initType),
 					)
+				} else {
+					c.moveValue(s.Init, initType)
+					movedInit = true
 				}
 			}
 		} else {
@@ -706,9 +911,14 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 				varType = initType
 				if varType.Kind == types.Slice {
 					c.checkSliceSource(s.Init, s.Mutable, s.Span)
+				} else if varType.Kind != types.Unknown && varType.Kind != types.Never {
+					c.moveValue(s.Init, initType)
+					movedInit = true
 				}
 			}
 		}
+		_ = movedInit
+		c.markAllocIfNeeded(varType)
 
 		if _, dup := c.scope.vars[s.Name]; dup {
 			c.error(
@@ -718,31 +928,61 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 				fmt.Sprintf("choose a different name or shadow '%s' in an inner block", s.Name),
 			)
 		}
-		c.scope.vars[s.Name] = binding{
-			name:    s.Name,
-			typ:     varType,
-			mutable: s.Mutable,
-			node:    s,
-			span:    s.Span,
+		arenaDepth := 0
+		if c.info.Registry.IsOwning(varType) {
+			arenaDepth = c.currentArenaDepth()
+			// An Arena created inside an arena block owns its own buffer (not bump-allocated).
+			if varType.Kind == types.Arena && c.exprArenaDepth(s.Init) == 0 {
+				arenaDepth = 0
+			}
+		}
+		c.scope.vars[s.Name] = &binding{
+			name:       s.Name,
+			typ:        varType,
+			mutable:    s.Mutable,
+			node:       s,
+			span:       s.Span,
+			arenaDepth: arenaDepth,
 		}
 		c.info.VarTypes[s] = varType
 		return initFlow
 
 	case *ast.AssignStmt:
 		root, targetType, ok := c.checkAssignTarget(s.Target, s.Span)
-		_ = root
 		var expected *types.Type
 		if targetType.Kind != types.Unknown {
 			expected = targetType
 		}
 		valType, valFlow := c.checkValueExprFlow(s.Value, expected)
-		if ok && targetType.Kind != types.Unknown && valType.Kind != types.Unknown && valType.Kind != types.Never && !targetType.Equal(valType) {
-			c.error(
-				s.Span,
-				"E2004",
-				fmt.Sprintf("cannot assign '%s' value to target of type '%s'", valType.String(), targetType.String()),
-				expectedMismatchSuggestion(targetType, valType),
-			)
+		if ok && targetType.Kind != types.Unknown && valType.Kind != types.Unknown && valType.Kind != types.Never {
+			if !targetType.Equal(valType) {
+				c.error(
+					s.Span,
+					"E2004",
+					fmt.Sprintf("cannot assign '%s' value to target of type '%s'", valType.String(), targetType.String()),
+					expectedMismatchSuggestion(targetType, valType),
+				)
+			} else {
+				if root != nil && c.info.Registry.IsOwning(valType) {
+					valDepth := c.exprArenaDepth(s.Value)
+					if valDepth > root.arenaDepth {
+						c.error(
+							s.Span,
+							"E2019",
+							fmt.Sprintf("arena-allocated value cannot escape into outer variable '%s'", root.name),
+							"keep arena-allocated values within the enclosing 'arena' block",
+						)
+					}
+				}
+				c.moveValue(s.Value, valType)
+			}
+		}
+		// Overwrite order: value was evaluated while target was still live.
+		// If assigning to a bare variable identifier, it is now re-initialized.
+		if ident, isIdent := s.Target.(*ast.IdentExpr); isIdent && ok && root != nil {
+			_ = ident
+			root.moved = false
+			root.movedAt = diag.Span{}
 		}
 		return valFlow
 
@@ -756,17 +996,46 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 				"use a boolean expression or comparison",
 			)
 		}
+		base := c.snapshotMoved()
 		thenRes := c.checkBlockFlow(s.Then)
+		thenMoved := c.snapshotMoved()
+
+		c.restoreMoved(base)
 		var elseRes flowResult
+		elseMoved := base
 		if s.Else != nil {
 			elseRes = c.checkStmtFlow(s.Else)
+			elseMoved = c.snapshotMoved()
 		}
+
+		merged := copyMoved(base)
+		if !thenRes.diverges {
+			mergeExistingMovedInto(merged, thenMoved, base)
+		}
+		if !elseRes.diverges {
+			mergeExistingMovedInto(merged, elseMoved, base)
+		}
+		if thenRes.diverges && elseRes.diverges {
+			mergeExistingMovedInto(merged, thenMoved, base)
+			mergeExistingMovedInto(merged, elseMoved, base)
+		}
+		c.applyMoved(merged)
+
 		return flowResult{
 			returns:  s.Else != nil && thenRes.returns && elseRes.returns,
 			diverges: s.Else != nil && thenRes.diverges && elseRes.diverges,
 		}
 
 	case *ast.WhileStmt:
+		entryMoved := c.snapshotMoved()
+		ls := &loopState{
+			entryMoved: entryMoved,
+			contMoved:  make(map[*binding]moveEntry),
+			breakMoved: make(map[*binding]moveEntry),
+		}
+		c.loopStack = append(c.loopStack, ls)
+		c.loopDepth++
+
 		condType := c.checkExpr(s.Cond, types.TypeBool)
 		if condType.Kind != types.Unknown && condType.Kind != types.Bool {
 			c.error(
@@ -776,9 +1045,19 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 				"use a boolean expression or comparison",
 			)
 		}
-		c.loopDepth++
-		c.checkBlockFlow(s.Body)
+		bodyFlow := c.checkBlockFlow(s.Body)
+		if !bodyFlow.diverges {
+			mergeExistingMovedInto(ls.contMoved, c.snapshotMoved(), ls.entryMoved)
+		}
+
 		c.loopDepth--
+		c.loopStack = c.loopStack[:len(c.loopStack)-1]
+
+		c.reportLoopMoves(ls)
+		post := copyMoved(ls.entryMoved)
+		mergeExistingMovedInto(post, ls.contMoved, ls.entryMoved)
+		mergeExistingMovedInto(post, ls.breakMoved, ls.entryMoved)
+		c.applyMoved(post)
 		return flowResult{}
 
 	case *ast.ForStmt:
@@ -800,9 +1079,15 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 				expectedMismatchSuggestion(types.TypeI64, endType),
 			)
 		}
+		entryMoved := c.snapshotMoved()
+		ls := &loopState{
+			entryMoved: entryMoved,
+			contMoved:  make(map[*binding]moveEntry),
+			breakMoved: make(map[*binding]moveEntry),
+		}
 		prev := c.scope
 		loopScope := newScope(prev)
-		loopScope.vars[s.Var] = binding{
+		loopScope.vars[s.Var] = &binding{
 			name:    s.Var,
 			typ:     types.TypeI64,
 			mutable: false,
@@ -811,13 +1096,66 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 		}
 		c.info.VarTypes[s] = types.TypeI64
 		c.scope = loopScope
+		c.loopStack = append(c.loopStack, ls)
 		c.loopDepth++
+		var bodyFlow flowResult
 		if s.Body != nil {
-			c.checkStmtsFlow(s.Body.Stmts)
+			bodyFlow = c.checkStmtsFlow(s.Body.Stmts)
+		}
+		if !bodyFlow.diverges {
+			mergeExistingMovedInto(ls.contMoved, c.snapshotMoved(), ls.entryMoved)
 		}
 		c.loopDepth--
+		c.loopStack = c.loopStack[:len(c.loopStack)-1]
 		c.scope = prev
+
+		c.reportLoopMoves(ls)
+		post := copyMoved(ls.entryMoved)
+		mergeExistingMovedInto(post, ls.contMoved, ls.entryMoved)
+		mergeExistingMovedInto(post, ls.breakMoved, ls.entryMoved)
+		c.applyMoved(post)
 		return flowResult{}
+
+	case *ast.ArenaStmt:
+		c.info.UsesAlloc = true
+		poolRoot, poolType, addr := c.checkPlaceBase(s.Pool)
+		pushed := false
+		if addr && poolType.Kind != types.Unknown {
+			if poolType.Kind != types.Arena {
+				c.error(
+					s.Pool.NodeSpan(),
+					"E2004",
+					fmt.Sprintf("arena pool must have type 'Arena', got '%s'", poolType.String()),
+					"declare a pool with 'let mut pool = Arena(cap_bytes)'",
+				)
+			} else if !poolRoot.mutable {
+				c.error(
+					s.Pool.NodeSpan(),
+					"E2008",
+					fmt.Sprintf("arena pool '%s' must be mutable", poolRoot.name),
+					immutabilitySuggestion(*poolRoot),
+				)
+			} else if c.isActiveArenaPool(poolRoot) {
+				c.error(
+					s.Pool.NodeSpan(),
+					"E2019",
+					fmt.Sprintf("arena pool '%s' is already active in an enclosing 'arena' block", poolRoot.name),
+					"use a different Arena variable for the nested 'arena' block",
+				)
+			} else {
+				c.arenaStack = append(c.arenaStack, activeArena{
+					poolBinding: poolRoot,
+					stmt:        s,
+					depth:       len(c.arenaStack) + 1,
+				})
+				pushed = true
+			}
+		}
+		fl := c.checkBlockFlow(s.Body)
+		if pushed {
+			c.arenaStack = c.arenaStack[:len(c.arenaStack)-1]
+		}
+		return fl
 
 	case *ast.ReturnStmt:
 		if s.Value == nil {
@@ -843,25 +1181,43 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 				"void function cannot return a value",
 				"use a bare 'return' or add a return type to the function signature",
 			)
-		} else if c.curFunc.Return.Kind != types.Unknown && valType.Kind != types.Unknown && valType.Kind != types.Never && !valType.Equal(c.curFunc.Return) {
-			c.error(
-				s.Span,
-				"E2004",
-				fmt.Sprintf("return type mismatch: expected '%s', got '%s'", c.curFunc.Return.String(), valType.String()),
-				expectedMismatchSuggestion(c.curFunc.Return, valType),
-			)
+		} else if c.curFunc.Return.Kind != types.Unknown && valType.Kind != types.Unknown && valType.Kind != types.Never {
+			if !valType.Equal(c.curFunc.Return) {
+				c.error(
+					s.Span,
+					"E2004",
+					fmt.Sprintf("return type mismatch: expected '%s', got '%s'", c.curFunc.Return.String(), valType.String()),
+					expectedMismatchSuggestion(c.curFunc.Return, valType),
+				)
+			} else {
+				if c.info.Registry.IsOwning(valType) && c.exprArenaDepth(s.Value) > 0 {
+					c.error(
+						s.Span,
+						"E2019",
+						"cannot return arena-allocated value from function",
+						"allocate the returned value outside any 'arena' block",
+					)
+				}
+				c.moveValue(s.Value, valType)
+			}
 		}
 		return flowResult{returns: true, diverges: true}
 
 	case *ast.BreakStmt:
 		if c.loopDepth == 0 {
 			c.error(s.Span, "E2007", "'break' statement outside loop", "move 'break' inside a 'while' or 'for' loop")
+		} else if len(c.loopStack) > 0 {
+			ls := c.loopStack[len(c.loopStack)-1]
+			mergeExistingMovedInto(ls.breakMoved, c.snapshotMoved(), ls.entryMoved)
 		}
 		return flowResult{diverges: true}
 
 	case *ast.ContinueStmt:
 		if c.loopDepth == 0 {
 			c.error(s.Span, "E2007", "'continue' statement outside loop", "move 'continue' inside a 'while' or 'for' loop")
+		} else if len(c.loopStack) > 0 {
+			ls := c.loopStack[len(c.loopStack)-1]
+			mergeExistingMovedInto(ls.contMoved, c.snapshotMoved(), ls.entryMoved)
 		}
 		return flowResult{diverges: true}
 
@@ -879,11 +1235,140 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 	}
 }
 
-// --- Lvalue & Slice Mutability Helpers ---
+// --- Lvalue, Ownership & Slice Mutability Helpers ---
 
-func (c *checker) checkAssignTarget(target ast.Expr, stmtSpan diag.Span) (binding, *types.Type, bool) {
+func (c *checker) reportLoopMoves(ls *loopState) {
+	for b, entry := range ls.entryMoved {
+		if !entry.moved {
+			if st := ls.contMoved[b]; st.moved {
+				c.error(
+					st.movedAt,
+					"E2017",
+					fmt.Sprintf("cannot move '%s' inside loop without reassigning it on every iteration", b.name),
+					fmt.Sprintf("reassign '%s' before the end of the loop or borrow it with 'read'/'mut'", b.name),
+				)
+			}
+		}
+	}
+}
+
+func (c *checker) moveValue(expr ast.Expr, typ *types.Type) {
+	if expr == nil || typ == nil || typ.Kind == types.Unknown || typ.Kind == types.Never {
+		return
+	}
+	if !c.info.Registry.IsOwning(typ) {
+		return
+	}
+	switch e := expr.(type) {
+	case *ast.IdentExpr:
+		b, ok := c.scope.lookup(e.Name)
+		if !ok {
+			return
+		}
+		if b.moved {
+			// Already diagnosed by checkExpr.
+			return
+		}
+		if b.isBorrowedParam() {
+			c.error(
+				e.Span,
+				"E2017",
+				fmt.Sprintf("cannot move out of '%s' parameter '%s'", b.paramMode.String(), b.name),
+				fmt.Sprintf("declare parameter '%s' as 'take %s: %s' if ownership transfer is intended", b.name, b.name, b.typ.String()),
+			)
+			return
+		}
+		if c.isActiveArenaPool(b) {
+			c.error(
+				e.Span,
+				"E2019",
+				fmt.Sprintf("cannot move arena '%s' while it is active in an 'arena' block", b.name),
+				"move the arena only outside its active 'arena' block",
+			)
+			return
+		}
+		b.moved = true
+		b.movedAt = e.Span
+	case *ast.FieldExpr:
+		if !c.isEnumUnitOrPayloadRef(e) {
+			c.error(
+				e.Span,
+				"E2017",
+				fmt.Sprintf("cannot move owning value of type '%s' out of struct field '%s'", typ.String(), e.Field),
+				"borrow the field at a 'read'/'mut' call site instead of moving it",
+			)
+		}
+	case *ast.IndexExpr:
+		c.error(
+			e.Span,
+			"E2017",
+			fmt.Sprintf("cannot move owning value of type '%s' out of container", typ.String()),
+			"borrow the element at a 'read'/'mut' call site or use 'pop(xs)' for List<T>",
+		)
+	}
+}
+
+func (c *checker) checkCallExclusivity(callee string, args []callArgAccess) {
+	for i := 0; i < len(args); i++ {
+		if args[i].root == nil {
+			continue
+		}
+		for j := i + 1; j < len(args); j++ {
+			if args[j].root != args[i].root {
+				continue
+			}
+			if args[i].mode != ast.PassRead || args[j].mode != ast.PassRead {
+				c.error(
+					args[j].arg.NodeSpan(),
+					"E2018",
+					fmt.Sprintf("conflicting borrow of '%s' in call to '%s': cannot alias a '%s' argument", args[i].root.name, callee, conflictMode(args[i].mode, args[j].mode)),
+					fmt.Sprintf("pass a separate variable instead of aliasing '%s'", args[i].root.name),
+				)
+			}
+		}
+	}
+}
+
+func (c *checker) checkMutCallArg(arg ast.Expr, argType *types.Type, what string) *binding {
+	if fe, ok := arg.(*ast.FieldExpr); ok && fe.Field == "len" {
+		if ot := c.info.ExprTypes[fe.Object]; ot != nil && (ot.Kind == types.Array || ot.Kind == types.Slice || ot.Kind == types.List || ot.Kind == types.String) {
+			c.error(arg.NodeSpan(), "E2008", "cannot pass read-only '.len' as 'mut'", "copy '.len' into a 'let mut' variable first")
+			return nil
+		}
+	}
+	root, ok := c.findSliceRoot(arg)
+	if !ok {
+		c.error(
+			arg.NodeSpan(),
+			"E2008",
+			fmt.Sprintf("'mut' argument %s requires an addressable 'let mut' variable or 'mut' parameter", what),
+			"bind the value to a 'let mut' variable before passing it as 'mut'",
+		)
+		return nil
+	}
+	if !root.mutable {
+		c.error(
+			arg.NodeSpan(),
+			"E2008",
+			fmt.Sprintf("cannot pass immutable binding '%s' as 'mut'", root.name),
+			immutabilitySuggestion(*root),
+		)
+	}
+	if c.isActiveArenaPool(root) {
+		c.error(
+			arg.NodeSpan(),
+			"E2019",
+			fmt.Sprintf("cannot pass arena '%s' as 'mut' while it is active in an 'arena' block", root.name),
+			"mutate the arena only outside its active 'arena' block",
+		)
+	}
+	_ = argType
+	return root
+}
+
+func (c *checker) checkAssignTarget(target ast.Expr, stmtSpan diag.Span) (*binding, *types.Type, bool) {
 	if target == nil {
-		return binding{}, types.TypeUnknown, false
+		return nil, types.TypeUnknown, false
 	}
 	switch t := target.(type) {
 	case *ast.IdentExpr:
@@ -895,7 +1380,7 @@ func (c *checker) checkAssignTarget(target ast.Expr, stmtSpan diag.Span) (bindin
 				fmt.Sprintf("undefined variable '%s'", t.Name),
 				fmt.Sprintf("declare '%s' with 'let mut %s = ...' before assigning", t.Name, t.Name),
 			)
-			return binding{}, types.TypeUnknown, false
+			return nil, types.TypeUnknown, false
 		}
 		c.info.ExprTypes[t] = b.typ
 		if b.typ.Kind == types.Slice {
@@ -912,7 +1397,15 @@ func (c *checker) checkAssignTarget(target ast.Expr, stmtSpan diag.Span) (bindin
 				stmtSpan,
 				"E2008",
 				fmt.Sprintf("cannot assign to immutable variable '%s'", t.Name),
-				immutabilitySuggestion(b),
+				immutabilitySuggestion(*b),
+			)
+		}
+		if c.isActiveArenaPool(b) {
+			c.error(
+				stmtSpan,
+				"E2019",
+				fmt.Sprintf("cannot reassign arena '%s' while it is active in an 'arena' block", t.Name),
+				"reassign the arena only outside its active 'arena' block",
 			)
 		}
 		return b, b.typ, true
@@ -920,18 +1413,18 @@ func (c *checker) checkAssignTarget(target ast.Expr, stmtSpan diag.Span) (bindin
 	case *ast.FieldExpr:
 		if c.isEnumUnitOrPayloadRef(t) {
 			c.error(stmtSpan, "E2008", "cannot assign to an enum variant", "assign to a mutable variable or struct field instead")
-			return binding{}, types.TypeUnknown, false
+			return nil, types.TypeUnknown, false
 		}
 		root, objType, addr := c.checkPlaceBase(t.Object)
 		if !addr {
-			return binding{}, types.TypeUnknown, false
+			return nil, types.TypeUnknown, false
 		}
-		if objType.Kind == types.Array || objType.Kind == types.Slice {
+		if objType.Kind == types.Array || objType.Kind == types.Slice || objType.Kind == types.List || objType.Kind == types.String {
 			if t.Field == "len" {
-				c.error(stmtSpan, "E2008", "cannot assign to '.len'; array and slice lengths are read-only", "use a slice expression or a separate variable instead")
+				c.error(stmtSpan, "E2008", "cannot assign to '.len'; lengths are read-only", "use a slice expression or a separate variable instead")
 				return root, types.TypeI64, false
 			}
-			c.error(t.Span, "E2014", fmt.Sprintf("type '%s' has no field '%s'", objType.String(), t.Field), "arrays and slices only expose '.len'")
+			c.error(t.Span, "E2014", fmt.Sprintf("type '%s' has no field '%s'", objType.String(), t.Field), fmt.Sprintf("'%s' only exposes '.len'", objType.String()))
 			return root, types.TypeUnknown, false
 		}
 		if objType.Kind == types.Struct {
@@ -947,8 +1440,11 @@ func (c *checker) checkAssignTarget(target ast.Expr, stmtSpan diag.Span) (bindin
 					stmtSpan,
 					"E2008",
 					fmt.Sprintf("cannot mutate field '%s' of immutable binding '%s'", t.Field, root.name),
-					immutabilitySuggestion(root),
+					immutabilitySuggestion(*root),
 				)
+			}
+			if c.isActiveArenaPool(root) {
+				c.error(stmtSpan, "E2019", fmt.Sprintf("cannot mutate '%s' while it is active in an 'arena' block", root.name), "mutate it only outside its active 'arena' block")
 			}
 			return root, sf.Type, true
 		}
@@ -969,11 +1465,11 @@ func (c *checker) checkAssignTarget(target ast.Expr, stmtSpan diag.Span) (bindin
 			)
 		}
 		if !addr {
-			return binding{}, types.TypeUnknown, false
+			return nil, types.TypeUnknown, false
 		}
-		if objType.Kind != types.Array && objType.Kind != types.Slice {
+		if objType.Kind != types.Array && objType.Kind != types.Slice && objType.Kind != types.List {
 			if objType.Kind != types.Unknown {
-				c.error(t.Span, "E2004", fmt.Sprintf("cannot index into type '%s'", objType.String()), "indexing is only supported on arrays '[T; N]' and slices '[]T'")
+				c.error(t.Span, "E2004", fmt.Sprintf("cannot index into type '%s'", objType.String()), "indexing is only supported on arrays '[T; N]', slices '[]T', and List<T>")
 			}
 			return root, types.TypeUnknown, false
 		}
@@ -983,20 +1479,23 @@ func (c *checker) checkAssignTarget(target ast.Expr, stmtSpan diag.Span) (bindin
 				stmtSpan,
 				"E2008",
 				fmt.Sprintf("cannot mutate element of immutable binding '%s'", root.name),
-				immutabilitySuggestion(root),
+				immutabilitySuggestion(*root),
 			)
+		}
+		if c.isActiveArenaPool(root) {
+			c.error(stmtSpan, "E2019", fmt.Sprintf("cannot mutate '%s' while it is active in an 'arena' block", root.name), "mutate it only outside its active 'arena' block")
 		}
 		return root, objType.Elem, true
 
 	default:
-		c.error(stmtSpan, "E2008", "invalid assignment target", "assign to a mutable variable, struct field, or array/slice element")
-		return binding{}, types.TypeUnknown, false
+		c.error(stmtSpan, "E2008", "invalid assignment target", "assign to a mutable variable, struct field, or array/slice/list element")
+		return nil, types.TypeUnknown, false
 	}
 }
 
-func (c *checker) checkPlaceBase(expr ast.Expr) (binding, *types.Type, bool) {
+func (c *checker) checkPlaceBase(expr ast.Expr) (*binding, *types.Type, bool) {
 	if expr == nil {
-		return binding{}, types.TypeUnknown, false
+		return nil, types.TypeUnknown, false
 	}
 	switch e := expr.(type) {
 	case *ast.IdentExpr:
@@ -1008,25 +1507,33 @@ func (c *checker) checkPlaceBase(expr ast.Expr) (binding, *types.Type, bool) {
 				fmt.Sprintf("undefined variable '%s'", e.Name),
 				fmt.Sprintf("declare '%s' with 'let mut %s = ...' before using it", e.Name, e.Name),
 			)
-			return binding{}, types.TypeUnknown, false
+			return nil, types.TypeUnknown, false
+		}
+		if b.moved {
+			c.error(
+				e.Span,
+				"E2017",
+				fmt.Sprintf("use of moved value '%s'", e.Name),
+				fmt.Sprintf("avoid moving '%s' before this use or reassign it if 'let mut'", e.Name),
+			)
 		}
 		c.info.ExprTypes[e] = b.typ
 		return b, b.typ, true
 
 	case *ast.FieldExpr:
 		if c.isEnumUnitOrPayloadRef(e) {
-			c.error(e.Span, "E2008", "cannot assign through an enum variant", "assign to a mutable variable, struct field, or array/slice element")
-			return binding{}, types.TypeUnknown, false
+			c.error(e.Span, "E2008", "cannot assign through an enum variant", "assign to a mutable variable, struct field, or array/slice/list element")
+			return nil, types.TypeUnknown, false
 		}
 		root, objType, addr := c.checkPlaceBase(e.Object)
 		if !addr {
-			return binding{}, types.TypeUnknown, false
+			return nil, types.TypeUnknown, false
 		}
-		if objType.Kind == types.Array || objType.Kind == types.Slice {
+		if objType.Kind == types.Array || objType.Kind == types.Slice || objType.Kind == types.List || objType.Kind == types.String {
 			if e.Field == "len" {
 				c.error(e.Span, "E2008", "cannot assign through '.len'", "lengths are read-only")
 			} else {
-				c.error(e.Span, "E2014", fmt.Sprintf("type '%s' has no field '%s'", objType.String(), e.Field), "arrays and slices only expose '.len'")
+				c.error(e.Span, "E2014", fmt.Sprintf("type '%s' has no field '%s'", objType.String(), e.Field), fmt.Sprintf("'%s' only exposes '.len'", objType.String()))
 			}
 			return root, types.TypeUnknown, false
 		}
@@ -1057,11 +1564,11 @@ func (c *checker) checkPlaceBase(expr ast.Expr) (binding, *types.Type, bool) {
 			)
 		}
 		if !addr {
-			return binding{}, types.TypeUnknown, false
+			return nil, types.TypeUnknown, false
 		}
-		if objType.Kind != types.Array && objType.Kind != types.Slice {
+		if objType.Kind != types.Array && objType.Kind != types.Slice && objType.Kind != types.List {
 			if objType.Kind != types.Unknown {
-				c.error(e.Span, "E2004", fmt.Sprintf("cannot index into type '%s'", objType.String()), "indexing is only supported on arrays '[T; N]' and slices '[]T'")
+				c.error(e.Span, "E2004", fmt.Sprintf("cannot index into type '%s'", objType.String()), "indexing is only supported on arrays '[T; N]', slices '[]T', and List<T>")
 			}
 			return root, types.TypeUnknown, false
 		}
@@ -1076,7 +1583,7 @@ func (c *checker) checkPlaceBase(expr ast.Expr) (binding, *types.Type, bool) {
 			"cannot assign to a non-addressable expression",
 			"store the value in a 'let mut' variable before mutating its fields or elements",
 		)
-		return binding{}, types.TypeUnknown, false
+		return nil, types.TypeUnknown, false
 	}
 }
 
@@ -1094,7 +1601,7 @@ func (c *checker) isEnumUnitOrPayloadRef(fe *ast.FieldExpr) bool {
 
 // findSliceRoot walks an already-type-checked expression to find its root
 // addressable binding, if any.
-func (c *checker) findSliceRoot(expr ast.Expr) (binding, bool) {
+func (c *checker) findSliceRoot(expr ast.Expr) (*binding, bool) {
 	switch e := expr.(type) {
 	case *ast.IdentExpr:
 		return c.scope.lookup(e.Name)
@@ -1102,18 +1609,18 @@ func (c *checker) findSliceRoot(expr ast.Expr) (binding, bool) {
 		return c.findSliceRoot(e.Object)
 	case *ast.FieldExpr:
 		if c.isEnumUnitOrPayloadRef(e) {
-			return binding{}, false
+			return nil, false
 		}
 		return c.findSliceRoot(e.Object)
 	case *ast.IndexExpr:
 		return c.findSliceRoot(e.Object)
 	default:
-		return binding{}, false
+		return nil, false
 	}
 }
 
 // checkSliceSource validates mutability and rvalue-temp handling when binding
-// or passing an expression as a slice (either direct []T or auto-coerced [T; N]).
+// or passing an expression as a slice (either direct []T or auto-coerced [T; N] / List<T>).
 func (c *checker) checkSliceSource(expr ast.Expr, needMut bool, span diag.Span) {
 	if expr == nil {
 		return
@@ -1135,7 +1642,15 @@ func (c *checker) checkSliceSource(expr ast.Expr, needMut bool, span diag.Span) 
 				span,
 				"E2008",
 				fmt.Sprintf("cannot create mutable slice from immutable binding '%s'", root.name),
-				immutabilitySuggestion(root),
+				immutabilitySuggestion(*root),
+			)
+		}
+		if needMut && c.isActiveArenaPool(root) {
+			c.error(
+				span,
+				"E2019",
+				fmt.Sprintf("cannot create mutable slice from active arena '%s'", root.name),
+				"mutate it only outside its active 'arena' block",
 			)
 		}
 		return
@@ -1146,8 +1661,8 @@ func (c *checker) checkSliceSource(expr ast.Expr, needMut bool, span diag.Span) 
 		c.error(
 			span,
 			"E2013",
-			"mutable slice requires an addressable 'let mut' array or 'mut' slice root",
-			"bind the array to a 'let mut' variable before taking a mutable slice",
+			"mutable slice requires an addressable 'let mut' array/list or 'mut' slice root",
+			"bind the array or list to a 'let mut' variable before taking a mutable slice",
 		)
 		return
 	}
@@ -1161,8 +1676,11 @@ func immutabilitySuggestion(b binding) string {
 	case *ast.ForStmt:
 		return "for-loop variables are immutable; copy it to a 'let mut' variable instead"
 	case *ast.Param:
-		if b.typ != nil && b.typ.Kind == types.Slice {
-			return fmt.Sprintf("mark parameter '%s' as 'mut %s: %s' if element mutation is intended", b.name, b.name, b.typ.String())
+		if b.paramMode == ast.PassRead {
+			return fmt.Sprintf("mark parameter '%s' as 'mut %s: %s' if mutation is intended", b.name, b.name, b.typ.String())
+		}
+		if b.paramMode == ast.PassTake {
+			return fmt.Sprintf("bind '%s' to a 'let mut' local variable if mutation is intended", b.name)
 		}
 		return "function parameters are immutable; copy it to a 'let mut' local variable instead"
 	case *ast.MatchArm:
@@ -1193,6 +1711,7 @@ func (c *checker) checkExpr(expr ast.Expr, expected *types.Type) *types.Type {
 		return types.TypeUnknown
 	}
 	typ := c.inferExpr(expr, expected)
+	c.markAllocIfNeeded(typ)
 	c.info.ExprTypes[expr] = typ
 	return typ
 }
@@ -1232,6 +1751,14 @@ func (c *checker) inferExpr(expr ast.Expr, expected *types.Type) *types.Type {
 				fmt.Sprintf("declare '%s' with 'let' before using it", e.Name),
 			)
 			return types.TypeUnknown
+		}
+		if b.moved {
+			c.error(
+				e.Span,
+				"E2017",
+				fmt.Sprintf("use of moved value '%s'", e.Name),
+				fmt.Sprintf("avoid moving '%s' before this use or reassign it if 'let mut'", e.Name),
+			)
 		}
 		return b.typ
 
@@ -1341,12 +1868,12 @@ func (c *checker) inferExpr(expr ast.Expr, expected *types.Type) *types.Type {
 		if objType.Kind == types.Unknown {
 			return types.TypeUnknown
 		}
-		if objType.Kind != types.Array && objType.Kind != types.Slice {
+		if objType.Kind != types.Array && objType.Kind != types.Slice && objType.Kind != types.List {
 			c.error(
 				e.Span,
 				"E2004",
 				fmt.Sprintf("cannot index into type '%s'", objType.String()),
-				"indexing is only supported on arrays '[T; N]' and slices '[]T'",
+				"indexing is only supported on arrays '[T; N]', slices '[]T', and List<T>",
 			)
 			return types.TypeUnknown
 		}
@@ -1369,12 +1896,12 @@ func (c *checker) inferExpr(expr ast.Expr, expected *types.Type) *types.Type {
 		if objType.Kind == types.Unknown {
 			return types.TypeUnknown
 		}
-		if objType.Kind != types.Array && objType.Kind != types.Slice {
+		if objType.Kind != types.Array && objType.Kind != types.Slice && objType.Kind != types.List {
 			c.error(
 				e.Span,
 				"E2004",
 				fmt.Sprintf("cannot slice value of type '%s'", objType.String()),
-				"slicing is only supported on arrays '[T; N]' and slices '[]T'",
+				"slicing is only supported on arrays '[T; N]', slices '[]T', and List<T>",
 			)
 			return types.TypeUnknown
 		}
@@ -1384,6 +1911,27 @@ func (c *checker) inferExpr(expr ast.Expr, expected *types.Type) *types.Type {
 			}
 		}
 		return types.NewSlice(objType.Elem)
+
+	case *ast.ListNewExpr:
+		c.info.UsesAlloc = true
+		elem := c.resolveType(e.Elem, e.Span)
+		if elem.Kind == types.Void {
+			c.error(e.Span, "E2003", "List element type cannot be 'void'", "use a concrete value type as the List element")
+			return types.TypeUnknown
+		}
+		if elem.Kind != types.Unknown && c.info.Registry.TypeContainsSlice(elem) {
+			c.error(e.Span, "E2013", fmt.Sprintf("List cannot contain slice type '%s'", elem.String()), "use an owning type or fixed-size array '[T; N]' inside List<T>")
+			return types.TypeUnknown
+		}
+		if elem.Kind == types.Unknown {
+			return types.TypeUnknown
+		}
+		if len(c.arenaStack) > 0 {
+			top := c.arenaStack[len(c.arenaStack)-1]
+			c.info.ArenaOrigins[e] = top.stmt
+			c.setExprArenaDepth(e, top.depth)
+		}
+		return types.NewList(elem)
 
 	case *ast.ArrayLit:
 		return c.checkArrayLit(e, expected)
@@ -1743,11 +2291,14 @@ func (c *checker) checkCallExpr(e *ast.CallExpr, expected *types.Type) *types.Ty
 				fmt.Sprintf("'%s' payload mismatch: expected '%s', got '%s'", e.Callee, payloadExpected.String(), argType.String()),
 				expectedMismatchSuggestion(payloadExpected, argType),
 			)
+		} else if argType.Kind != types.Unknown {
+			c.setExprArenaDepth(e, c.exprArenaDepth(e.Args[0]))
+			c.moveValue(e.Args[0], argType)
 		}
 		return expected
 	}
 
-	// Built-in print / println.
+	// Built-in print / println (also accepts String via zero-copy auto-borrow to str).
 	if isPrintBuiltin(e.Callee) {
 		argTypes := make([]*types.Type, len(e.Args))
 		for i, arg := range e.Args {
@@ -1758,20 +2309,29 @@ func (c *checker) checkCallExpr(e *ast.CallExpr, expected *types.Type) *types.Ty
 				e.Span,
 				"E2010",
 				fmt.Sprintf("builtin '%s' expects exactly 1 argument, got %d", e.Callee, len(e.Args)),
-				fmt.Sprintf("call '%s(expr)' with a single numeric, bool, or str argument", e.Callee),
+				fmt.Sprintf("call '%s(expr)' with a single numeric, bool, str, or String argument", e.Callee),
 			)
 			return types.TypeVoid
 		}
 		at := argTypes[0]
+		if at.Kind == types.String {
+			c.info.StringAutoBorrow[e.Args[0]] = true
+			return types.TypeVoid
+		}
 		if at.Kind != types.Unknown && !at.IsNumeric() && at.Kind != types.Bool && at.Kind != types.Str {
 			c.error(
 				e.Args[0].NodeSpan(),
 				"E2004",
 				fmt.Sprintf("builtin '%s' cannot print value of type '%s'", e.Callee, at.String()),
-				"pass a numeric value (i8..i64, u8..u64, f32, f64), bool, or str",
+				"pass a numeric value (i8..i64, u8..u64, f32, f64), bool, str, or String",
 			)
 		}
 		return types.TypeVoid
+	}
+
+	// v0.3 List<T>, String, and Arena built-in functions.
+	if ret, handled := c.checkV03BuiltinCall(e); handled {
+		return ret
 	}
 
 	sig, ok := c.info.Funcs[e.Callee]
@@ -1799,22 +2359,38 @@ func (c *checker) checkCallExpr(e *ast.CallExpr, expected *types.Type) *types.Ty
 		)
 		return sig.Return
 	}
+
+	argTypes := make([]*types.Type, len(sig.Params))
+	accesses := make([]callArgAccess, len(sig.Params))
 	for i, paramType := range sig.Params {
+		mode := sig.ParamModes[i]
 		var pexp *types.Type
 		if paramType.Kind != types.Unknown {
 			pexp = paramType
 		}
 		argType := c.checkExpr(e.Args[i], pexp)
+		argTypes[i] = argType
+
+		if root, ok := c.findSliceRoot(e.Args[i]); ok {
+			accesses[i] = callArgAccess{arg: e.Args[i], mode: mode, root: root}
+		} else {
+			accesses[i] = callArgAccess{arg: e.Args[i], mode: mode}
+		}
+
 		if paramType.Kind == types.Unknown || argType.Kind == types.Unknown {
 			continue
 		}
-		if paramType.Kind == types.Slice && argType.Kind == types.Array && paramType.Elem.Equal(argType.Elem) {
+		if paramType.Kind == types.Slice && (argType.Kind == types.Array || argType.Kind == types.List) && paramType.Elem.Equal(argType.Elem) {
 			c.info.SliceAutoCoerce[e.Args[i]] = true
-			c.checkSliceSource(e.Args[i], sig.ParamModes[i], e.Args[i].NodeSpan())
+			c.checkSliceSource(e.Args[i], mode == ast.PassMut, e.Args[i].NodeSpan())
 			continue
 		}
 		if paramType.Kind == types.Slice && argType.Kind == types.Slice && paramType.Elem.Equal(argType.Elem) {
-			c.checkSliceSource(e.Args[i], sig.ParamModes[i], e.Args[i].NodeSpan())
+			c.checkSliceSource(e.Args[i], mode == ast.PassMut, e.Args[i].NodeSpan())
+			continue
+		}
+		if paramType.Kind == types.Str && argType.Kind == types.String {
+			c.info.StringAutoBorrow[e.Args[i]] = true
 			continue
 		}
 		if !argType.Equal(paramType) {
@@ -1824,9 +2400,281 @@ func (c *checker) checkCallExpr(e *ast.CallExpr, expected *types.Type) *types.Ty
 				fmt.Sprintf("argument %d of '%s': expected '%s', got '%s'", i+1, e.Callee, paramType.String(), argType.String()),
 				expectedMismatchSuggestion(paramType, argType),
 			)
+			continue
+		}
+		if mode == ast.PassMut {
+			c.checkMutCallArg(e.Args[i], argType, fmt.Sprintf("argument %d of '%s'", i+1, e.Callee))
+		}
+	}
+
+	c.checkCallExclusivity(e.Callee, accesses)
+
+	for i, paramType := range sig.Params {
+		if sig.ParamModes[i] != ast.PassTake {
+			continue
+		}
+		if paramType.Kind == types.Unknown || argTypes[i].Kind == types.Unknown {
+			continue
+		}
+		// Only move when the parameter itself is owning (auto-borrowed String->str is Copy).
+		if c.info.Registry.IsOwning(paramType) && argTypes[i].Equal(paramType) {
+			c.moveValue(e.Args[i], paramType)
 		}
 	}
 	return sig.Return
+}
+
+func (c *checker) checkV03BuiltinCall(e *ast.CallExpr) (*types.Type, bool) {
+	switch e.Callee {
+	case "String":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 0 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'String' expects 0 arguments, got %d", len(e.Args)), "call 'String()' or use 'to_string(s)'")
+			return types.TypeString, true
+		}
+		if len(c.arenaStack) > 0 {
+			top := c.arenaStack[len(c.arenaStack)-1]
+			c.info.ArenaOrigins[e] = top.stmt
+			c.setExprArenaDepth(e, top.depth)
+		}
+		return types.TypeString, true
+
+	case "to_string":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'to_string' expects 1 argument, got %d", len(e.Args)), "call 'to_string(s)' with a 'str' or 'String' argument")
+			return types.TypeString, true
+		}
+		at := c.checkExpr(e.Args[0], types.TypeStr)
+		if at.Kind == types.String {
+			c.info.StringAutoBorrow[e.Args[0]] = true
+		} else if at.Kind != types.Unknown && at.Kind != types.Str {
+			c.error(
+				e.Args[0].NodeSpan(),
+				"E2004",
+				fmt.Sprintf("argument 1 of 'to_string': expected 'str', got '%s'", at.String()),
+				"pass a 'str' or 'String' value",
+			)
+		}
+		if len(c.arenaStack) > 0 {
+			top := c.arenaStack[len(c.arenaStack)-1]
+			c.info.ArenaOrigins[e] = top.stmt
+			c.setExprArenaDepth(e, top.depth)
+		}
+		return types.TypeString, true
+
+	case "push_str":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 2 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'push_str' expects 2 arguments, got %d", len(e.Args)), "call 'push_str(dst, part)'")
+			return types.TypeVoid, true
+		}
+		dstType := c.checkExpr(e.Args[0], types.TypeString)
+		dstRoot, _ := c.findSliceRoot(e.Args[0])
+		if dstType.Kind != types.Unknown && dstType.Kind != types.String {
+			c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'push_str': expected 'String', got '%s'", dstType.String()), "pass a mutable 'String' as the destination")
+		} else if dstType.Kind == types.String {
+			dstRoot = c.checkMutCallArg(e.Args[0], dstType, "argument 1 of 'push_str'")
+		}
+		partType := c.checkExpr(e.Args[1], types.TypeStr)
+		partRoot, _ := c.findSliceRoot(e.Args[1])
+		if partType.Kind == types.String {
+			c.info.StringAutoBorrow[e.Args[1]] = true
+		} else if partType.Kind != types.Unknown && partType.Kind != types.Str {
+			c.error(e.Args[1].NodeSpan(), "E2004", fmt.Sprintf("argument 2 of 'push_str': expected 'str', got '%s'", partType.String()), "pass a 'str' or 'String' value")
+		}
+		c.checkCallExclusivity("push_str", []callArgAccess{
+			{arg: e.Args[0], mode: ast.PassMut, root: dstRoot},
+			{arg: e.Args[1], mode: ast.PassRead, root: partRoot},
+		})
+		return types.TypeVoid, true
+
+	case "clear_str":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'clear_str' expects 1 argument, got %d", len(e.Args)), "call 'clear_str(dst)'")
+			return types.TypeVoid, true
+		}
+		dstType := c.checkExpr(e.Args[0], types.TypeString)
+		if dstType.Kind != types.Unknown && dstType.Kind != types.String {
+			c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'clear_str': expected 'String', got '%s'", dstType.String()), "pass a mutable 'String'")
+		} else if dstType.Kind == types.String {
+			c.checkMutCallArg(e.Args[0], dstType, "argument 1 of 'clear_str'")
+		}
+		return types.TypeVoid, true
+
+	case "push":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 2 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'push' expects 2 arguments, got %d", len(e.Args)), "call 'push(xs, val)'")
+			return types.TypeVoid, true
+		}
+		xsType := c.checkExpr(e.Args[0], nil)
+		var elemExpected *types.Type
+		xsRoot, _ := c.findSliceRoot(e.Args[0])
+		if xsType.Kind != types.Unknown {
+			if xsType.Kind != types.List {
+				c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'push': expected 'List<T>', got '%s'", xsType.String()), "pass a mutable 'List<T>'")
+			} else {
+				xsRoot = c.checkMutCallArg(e.Args[0], xsType, "argument 1 of 'push'")
+				elemExpected = xsType.Elem
+			}
+		}
+		valType := c.checkExpr(e.Args[1], elemExpected)
+		valRoot, _ := c.findSliceRoot(e.Args[1])
+		valMode := ast.PassRead
+		if elemExpected != nil && c.info.Registry.IsOwning(elemExpected) {
+			valMode = ast.PassTake
+		}
+		c.checkCallExclusivity("push", []callArgAccess{
+			{arg: e.Args[0], mode: ast.PassMut, root: xsRoot},
+			{arg: e.Args[1], mode: valMode, root: valRoot},
+		})
+		if elemExpected != nil && valType.Kind != types.Unknown && !valType.Equal(elemExpected) {
+			c.error(
+				e.Args[1].NodeSpan(),
+				"E2004",
+				fmt.Sprintf("argument 2 of 'push': expected '%s', got '%s'", elemExpected.String(), valType.String()),
+				expectedMismatchSuggestion(elemExpected, valType),
+			)
+		} else if elemExpected != nil && valType.Kind != types.Unknown {
+			if xsRoot != nil && c.info.Registry.IsOwning(elemExpected) {
+				if c.exprArenaDepth(e.Args[1]) > xsRoot.arenaDepth {
+					c.error(
+						e.Args[1].NodeSpan(),
+						"E2019",
+						fmt.Sprintf("arena-allocated value cannot be pushed into outer List '%s'", xsRoot.name),
+						"push arena-allocated values only into a List declared in the same or inner 'arena' block",
+					)
+				}
+			}
+			c.moveValue(e.Args[1], elemExpected)
+		}
+		return types.TypeVoid, true
+
+	case "pop":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'pop' expects 1 argument, got %d", len(e.Args)), "call 'pop(xs)'")
+			return types.TypeUnknown, true
+		}
+		xsType := c.checkExpr(e.Args[0], nil)
+		if xsType.Kind == types.Unknown {
+			return types.TypeUnknown, true
+		}
+		if xsType.Kind != types.List {
+			c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'pop': expected 'List<T>', got '%s'", xsType.String()), "pass a mutable 'List<T>'")
+			return types.TypeUnknown, true
+		}
+		xsRoot := c.checkMutCallArg(e.Args[0], xsType, "argument 1 of 'pop'")
+		if xsRoot != nil && c.info.Registry.IsOwning(xsType.Elem) {
+			c.setExprArenaDepth(e, xsRoot.arenaDepth)
+		}
+		return types.NewResult(xsType.Elem, types.TypeStr), true
+
+	case "clear":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'clear' expects 1 argument, got %d", len(e.Args)), "call 'clear(xs)'")
+			return types.TypeVoid, true
+		}
+		xsType := c.checkExpr(e.Args[0], nil)
+		if xsType.Kind != types.Unknown && xsType.Kind != types.List {
+			c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'clear': expected 'List<T>', got '%s'", xsType.String()), "pass a mutable 'List<T>'")
+		} else if xsType.Kind == types.List {
+			c.checkMutCallArg(e.Args[0], xsType, "argument 1 of 'clear'")
+		}
+		return types.TypeVoid, true
+
+	case "Arena":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'Arena' expects 1 argument, got %d", len(e.Args)), "call 'Arena(cap_bytes)'")
+			return types.TypeArena, true
+		}
+		capType := c.checkExpr(e.Args[0], types.TypeI64)
+		if capType.Kind != types.Unknown && capType.Kind != types.I64 {
+			c.error(
+				e.Args[0].NodeSpan(),
+				"E2004",
+				fmt.Sprintf("argument 1 of 'Arena': expected 'i64', got '%s'", capType.String()),
+				expectedMismatchSuggestion(types.TypeI64, capType),
+			)
+		}
+		return types.TypeArena, true
+
+	case "arena_reset":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'arena_reset' expects 1 argument, got %d", len(e.Args)), "call 'arena_reset(pool)'")
+			return types.TypeVoid, true
+		}
+		aType := c.checkExpr(e.Args[0], types.TypeArena)
+		if aType.Kind != types.Unknown && aType.Kind != types.Arena {
+			c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'arena_reset': expected 'Arena', got '%s'", aType.String()), "pass a mutable 'Arena'")
+		} else if aType.Kind == types.Arena {
+			c.checkMutCallArg(e.Args[0], aType, "argument 1 of 'arena_reset'")
+		}
+		return types.TypeVoid, true
+
+	case "arena_used":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'arena_used' expects 1 argument, got %d", len(e.Args)), "call 'arena_used(pool)'")
+			return types.TypeI64, true
+		}
+		aType := c.checkExpr(e.Args[0], types.TypeArena)
+		if aType.Kind != types.Unknown && aType.Kind != types.Arena {
+			c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'arena_used': expected 'Arena', got '%s'", aType.String()), "pass an 'Arena'")
+		}
+		return types.TypeI64, true
+
+	case "arena_cap":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'arena_cap' expects 1 argument, got %d", len(e.Args)), "call 'arena_cap(pool)'")
+			return types.TypeI64, true
+		}
+		aType := c.checkExpr(e.Args[0], types.TypeArena)
+		if aType.Kind != types.Unknown && aType.Kind != types.Arena {
+			c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'arena_cap': expected 'Arena', got '%s'", aType.String()), "pass an 'Arena'")
+		}
+		return types.TypeI64, true
+	}
+	return nil, false
 }
 
 func (c *checker) checkMemberCallExpr(e *ast.MemberCallExpr) *types.Type {
@@ -1879,6 +2727,9 @@ func (c *checker) checkMemberCallExpr(e *ast.MemberCallExpr) *types.Type {
 						fmt.Sprintf("enum variant '%s.%s' payload mismatch: expected '%s', got '%s'", enumDef.Name, v.Name, v.Payload.String(), argType.String()),
 						expectedMismatchSuggestion(v.Payload, argType),
 					)
+				} else if argType.Kind != types.Unknown {
+					c.setExprArenaDepth(e, c.exprArenaDepth(e.Args[0]))
+					c.moveValue(e.Args[0], argType)
 				}
 				return types.NewEnum(enumDef.Name)
 			}
@@ -1913,6 +2764,7 @@ func (c *checker) checkStructLit(e *ast.StructLit) *types.Type {
 	}
 
 	seen := make(map[string]bool, len(e.Fields))
+	maxDepth := 0
 	for _, f := range e.Fields {
 		if seen[f.Name] {
 			c.error(
@@ -1944,8 +2796,14 @@ func (c *checker) checkStructLit(e *ast.StructLit) *types.Type {
 				fmt.Sprintf("field '%s.%s': expected '%s', got '%s'", e.TypeName, f.Name, sf.Type.String(), vt.String()),
 				expectedMismatchSuggestion(sf.Type, vt),
 			)
+		} else if vt.Kind != types.Unknown {
+			if d := c.exprArenaDepth(f.Value); d > maxDepth {
+				maxDepth = d
+			}
+			c.moveValue(f.Value, vt)
 		}
 	}
+	c.setExprArenaDepth(e, maxDepth)
 
 	for _, sf := range def.Fields {
 		if !seen[sf.Name] {
@@ -1993,7 +2851,7 @@ func (c *checker) checkFieldExpr(e *ast.FieldExpr) *types.Type {
 	if objType.Kind == types.Unknown {
 		return types.TypeUnknown
 	}
-	if objType.Kind == types.Array || objType.Kind == types.Slice {
+	if objType.Kind == types.Array || objType.Kind == types.Slice || objType.Kind == types.List || objType.Kind == types.String {
 		if e.Field == "len" {
 			return types.TypeI64
 		}
@@ -2001,7 +2859,7 @@ func (c *checker) checkFieldExpr(e *ast.FieldExpr) *types.Type {
 			e.Span,
 			"E2014",
 			fmt.Sprintf("type '%s' has no field '%s'", objType.String(), e.Field),
-			"arrays and slices only expose '.len'",
+			fmt.Sprintf("'%s' only exposes '.len'", objType.String()),
 		)
 		return types.TypeUnknown
 	}
@@ -2052,8 +2910,12 @@ func (c *checker) checkArrayLit(e *ast.ArrayLit, expected *types.Type) *types.Ty
 	}
 
 	elemType := c.checkExpr(e.Elems[0], elemExpected)
+	maxDepth := c.exprArenaDepth(e.Elems[0])
 	if elemExpected == nil && elemType.Kind != types.Unknown {
 		elemExpected = elemType
+	}
+	if elemType.Kind != types.Unknown {
+		c.moveValue(e.Elems[0], elemType)
 	}
 	for i := 1; i < len(e.Elems); i++ {
 		et := c.checkExpr(e.Elems[i], elemExpected)
@@ -2062,6 +2924,10 @@ func (c *checker) checkArrayLit(e *ast.ArrayLit, expected *types.Type) *types.Ty
 			if elemExpected == nil {
 				elemExpected = et
 			}
+			if d := c.exprArenaDepth(e.Elems[i]); d > maxDepth {
+				maxDepth = d
+			}
+			c.moveValue(e.Elems[i], et)
 			continue
 		}
 		if et.Kind != types.Unknown && elemType.Kind != types.Unknown && !et.Equal(elemType) {
@@ -2071,8 +2937,14 @@ func (c *checker) checkArrayLit(e *ast.ArrayLit, expected *types.Type) *types.Ty
 				fmt.Sprintf("array element type mismatch: expected '%s', got '%s'", elemType.String(), et.String()),
 				expectedMismatchSuggestion(elemType, et),
 			)
+		} else if et.Kind != types.Unknown {
+			if d := c.exprArenaDepth(e.Elems[i]); d > maxDepth {
+				maxDepth = d
+			}
+			c.moveValue(e.Elems[i], et)
 		}
 	}
+	c.setExprArenaDepth(e, maxDepth)
 
 	if elemType.Kind == types.Void {
 		c.error(e.Span, "E2003", "array element type cannot be 'void'", "use a concrete value type")
@@ -2117,6 +2989,19 @@ func (c *checker) checkArrayRepeatLit(e *ast.ArrayRepeatLit, expected *types.Typ
 		c.error(e.Span, "E2013", fmt.Sprintf("arrays cannot contain slice type '%s' in v0.2", valType.String()), "arrays of slices ([[]T; N]) are forbidden in v0.2")
 		return types.TypeUnknown
 	}
+	if valType.Kind != types.Unknown && c.info.Registry.IsOwning(valType) {
+		if ok && count > 1 {
+			c.error(
+				e.Span,
+				"E2017",
+				fmt.Sprintf("cannot repeat owning value of type '%s' %d times; array repeat requires a Copy type", valType.String(), count),
+				"initialize each element explicitly or use a List<T> with push()",
+			)
+		} else {
+			c.moveValue(e.Value, valType)
+		}
+	}
+	c.setExprArenaDepth(e, c.exprArenaDepth(e.Value))
 	if valType.Kind == types.Unknown || !ok {
 		return types.TypeUnknown
 	}
@@ -2154,6 +3039,15 @@ func (c *checker) checkTryExpr(e *ast.TryExpr) *types.Type {
 			"match the error explicitly and convert it to the enclosing function's error type",
 		)
 	}
+	if c.info.Registry.IsOwning(valType.Err) && c.exprArenaDepth(e.Value) > 0 {
+		c.error(
+			e.Span,
+			"E2019",
+			"cannot return arena-allocated error value via '?'",
+			"allocate the error value outside any 'arena' block",
+		)
+	}
+	c.setExprArenaDepth(e, c.exprArenaDepth(e.Value))
 	return valType.Ok
 }
 
@@ -2199,9 +3093,57 @@ func (c *checker) checkMatch(m *ast.MatchExpr, isValue bool, expected *types.Typ
 	allReturn := true
 	allDiverge := true
 	sawAnyValueArm := false
+	subjectDepth := c.exprArenaDepth(m.Subject)
+	baseMoved := c.snapshotMoved()
+	mergedMoved := make(map[*binding]moveEntry)
+	anyNonDiverging := false
+	maxResultDepth := 0
+
+	moveMatchSubject := func(payloadType *types.Type, patSpan diag.Span) {
+		if payloadType == nil || !c.info.Registry.IsOwning(payloadType) {
+			return
+		}
+		switch subj := m.Subject.(type) {
+		case *ast.IdentExpr:
+			sb, found := c.scope.lookup(subj.Name)
+			if !found || sb.moved {
+				return
+			}
+			if sb.isBorrowedParam() {
+				c.error(
+					patSpan,
+					"E2017",
+					fmt.Sprintf("cannot move owning payload out of '%s' parameter '%s'", sb.paramMode.String(), sb.name),
+					fmt.Sprintf("declare parameter '%s' as 'take %s: %s' if ownership transfer is intended", sb.name, sb.name, sb.typ.String()),
+				)
+				return
+			}
+			if c.isActiveArenaPool(sb) {
+				c.error(
+					patSpan,
+					"E2019",
+					fmt.Sprintf("cannot move arena '%s' while it is active in an 'arena' block", sb.name),
+					"move the arena only outside its active 'arena' block",
+				)
+				return
+			}
+			sb.moved = true
+			sb.movedAt = patSpan
+		default:
+			if isPlaceProjection(m.Subject) {
+				c.error(
+					patSpan,
+					"E2017",
+					fmt.Sprintf("cannot move owning payload of type '%s' out of container/struct", payloadType.String()),
+					"match on a local variable or use a wildcard '_' binding instead",
+				)
+			}
+		}
+	}
 
 	for i := range m.Arms {
 		arm := &m.Arms[i]
+		c.restoreMoved(baseMoved)
 		prevScope := c.scope
 		armScope := newScope(prevScope)
 		c.scope = armScope
@@ -2246,12 +3188,18 @@ func (c *checker) checkMatch(m *ast.MatchExpr, isValue bool, expected *types.Typ
 						c.error(pat.Span, "E2015", fmt.Sprintf("unit variant '%s.%s' does not carry a payload to bind", enumDef.Name, v.Name), fmt.Sprintf("write '%s.%s' without parentheses", enumDef.Name, v.Name))
 					}
 				} else if pat.Binding != "" {
-					armScope.vars[pat.Binding] = binding{
-						name:    pat.Binding,
-						typ:     v.Payload,
-						mutable: false,
-						node:    arm,
-						span:    pat.Span,
+					moveMatchSubject(v.Payload, pat.Span)
+					bDepth := 0
+					if c.info.Registry.IsOwning(v.Payload) {
+						bDepth = subjectDepth
+					}
+					armScope.vars[pat.Binding] = &binding{
+						name:       pat.Binding,
+						typ:        v.Payload,
+						mutable:    false,
+						node:       arm,
+						span:       pat.Span,
+						arenaDepth: bDepth,
 					}
 					c.info.VarTypes[arm] = v.Payload
 				}
@@ -2264,12 +3212,18 @@ func (c *checker) checkMatch(m *ast.MatchExpr, isValue bool, expected *types.Typ
 					}
 					seenOk = true
 					if pat.Binding != "" {
-						armScope.vars[pat.Binding] = binding{
-							name:    pat.Binding,
-							typ:     subjectType.Ok,
-							mutable: false,
-							node:    arm,
-							span:    pat.Span,
+						moveMatchSubject(subjectType.Ok, pat.Span)
+						bDepth := 0
+						if c.info.Registry.IsOwning(subjectType.Ok) {
+							bDepth = subjectDepth
+						}
+						armScope.vars[pat.Binding] = &binding{
+							name:       pat.Binding,
+							typ:        subjectType.Ok,
+							mutable:    false,
+							node:       arm,
+							span:       pat.Span,
+							arenaDepth: bDepth,
 						}
 						c.info.VarTypes[arm] = subjectType.Ok
 					}
@@ -2279,12 +3233,18 @@ func (c *checker) checkMatch(m *ast.MatchExpr, isValue bool, expected *types.Typ
 					}
 					seenErr = true
 					if pat.Binding != "" {
-						armScope.vars[pat.Binding] = binding{
-							name:    pat.Binding,
-							typ:     subjectType.Err,
-							mutable: false,
-							node:    arm,
-							span:    pat.Span,
+						moveMatchSubject(subjectType.Err, pat.Span)
+						bDepth := 0
+						if c.info.Registry.IsOwning(subjectType.Err) {
+							bDepth = subjectDepth
+						}
+						armScope.vars[pat.Binding] = &binding{
+							name:       pat.Binding,
+							typ:        subjectType.Err,
+							mutable:    false,
+							node:       arm,
+							span:       pat.Span,
+							arenaDepth: bDepth,
 						}
 						c.info.VarTypes[arm] = subjectType.Err
 					}
@@ -2319,6 +3279,7 @@ func (c *checker) checkMatch(m *ast.MatchExpr, isValue bool, expected *types.Typ
 
 		var armType *types.Type
 		var armFlow flowResult
+		var armValueExpr ast.Expr
 		if arm.Block != nil {
 			armFlow = c.checkStmtsFlow(arm.Block.Stmts)
 			if arm.Tail != nil {
@@ -2343,6 +3304,7 @@ func (c *checker) checkMatch(m *ast.MatchExpr, isValue bool, expected *types.Typ
 					armType = types.TypeNever
 				} else {
 					armType = tailType
+					armValueExpr = arm.Tail
 				}
 			} else if armFlow.diverges {
 				armType = types.TypeNever
@@ -2367,8 +3329,18 @@ func (c *checker) checkMatch(m *ast.MatchExpr, isValue bool, expected *types.Typ
 					armFlow.diverges = true
 				}
 			}
+			if !armFlow.diverges {
+				armValueExpr = arm.Value
+			}
 		} else {
 			armType = types.TypeUnknown
+		}
+
+		if isValue && armValueExpr != nil && armType.Kind != types.Unknown && armType.Kind != types.Never {
+			if d := c.exprArenaDepth(armValueExpr); d > maxResultDepth {
+				maxResultDepth = d
+			}
+			c.moveValue(armValueExpr, armType)
 		}
 
 		if !armFlow.returns {
@@ -2376,6 +3348,8 @@ func (c *checker) checkMatch(m *ast.MatchExpr, isValue bool, expected *types.Typ
 		}
 		if !armFlow.diverges {
 			allDiverge = false
+			anyNonDiverging = true
+			mergeExistingMovedInto(mergedMoved, c.snapshotMoved(), baseMoved)
 		}
 
 		if isValue && armType.Kind != types.Never {
@@ -2396,6 +3370,14 @@ func (c *checker) checkMatch(m *ast.MatchExpr, isValue bool, expected *types.Typ
 
 		c.scope = prevScope
 	}
+	if anyNonDiverging {
+		post := copyMoved(baseMoved)
+		mergeExistingMovedInto(post, mergedMoved, baseMoved)
+		c.applyMoved(post)
+	} else {
+		c.applyMoved(baseMoved)
+	}
+	c.setExprArenaDepth(m, maxResultDepth)
 
 	// Exhaustiveness check.
 	exhaustive := seenWildcard
