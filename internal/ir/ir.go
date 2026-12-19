@@ -10,7 +10,7 @@ import (
 )
 
 // PassMode specifies how a parameter is passed to a function.
-// In v0.1, all parameters use PassRead.
+// In v0.2, `mut xs: []T` slice parameters use PassMut; all others use PassRead.
 type PassMode int
 
 const (
@@ -41,7 +41,7 @@ type TempID int
 type Local struct {
 	ID      TempID
 	Name    string
-	Type    types.Kind
+	Type    *types.Type
 	Mutable bool
 }
 
@@ -49,8 +49,43 @@ type Local struct {
 type Param struct {
 	ID   TempID
 	Name string
-	Type types.Kind
+	Type *types.Type
 	Mode PassMode
+}
+
+// PlaceStepKind identifies a single projection step in a Place path.
+type PlaceStepKind int
+
+const (
+	StepField PlaceStepKind = iota
+	StepIndex
+)
+
+var placeStepKindNames = [...]string{
+	StepField: "field",
+	StepIndex: "index",
+}
+
+// String returns the textual name of the place step kind.
+func (k PlaceStepKind) String() string {
+	if int(k) >= 0 && int(k) < len(placeStepKindNames) {
+		return placeStepKindNames[k]
+	}
+	return "unknown"
+}
+
+// PlaceStep is a single field or index projection off a Place root.
+type PlaceStep struct {
+	Kind  PlaceStepKind
+	Field string // for StepField
+	Index TempID // for StepIndex (i64 temp)
+}
+
+// Place identifies an addressable storage location (root param/local plus
+// zero or more field/index projection steps).
+type Place struct {
+	Root  TempID
+	Steps []PlaceStep
 }
 
 // Op identifies the operation performed by a Value expression.
@@ -81,33 +116,59 @@ const (
 	OpCall
 	OpPrint
 	OpPrintln
+	OpStructLit
+	OpArrayLit
+	OpArrayRepeat
+	OpSliceFromArr
+	OpSliceFromSlice
+	OpFieldGet
+	OpIndexGet
+	OpLen
+	OpEnumLit
+	OpResultOk
+	OpResultErr
+	OpTag
+	OpPayload
 )
 
 var opNames = [...]string{
-	OpAdd:        "add",
-	OpSub:        "sub",
-	OpMul:        "mul",
-	OpDiv:        "div",
-	OpMod:        "mod",
-	OpNeg:        "neg",
-	OpNot:        "not",
-	OpEq:         "eq",
-	OpNe:         "ne",
-	OpLt:         "lt",
-	OpLe:         "le",
-	OpGt:         "gt",
-	OpGe:         "ge",
-	OpAnd:        "and",
-	OpOr:         "or",
-	OpCast:       "cast",
-	OpConstInt:   "const_int",
-	OpConstFloat: "const_float",
-	OpConstBool:  "const_bool",
-	OpConstStr:   "const_str",
-	OpCopy:       "copy",
-	OpCall:       "call",
-	OpPrint:      "print",
-	OpPrintln:    "println",
+	OpAdd:            "add",
+	OpSub:            "sub",
+	OpMul:            "mul",
+	OpDiv:            "div",
+	OpMod:            "mod",
+	OpNeg:            "neg",
+	OpNot:            "not",
+	OpEq:             "eq",
+	OpNe:             "ne",
+	OpLt:             "lt",
+	OpLe:             "le",
+	OpGt:             "gt",
+	OpGe:             "ge",
+	OpAnd:            "and",
+	OpOr:             "or",
+	OpCast:           "cast",
+	OpConstInt:       "const_int",
+	OpConstFloat:     "const_float",
+	OpConstBool:      "const_bool",
+	OpConstStr:       "const_str",
+	OpCopy:           "copy",
+	OpCall:           "call",
+	OpPrint:          "print",
+	OpPrintln:        "println",
+	OpStructLit:      "struct_lit",
+	OpArrayLit:       "array_lit",
+	OpArrayRepeat:    "array_repeat",
+	OpSliceFromArr:   "slice_from_arr",
+	OpSliceFromSlice: "slice_from_slice",
+	OpFieldGet:       "field_get",
+	OpIndexGet:       "index_get",
+	OpLen:            "len",
+	OpEnumLit:        "enum_lit",
+	OpResultOk:       "result_ok",
+	OpResultErr:      "result_err",
+	OpTag:            "tag",
+	OpPayload:        "payload",
 }
 
 // String returns a human-readable name for the IR op.
@@ -120,17 +181,25 @@ func (o Op) String() string {
 
 // Value represents a flat, typed IR value expression.
 type Value struct {
-	Op       Op
-	Type     types.Kind
-	Left     TempID
-	Right    TempID
-	IntVal   int64
-	FloatVal float64
-	BoolVal  bool
-	StrVal   string
-	Callee   string
-	Args     []TempID
-	SrcType  types.Kind
+	Op         Op
+	Type       *types.Type
+	Left       TempID
+	Right      TempID
+	IntVal     int64
+	UintVal    uint64
+	FloatVal   float64
+	BoolVal    bool
+	StrVal     string
+	Callee     string
+	Args       []TempID
+	SrcType    *types.Type
+	FieldName  string   // OpFieldGet
+	FieldNames []string // OpStructLit (matching Args order)
+	Tag        int32    // OpEnumLit, OpPayload
+	HasPayload bool     // OpEnumLit
+	HasBounds  bool     // OpSliceFromArr, OpSliceFromSlice (Args = [startT, endT])
+	HasPlace   bool     // OpSliceFromArr (true when SrcPlace holds addressable array storage)
+	SrcPlace   Place    // OpSliceFromArr source storage when HasPlace is true
 }
 
 // Stmt is implemented by every IR statement node.
@@ -157,6 +226,16 @@ type AssignStmt struct {
 
 func (s *AssignStmt) stmtNode()           {}
 func (s *AssignStmt) NodeSpan() diag.Span { return s.Span }
+
+// AssignPlaceStmt writes Value into the addressable storage at Target.
+type AssignPlaceStmt struct {
+	Target Place
+	Value  TempID
+	Span   diag.Span
+}
+
+func (s *AssignPlaceStmt) stmtNode()           {}
+func (s *AssignPlaceStmt) NodeSpan() diag.Span { return s.Span }
 
 // IfStmt branches on Cond. Else may be nil.
 type IfStmt struct {
@@ -221,12 +300,13 @@ type Function struct {
 	Name   string
 	Params []Param
 	Locals []Local
-	Return types.Kind
+	Return *types.Type
 	Body   *Block
 	Span   diag.Span
 }
 
 // Module is the top-level lowered IR program.
 type Module struct {
-	Funcs []*Function
+	Registry *types.Registry
+	Funcs    []*Function
 }

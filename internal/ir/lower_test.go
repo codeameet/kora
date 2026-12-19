@@ -64,6 +64,52 @@ func countCalls(block *ir.Block, callee string) int {
 	return n
 }
 
+func countAssignsTo(block *ir.Block, target ir.TempID) int {
+	if block == nil {
+		return 0
+	}
+	n := 0
+	for _, stmt := range block.Stmts {
+		switch s := stmt.(type) {
+		case *ir.Block:
+			n += countAssignsTo(s, target)
+		case *ir.AssignStmt:
+			if s.Target == target {
+				n++
+			}
+		case *ir.IfStmt:
+			n += countAssignsTo(s.Then, target)
+			n += countAssignsTo(s.Else, target)
+		case *ir.WhileStmt:
+			n += countAssignsTo(s.CondBlock, target)
+			n += countAssignsTo(s.Body, target)
+		}
+	}
+	return n
+}
+
+func collectAssigns(block *ir.Block) []*ir.AssignStmt {
+	if block == nil {
+		return nil
+	}
+	var out []*ir.AssignStmt
+	for _, stmt := range block.Stmts {
+		switch s := stmt.(type) {
+		case *ir.Block:
+			out = append(out, collectAssigns(s)...)
+		case *ir.AssignStmt:
+			out = append(out, s)
+		case *ir.IfStmt:
+			out = append(out, collectAssigns(s.Then)...)
+			out = append(out, collectAssigns(s.Else)...)
+		case *ir.WhileStmt:
+			out = append(out, collectAssigns(s.CondBlock)...)
+			out = append(out, collectAssigns(s.Body)...)
+		}
+	}
+	return out
+}
+
 func findFirstWhile(block *ir.Block) *ir.WhileStmt {
 	if block == nil {
 		return nil
@@ -105,6 +151,15 @@ func findFirstIf(block *ir.Block) *ir.IfStmt {
 	return nil
 }
 
+func findLocal(fn *ir.Function, id ir.TempID) (ir.Local, bool) {
+	for _, l := range fn.Locals {
+		if l.ID == id {
+			return l, true
+		}
+	}
+	return ir.Local{}, false
+}
+
 func TestLowerForLoopSingleEval(t *testing.T) {
 	src := `
 fn start() -> i64 {
@@ -124,9 +179,11 @@ fn main() {
 }
 `
 	mod := lowerSource(t, src)
+	if mod.Registry == nil {
+		t.Fatalf("expected non-nil Module.Registry")
+	}
 	mainFn := findFunc(t, mod, "main")
 
-	// start() and end() must each be evaluated exactly once across the entire function.
 	if got := countCalls(mainFn.Body, "start"); got != 1 {
 		t.Fatalf("expected start() to be called exactly once, got %d", got)
 	}
@@ -134,7 +191,6 @@ fn main() {
 		t.Fatalf("expected end() to be called exactly once, got %d", got)
 	}
 
-	// Verify the loop is wrapped in an if (start < end) guard containing a WhileStmt.
 	guard := findFirstIf(mainFn.Body)
 	if guard == nil {
 		t.Fatalf("expected IfStmt guard (start < end) around lowered for loop")
@@ -144,7 +200,6 @@ fn main() {
 		t.Fatalf("expected WhileStmt inside for-loop guard's Then branch")
 	}
 
-	// Neither start() nor end() may appear inside CondBlock or Body.
 	if got := countCalls(ws.CondBlock, "start"); got != 0 {
 		t.Fatalf("start() must not be called inside WhileStmt.CondBlock, got %d", got)
 	}
@@ -158,7 +213,6 @@ fn main() {
 		t.Fatalf("end() must not be called inside WhileStmt.Body, got %d", got)
 	}
 
-	// Verify the guard condition came from OpLt (start < end).
 	foundLt := false
 	for _, stmt := range mainFn.Body.Stmts {
 		if as, ok := stmt.(*ir.AssignStmt); ok && as.Target == guard.Cond && as.Value.Op == ir.OpLt {
@@ -170,8 +224,6 @@ fn main() {
 		t.Fatalf("expected guard condition to be computed with OpLt (start < end)")
 	}
 
-	// Verify the first statement of WhileStmt.Body is the overflow-free `first` step header:
-	// if first { first = false; i = start } else { if i == end - 1 { break }; i = i + 1 }
 	if len(ws.Body.Stmts) < 2 {
 		t.Fatalf("expected WhileStmt.Body to contain step header + lowered body, got %d stmt(s)", len(ws.Body.Stmts))
 	}
@@ -183,7 +235,6 @@ fn main() {
 		t.Fatalf("expected step header IfStmt to have Else branch for increment/break")
 	}
 
-	// Confirm Else branch checks OpSub (end - 1), OpEq (i == end - 1), contains BreakStmt, and OpAdd (i + 1).
 	var hasSub, hasEq, hasBreak, hasAdd bool
 	for _, stmt := range header.Else.Stmts {
 		switch s := stmt.(type) {
@@ -236,7 +287,6 @@ fn main() {
 		t.Fatalf("expected 2 IfStmts for short-circuit `and` and `or`, got %d", len(ifs))
 	}
 
-	// For `a = lhs() and rhs()`: rhs() must run ONLY in Then branch, Else sets false.
 	andIf := ifs[0]
 	if andIf.Then == nil || andIf.Else == nil {
 		t.Fatalf("expected short-circuit `and` IfStmt to have both Then and Else branches")
@@ -257,7 +307,6 @@ fn main() {
 		t.Fatalf("expected Else branch of `and` to assign false")
 	}
 
-	// For `b = lhs() or rhs()`: Then sets true, rhs() must run ONLY in Else branch.
 	orIf := ifs[1]
 	if orIf.Then == nil || orIf.Else == nil {
 		t.Fatalf("expected short-circuit `or` IfStmt to have both Then and Else branches")
@@ -298,7 +347,7 @@ fn main() {
 			t.Fatalf("expected param %q to have PassRead, got %v", p.Name, p.Mode)
 		}
 	}
-	if addFn.Return != types.I64 {
+	if !addFn.Return.Equal(types.TypeI64) {
 		t.Fatalf("expected add return type i64, got %v", addFn.Return)
 	}
 }
@@ -315,7 +364,7 @@ fn main() {
 
 	var foundMin, foundMax bool
 	for _, stmt := range mainFn.Body.Stmts {
-		if as, ok := stmt.(*ir.AssignStmt); ok && as.Value.Op == ir.OpConstInt {
+		if as, ok := stmt.(*ir.AssignStmt); ok && as.Value.Op == ir.OpConstInt && as.Value.Type.Equal(types.TypeI64) {
 			if as.Value.IntVal == math.MinInt64 {
 				foundMin = true
 			}
@@ -355,7 +404,6 @@ fn main() {
 	if ws.NodeSpan().Line != 6 {
 		t.Fatalf("expected while stmt span line 6, got %d", ws.NodeSpan().Line)
 	}
-	// println("loop") lowers to AssignStmt(OpConstStr) + CallStmt(OpPrintln).
 	if len(ws.Body.Stmts) != 2 {
 		t.Fatalf("expected 2 stmts in while body, got %d", len(ws.Body.Stmts))
 	}
@@ -399,7 +447,6 @@ fn main() {
 		t.Fatalf("expected distinct TempIDs for shadowed 'x', both are %d", xLocals[0].ID)
 	}
 
-	// Verify the inner `let x = x + 2` reads the outer `x` (xLocals[0].ID).
 	innerBlock, ok := mainFn.Body.Stmts[2].(*ir.Block)
 	if !ok {
 		t.Fatalf("expected nested Block at stmt 2, got %T", mainFn.Body.Stmts[2])
@@ -434,13 +481,13 @@ fn main() {
 	for _, stmt := range mainFn.Body.Stmts {
 		switch s := stmt.(type) {
 		case *ir.AssignStmt:
-			if s.Value.Op == ir.OpCast && s.Value.SrcType == types.I64 && s.Value.Type == types.F64 {
+			if s.Value.Op == ir.OpCast && s.Value.SrcType.Equal(types.TypeI64) && s.Value.Type.Equal(types.TypeF64) {
 				hasCast = true
 			}
-			if s.Value.Op == ir.OpNeg && s.Value.Type == types.I64 {
+			if s.Value.Op == ir.OpNeg && s.Value.Type.Equal(types.TypeI64) {
 				hasNeg = true
 			}
-			if s.Value.Op == ir.OpNot && s.Value.Type == types.Bool {
+			if s.Value.Op == ir.OpNot && s.Value.Type.Equal(types.TypeBool) {
 				hasNot = true
 			}
 		case *ir.CallStmt:
@@ -451,5 +498,500 @@ fn main() {
 	}
 	if !hasCast || !hasNeg || !hasNot || !hasPrint {
 		t.Fatalf("missing expected ops: cast=%v neg=%v not=%v print=%v", hasCast, hasNeg, hasNot, hasPrint)
+	}
+}
+
+// --- v0.2 Tests ---
+
+func TestLowerPassMutForSliceParam(t *testing.T) {
+	src := `
+fn update(mut xs: []i32, ys: []i32, n: i64) {
+	xs[n] = ys[n]
+}
+fn main() {
+	let mut a: [i32; 2] = [1, 2]
+	let b: [i32; 2] = [3, 4]
+	update(a, b, 0)
+}
+`
+	mod := lowerSource(t, src)
+	fn := findFunc(t, mod, "update")
+	if len(fn.Params) != 3 {
+		t.Fatalf("expected 3 params, got %d", len(fn.Params))
+	}
+	if fn.Params[0].Mode != ir.PassMut {
+		t.Fatalf("expected mut slice param xs to have PassMut, got %v", fn.Params[0].Mode)
+	}
+	if !fn.Params[0].Type.Equal(types.NewSlice(types.TypeI32)) {
+		t.Fatalf("expected xs type []i32, got %v", fn.Params[0].Type)
+	}
+	if fn.Params[1].Mode != ir.PassRead {
+		t.Fatalf("expected read-only slice param ys to have PassRead, got %v", fn.Params[1].Mode)
+	}
+	if fn.Params[2].Mode != ir.PassRead {
+		t.Fatalf("expected scalar param n to have PassRead, got %v", fn.Params[2].Mode)
+	}
+}
+
+func TestLowerArrayRepeatSingleEval(t *testing.T) {
+	src := `
+fn make_val() -> i32 {
+	return 7
+}
+fn main() {
+	let arr: [i32; 4] = [make_val(); 4]
+}
+`
+	mod := lowerSource(t, src)
+	mainFn := findFunc(t, mod, "main")
+
+	if got := countCalls(mainFn.Body, "make_val"); got != 1 {
+		t.Fatalf("expected make_val() to be called exactly once for [make_val(); 4], got %d", got)
+	}
+
+	var callTemp ir.TempID
+	var repeatVal *ir.Value
+	for _, stmt := range mainFn.Body.Stmts {
+		as, ok := stmt.(*ir.AssignStmt)
+		if !ok {
+			continue
+		}
+		if as.Value.Op == ir.OpCall && as.Value.Callee == "make_val" {
+			callTemp = as.Target
+		}
+		if as.Value.Op == ir.OpArrayRepeat {
+			v := as.Value
+			repeatVal = &v
+		}
+	}
+	if repeatVal == nil {
+		t.Fatalf("expected OpArrayRepeat in main")
+	}
+	if repeatVal.Left != callTemp || repeatVal.IntVal != 4 {
+		t.Fatalf("expected OpArrayRepeat(Left=%d, IntVal=4), got Left=%d IntVal=%d",
+			callTemp, repeatVal.Left, repeatVal.IntVal)
+	}
+	if !repeatVal.Type.Equal(types.NewArray(types.TypeI32, 4)) {
+		t.Fatalf("expected OpArrayRepeat type [i32; 4], got %v", repeatVal.Type)
+	}
+}
+
+func TestLowerPlaceAssignment(t *testing.T) {
+	src := `
+struct Joint {
+	torque: f64,
+}
+fn main() {
+	let mut a: [Joint; 2] = [Joint { torque: 0.0 }, Joint { torque: 0.0 }]
+	let i = 1
+	a[i].torque = 1.5
+}
+`
+	mod := lowerSource(t, src)
+	mainFn := findFunc(t, mod, "main")
+
+	var aID ir.TempID
+	for _, l := range mainFn.Locals {
+		if l.Name == "a" {
+			aID = l.ID
+		}
+	}
+	if aID == 0 {
+		t.Fatalf("expected local 'a'")
+	}
+
+	var placeStmt *ir.AssignPlaceStmt
+	for _, stmt := range mainFn.Body.Stmts {
+		if ap, ok := stmt.(*ir.AssignPlaceStmt); ok {
+			placeStmt = ap
+		}
+	}
+	if placeStmt == nil {
+		t.Fatalf("expected AssignPlaceStmt for a[i].torque = 1.5")
+	}
+	if placeStmt.Target.Root != aID {
+		t.Fatalf("expected place root %d ('a'), got %d", aID, placeStmt.Target.Root)
+	}
+	if len(placeStmt.Target.Steps) != 2 {
+		t.Fatalf("expected 2 place steps, got %d", len(placeStmt.Target.Steps))
+	}
+	if placeStmt.Target.Steps[0].Kind != ir.StepIndex || placeStmt.Target.Steps[0].Index == 0 {
+		t.Fatalf("expected step 0 StepIndex with non-zero temp, got %+v", placeStmt.Target.Steps[0])
+	}
+	if placeStmt.Target.Steps[1].Kind != ir.StepField || placeStmt.Target.Steps[1].Field != "torque" {
+		t.Fatalf("expected step 1 StepField(\"torque\"), got %+v", placeStmt.Target.Steps[1])
+	}
+}
+
+func TestLowerSliceFromArrAndRvalueTemp(t *testing.T) {
+	src := `
+struct Robot {
+	joints: [i64; 3],
+}
+fn foo(xs: []i64) -> i64 {
+	return xs.len
+}
+fn main() {
+	let arr: [i64; 3] = [1, 2, 3]
+	let r = Robot { joints: [4, 5, 6] }
+	let n1 = foo(arr)
+	let n2 = foo([1, 2, 3])
+	let s = r.joints[1..3]
+}
+`
+	mod := lowerSource(t, src)
+	mainFn := findFunc(t, mod, "main")
+
+	var arrID, rID ir.TempID
+	for _, l := range mainFn.Locals {
+		switch l.Name {
+		case "arr":
+			arrID = l.ID
+		case "r":
+			rID = l.ID
+		}
+	}
+
+	var slices []ir.Value
+	for _, as := range collectAssigns(mainFn.Body) {
+		if as.Value.Op == ir.OpSliceFromArr {
+			slices = append(slices, as.Value)
+		}
+	}
+	if len(slices) != 3 {
+		t.Fatalf("expected 3 OpSliceFromArr ops (arr, rvalue, r.joints[1..3]), got %d", len(slices))
+	}
+
+	// 1. foo(arr): SrcPlace points directly at `arr` (no hidden copy).
+	s0 := slices[0]
+	if !s0.HasPlace || s0.SrcPlace.Root != arrID || len(s0.SrcPlace.Steps) != 0 {
+		t.Fatalf("expected foo(arr) SrcPlace to point directly to arr (%d), got HasPlace=%v %+v", arrID, s0.HasPlace, s0.SrcPlace)
+	}
+	if s0.HasBounds {
+		t.Fatalf("expected foo(arr) to have HasBounds=false")
+	}
+
+	// 2. foo([1, 2, 3]): SrcPlace points at a hidden unnamed local temp of type [i64; 3].
+	s1 := slices[1]
+	if !s1.HasPlace || s1.SrcPlace.Root == arrID || len(s1.SrcPlace.Steps) != 0 {
+		t.Fatalf("expected foo([1, 2, 3]) SrcPlace to point to hidden local temp, got %+v", s1.SrcPlace)
+	}
+	tmpLocal, ok := findLocal(mainFn, s1.SrcPlace.Root)
+	if !ok || tmpLocal.Name != "" || !tmpLocal.Type.Equal(types.NewArray(types.TypeI64, 3)) {
+		t.Fatalf("expected unnamed [i64; 3] temp local for rvalue slice, got %+v (found=%v)", tmpLocal, ok)
+	}
+
+	// 3. r.joints[1..3]: SrcPlace points to r.joints with HasBounds=true and 2 bound temps.
+	s2 := slices[2]
+	if !s2.HasPlace || s2.SrcPlace.Root != rID || len(s2.SrcPlace.Steps) != 1 ||
+		s2.SrcPlace.Steps[0].Kind != ir.StepField || s2.SrcPlace.Steps[0].Field != "joints" {
+		t.Fatalf("expected r.joints[1..3] SrcPlace at r.joints, got %+v", s2.SrcPlace)
+	}
+	if !s2.HasBounds || len(s2.Args) != 2 {
+		t.Fatalf("expected r.joints[1..3] HasBounds=true with 2 bound temps, got HasBounds=%v Args=%v", s2.HasBounds, s2.Args)
+	}
+}
+
+func TestLowerMatchAndDivergingArm(t *testing.T) {
+	src := `
+enum Msg {
+	Ping,
+	Data(i32),
+}
+fn get_res() -> Result<i32, str> {
+	return Ok(10)
+}
+fn handle() -> Result<i32, str> {
+	let v = match get_res() {
+		Ok(x) => x,
+		Err(e) => return Err(e),
+	}
+	return Ok(v)
+}
+fn main() {
+	let m = Msg.Data(42)
+	let out: i32 = match m {
+		Msg.Ping => 0,
+		Msg.Data(d) => d,
+	}
+}
+`
+	mod := lowerSource(t, src)
+	handleFn := findFunc(t, mod, "handle")
+
+	// Subject `get_res()` must be evaluated exactly once.
+	if got := countCalls(handleFn.Body, "get_res"); got != 1 {
+		t.Fatalf("expected get_res() to be called exactly once, got %d", got)
+	}
+
+	// Find `v` copy target and the matchResultT it copies from.
+	var vID, matchResID ir.TempID
+	for _, l := range handleFn.Locals {
+		if l.Name == "v" {
+			vID = l.ID
+		}
+	}
+	for _, as := range collectAssigns(handleFn.Body) {
+		if as.Target == vID && as.Value.Op == ir.OpCopy {
+			matchResID = as.Value.Left
+		}
+	}
+	if matchResID == 0 {
+		t.Fatalf("expected let v to copy from match result temp")
+	}
+
+	// Only Ok(x) arm should assign matchResID; bare `return Err(e)` arm must skip assigning it.
+	if got := countAssignsTo(handleFn.Body, matchResID); got != 1 {
+		t.Fatalf("expected matchResultT (%d) to be assigned exactly once (skipping diverging Err arm), got %d", matchResID, got)
+	}
+
+	// Verify Err payload binding `e` is bound once with OpPayload(Tag=1).
+	var payloadErrCount int
+	var hasRet bool
+	ifStmt := findFirstIf(handleFn.Body)
+	if ifStmt == nil || ifStmt.Else == nil {
+		t.Fatalf("expected IfStmt with Else for Result match")
+	}
+	for _, stmt := range ifStmt.Else.Stmts {
+		if as, ok := stmt.(*ir.AssignStmt); ok && as.Value.Op == ir.OpPayload && as.Value.Tag == 1 {
+			payloadErrCount++
+		}
+		if _, ok := stmt.(*ir.ReturnStmt); ok {
+			hasRet = true
+		}
+	}
+	if payloadErrCount != 1 || !hasRet {
+		t.Fatalf("expected Err arm to bind payload once (got %d) and emit ReturnStmt (got %v)", payloadErrCount, hasRet)
+	}
+
+	// Verify enum literal & match payload binding in main.
+	mainFn := findFunc(t, mod, "main")
+	var hasEnumLit, hasTag, hasEnumPayload bool
+	for _, as := range collectAssigns(mainFn.Body) {
+		if as.Value.Op == ir.OpEnumLit && as.Value.HasPayload && as.Value.Tag == 1 {
+			hasEnumLit = true
+		}
+		if as.Value.Op == ir.OpTag {
+			hasTag = true
+		}
+		if as.Value.Op == ir.OpPayload && as.Value.Tag == 1 && as.Value.Type.Equal(types.TypeI32) {
+			hasEnumPayload = true
+		}
+	}
+	if !hasEnumLit || !hasTag || !hasEnumPayload {
+		t.Fatalf("missing expected enum match ops: lit=%v tag=%v payload=%v", hasEnumLit, hasTag, hasEnumPayload)
+	}
+}
+
+func TestLowerTryOperator(t *testing.T) {
+	src := `
+fn step() -> Result<i32, str> {
+	return Ok(12)
+}
+fn outer() -> Result<i64, str> {
+	let x: i32 = step()?
+	return Ok(x as i64)
+}
+fn main() {}
+`
+	mod := lowerSource(t, src)
+	outerFn := findFunc(t, mod, "outer")
+	wantFnRet := types.NewResult(types.TypeI64, types.TypeStr)
+	if !outerFn.Return.Equal(wantFnRet) {
+		t.Fatalf("expected outer return type %s, got %s", wantFnRet, outerFn.Return)
+	}
+
+	if got := countCalls(outerFn.Body, "step"); got != 1 {
+		t.Fatalf("expected step() called once, got %d", got)
+	}
+
+	ifStmt := findFirstIf(outerFn.Body)
+	if ifStmt == nil {
+		t.Fatalf("expected IfStmt generated by `?` operator")
+	}
+
+	// Err branch must construct OpResultErr with the ENCLOSING function's Result<i64, str> type and return it.
+	var errResTemp ir.TempID
+	var hasErrPayload, hasErrReturn bool
+	for _, stmt := range ifStmt.Then.Stmts {
+		switch s := stmt.(type) {
+		case *ir.AssignStmt:
+			if s.Value.Op == ir.OpPayload && s.Value.Tag == 1 && s.Value.Type.Equal(types.TypeStr) {
+				hasErrPayload = true
+			}
+			if s.Value.Op == ir.OpResultErr {
+				if !s.Value.Type.Equal(wantFnRet) {
+					t.Fatalf("expected OpResultErr type to be enclosing fn return %s, got %s", wantFnRet, s.Value.Type)
+				}
+				errResTemp = s.Target
+			}
+		case *ir.ReturnStmt:
+			if s.HasValue && s.Value == errResTemp && errResTemp != 0 {
+				hasErrReturn = true
+			}
+		}
+	}
+	if !hasErrPayload || !hasErrReturn {
+		t.Fatalf("expected `?` Err branch to extract payload (got %v) and return enclosing Result (got %v)", hasErrPayload, hasErrReturn)
+	}
+
+	// Fallthrough must extract Ok payload (tag 0) of type i32.
+	var hasOkPayload bool
+	for _, stmt := range outerFn.Body.Stmts {
+		if as, ok := stmt.(*ir.AssignStmt); ok && as.Value.Op == ir.OpPayload && as.Value.Tag == 0 && as.Value.Type.Equal(types.TypeI32) {
+			hasOkPayload = true
+		}
+	}
+	if !hasOkPayload {
+		t.Fatalf("expected `?` fallthrough to extract Ok payload (tag=0, type=i32)")
+	}
+}
+
+func TestLowerFuncSeparateBodyScope(t *testing.T) {
+	src := `
+fn f(x: i64) -> i64 {
+	let x = x + 2
+	return x
+}
+fn main() {
+	let y = f(1)
+}
+`
+	mod := lowerSource(t, src)
+	fn := findFunc(t, mod, "f")
+	if len(fn.Params) != 1 {
+		t.Fatalf("expected 1 param on f, got %d", len(fn.Params))
+	}
+	paramID := fn.Params[0].ID
+
+	var innerX ir.Local
+	var found bool
+	for _, l := range fn.Locals {
+		if l.Name == "x" {
+			innerX = l
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected inner local named 'x' in f")
+	}
+	if innerX.ID == paramID {
+		t.Fatalf("expected inner 'x' TempID to differ from param 'x' TempID (%d)", paramID)
+	}
+
+	// Verify `let x = x + 2` reads the parameter ID, and `return x` returns the inner local ID.
+	var readParam, returnedInner bool
+	for _, stmt := range fn.Body.Stmts {
+		switch s := stmt.(type) {
+		case *ir.AssignStmt:
+			if s.Value.Op == ir.OpAdd && s.Value.Left == paramID {
+				readParam = true
+			}
+		case *ir.ReturnStmt:
+			if s.HasValue && s.Value == innerX.ID {
+				returnedInner = true
+			}
+		}
+	}
+	if !readParam || !returnedInner {
+		t.Fatalf("expected inner `let x = x + 2` to read param (got %v) and return inner x (got %v)", readParam, returnedInner)
+	}
+}
+
+func TestLowerUint64MaxAndF32Suffix(t *testing.T) {
+	src := `
+fn main() {
+	let maxu: u64 = 18446744073709551615u64
+	let zero: f32 = 0f32
+}
+`
+	mod := lowerSource(t, src)
+	mainFn := findFunc(t, mod, "main")
+
+	var foundMaxU, foundZeroF32 bool
+	for _, stmt := range mainFn.Body.Stmts {
+		as, ok := stmt.(*ir.AssignStmt)
+		if !ok {
+			continue
+		}
+		if as.Value.Op == ir.OpConstInt && as.Value.Type.Equal(types.TypeU64) && as.Value.UintVal == math.MaxUint64 {
+			foundMaxU = true
+		}
+		if as.Value.Op == ir.OpConstFloat && as.Value.Type.Equal(types.TypeF32) && as.Value.FloatVal == 0 {
+			foundZeroF32 = true
+		}
+	}
+	if !foundMaxU {
+		t.Fatalf("expected OpConstInt(u64) with UintVal=%d", uint64(math.MaxUint64))
+	}
+	if !foundZeroF32 {
+		t.Fatalf("expected OpConstFloat(f32) with FloatVal=0 for 0f32")
+	}
+}
+
+func TestLowerAggregatesAndSubSlicing(t *testing.T) {
+	src := `
+struct Pair {
+	a: i32,
+	b: i32,
+}
+enum Mode {
+	Idle,
+	Run,
+}
+fn main() {
+	let p = Pair { b: 2, a: 1 }
+	let x: i32 = p.a
+	let m = Mode.Idle
+	let arr: [i32; 4] = [10, 20, 30, 40]
+	let s: []i32 = arr
+	let sub = s[1..3]
+	let n = sub.len
+	let elem = sub[0]
+	let flag = match m {
+		Mode.Idle => true,
+		_ => false,
+	}
+	let chosen = match flag {
+		true => 1i32,
+		false => 2i32,
+	}
+}
+`
+	mod := lowerSource(t, src)
+	mainFn := findFunc(t, mod, "main")
+
+	var hasStructLit, hasFieldGet, hasUnitEnum, hasSliceFromSlice, hasLen, hasIndexGet bool
+	for _, as := range collectAssigns(mainFn.Body) {
+		switch as.Value.Op {
+		case ir.OpStructLit:
+			if len(as.Value.FieldNames) == 2 && as.Value.FieldNames[0] == "b" && as.Value.FieldNames[1] == "a" {
+				hasStructLit = true
+			}
+		case ir.OpFieldGet:
+			if as.Value.FieldName == "a" && as.Value.Type.Equal(types.TypeI32) {
+				hasFieldGet = true
+			}
+		case ir.OpEnumLit:
+			if !as.Value.HasPayload && as.Value.Tag == 0 {
+				hasUnitEnum = true
+			}
+		case ir.OpSliceFromSlice:
+			if as.Value.HasBounds && len(as.Value.Args) == 2 {
+				hasSliceFromSlice = true
+			}
+		case ir.OpLen:
+			if as.Value.Type.Equal(types.TypeI64) {
+				hasLen = true
+			}
+		case ir.OpIndexGet:
+			if as.Value.Type.Equal(types.TypeI32) {
+				hasIndexGet = true
+			}
+		}
+	}
+	if !hasStructLit || !hasFieldGet || !hasUnitEnum || !hasSliceFromSlice || !hasLen || !hasIndexGet {
+		t.Fatalf("missing expected aggregate ops: structLit=%v fieldGet=%v unitEnum=%v sliceFromSlice=%v len=%v indexGet=%v",
+			hasStructLit, hasFieldGet, hasUnitEnum, hasSliceFromSlice, hasLen, hasIndexGet)
 	}
 }
