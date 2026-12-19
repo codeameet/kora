@@ -1,0 +1,69 @@
+enum Mode {
+    Idle
+    Run
+    Stop
+}
+
+enum Event {
+    Tick
+    Value(i32)
+    Error(i32)
+}
+
+fn handle_or_bail(ev: Event) -> i32 {
+    let v: i32 = match ev {
+        Event.Tick => 1
+        Event.Value(x) => {
+            let doubled = x * 2
+            doubled + 1
+        }
+        Event.Error(code) => return -code
+    }
+    return v
+}
+
+fn wildcard_score(ev: Event) -> i32 {
+    return match ev {
+        Event.Value(x) => x
+        _ => -1
+    }
+}
+
+fn main() {
+    let m1 = Mode.Run
+    let m2 = Mode.Run
+    let m3 = Mode.Stop
+    println(m1 == m2)
+    println(m1 != m3)
+    println(m1 == m3)
+
+    println(handle_or_bail(Event.Tick))
+    println(handle_or_bail(Event.Value(5)))
+    println(handle_or_bail(Event.Error(7)))
+
+    println(wildcard_score(Event.Value(42)))
+    println(wildcard_score(Event.Tick))
+
+    let flag = true
+    let label = match flag {
+        true => "yes"
+        false => "no"
+    }
+    println(label)
+
+    let mut acc = 0
+    for i in 0..6 {
+        let stop = match i == 4 {
+            true => break
+            false => false
+        }
+        let skip = match i == 2 {
+            true => continue
+            false => stop
+        }
+        if not skip {
+            acc = acc + i
+        }
+    }
+    println(acc)
+}

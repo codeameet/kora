@@ -300,4 +300,288 @@ func TestE2E(t *testing.T) {
 			t.Fatalf("standalone stdout mismatch:\ngot:\n%q\nwant:\n%q", got, want)
 		}
 	})
+
+	t.Run("robotics_v02_example", func(t *testing.T) {
+		stdout, stderr, code, err := runCmd(koraBin, "run", filepath.Join("examples", "robotics_v02.kora"))
+		if err != nil {
+			t.Fatalf("exec error: %v", err)
+		}
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d; stderr:\n%s", code, stderr)
+		}
+		want := strings.Join([]string{
+			"avg:",
+			"1.25",
+			"idle:",
+			"0",
+			"reading:",
+			"1.25",
+			"fault:",
+			"sensor fault",
+			"cmd_enabled:",
+			"true",
+			"cmd_torque:",
+			"0.75",
+		}, "\n") + "\n"
+		if got := normalizeNewlines(stdout); got != want {
+			t.Fatalf("stdout mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("v02_happy_paths", func(t *testing.T) {
+		cases := []struct {
+			name string
+			file string
+			want string
+		}{
+			{
+				name: "v02_widths_and_casts",
+				file: filepath.Join("testdata", "v02_widths_and_casts.kora"),
+				want: strings.Join([]string{
+					"-128",
+					"-120",
+					"-32000",
+					"100000",
+					"-9000000000",
+					"42",
+					"50",
+					"65000",
+					"4000000000",
+					"18446744073709551615",
+					"1.5",
+					"0",
+					"3.25",
+					"7",
+					"0.25",
+					"-5",
+					"-128",
+					"42",
+					"200",
+					"-32000",
+					"100000",
+					"1.5",
+					"3.25",
+					"12",
+					"255",
+					"-128",
+					"60000",
+					"127",
+					"0",
+					"-3",
+				}, "\n") + "\n",
+			},
+			{
+				name: "v02_structs_arrays",
+				file: filepath.Join("testdata", "v02_structs_arrays.kora"),
+				want: strings.Join([]string{
+					"3.5",
+					"1",
+					"true",
+					"make_val_called",
+					"4",
+					"7",
+					"7",
+					"0.5",
+					"4.25",
+					"true",
+				}, "\n") + "\n",
+			},
+			{
+				name: "v02_slices",
+				file: filepath.Join("testdata", "v02_slices.kora"),
+				want: strings.Join([]string{
+					"4",
+					"10",
+					"2",
+					"5",
+					"11",
+					"12",
+					"13",
+					"14",
+					"6",
+					"3",
+				}, "\n") + "\n",
+			},
+			{
+				name: "v02_enums_match",
+				file: filepath.Join("testdata", "v02_enums_match.kora"),
+				want: strings.Join([]string{
+					"true",
+					"true",
+					"false",
+					"1",
+					"11",
+					"-7",
+					"42",
+					"-1",
+					"yes",
+					"4",
+				}, "\n") + "\n",
+			},
+			{
+				name: "v02_result_try",
+				file: filepath.Join("testdata", "v02_result_try.kora"),
+				want: strings.Join([]string{
+					"ok",
+					"12",
+					"err",
+					"non-positive",
+					"ok",
+					"12",
+					"err",
+					"non-positive",
+				}, "\n") + "\n",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				stdout, stderr, code, err := runCmd(koraBin, "run", tc.file)
+				if err != nil {
+					t.Fatalf("exec error: %v", err)
+				}
+				if code != 0 {
+					t.Fatalf("expected exit 0, got %d; stderr:\n%s", code, stderr)
+				}
+				got := normalizeNewlines(stdout)
+				if got != tc.want {
+					t.Fatalf("stdout mismatch:\ngot:\n%q\nwant:\n%q", got, tc.want)
+				}
+				if tc.name == "v02_structs_arrays" {
+					if c := strings.Count(got, "make_val_called"); c != 1 {
+						t.Fatalf("expected make_val_called exactly once, got %d in %q", c, got)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("v02_runtime_traps", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			file        string
+			stderrMatch string
+		}{
+			{
+				name:        "v02_trap_u8_underflow",
+				file:        filepath.Join("testdata", "v02_trap_u8_underflow.kora"),
+				stderrMatch: "underflow",
+			},
+			{
+				name:        "v02_trap_u8_overflow",
+				file:        filepath.Join("testdata", "v02_trap_u8_overflow.kora"),
+				stderrMatch: "overflow",
+			},
+			{
+				name:        "v02_trap_float_neg_to_u8",
+				file:        filepath.Join("testdata", "v02_trap_float_neg_to_u8.kora"),
+				stderrMatch: "out of range",
+			},
+			{
+				name:        "v02_trap_float_over_u8",
+				file:        filepath.Join("testdata", "v02_trap_float_over_u8.kora"),
+				stderrMatch: "out of range",
+			},
+			{
+				name:        "v02_trap_index_oob",
+				file:        filepath.Join("testdata", "v02_trap_index_oob.kora"),
+				stderrMatch: "index out of bounds",
+			},
+			{
+				name:        "v02_trap_slice_oob",
+				file:        filepath.Join("testdata", "v02_trap_slice_oob.kora"),
+				stderrMatch: "slice bounds out of range",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				stdout, stderr, code, err := runCmd(koraBin, "run", tc.file)
+				if err != nil {
+					t.Fatalf("exec error: %v", err)
+				}
+				if code != 1 {
+					t.Fatalf("expected exit 1, got %d; stdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+				}
+				if !strings.Contains(strings.ToLower(stderr), tc.stderrMatch) {
+					t.Fatalf("expected stderr to contain %q, got:\n%s", tc.stderrMatch, stderr)
+				}
+			})
+		}
+	})
+
+	t.Run("v02_check_json_errors", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			file     string
+			wantCode string
+		}{
+			{
+				name:     "v02_err_slice_escape",
+				file:     filepath.Join("testdata", "v02_err_slice_escape.kora"),
+				wantCode: "E2013",
+			},
+			{
+				name:     "v02_err_exhaustive_match",
+				file:     filepath.Join("testdata", "v02_err_exhaustive_match.kora"),
+				wantCode: "E2015",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				stdout, stderr, code, err := runCmd(koraBin, "check", "--format=json", tc.file)
+				if err != nil {
+					t.Fatalf("exec error: %v", err)
+				}
+				if code != 1 {
+					t.Fatalf("expected exit 1, got %d; stdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+				}
+				var diags []diag.Diagnostic
+				if err := json.Unmarshal([]byte(stdout), &diags); err != nil {
+					t.Fatalf("stdout is not valid JSON array: %v\nstdout:\n%s", err, stdout)
+				}
+				if len(diags) == 0 {
+					t.Fatalf("expected at least 1 diagnostic, got 0")
+				}
+				found := false
+				for _, d := range diags {
+					if d.Code == tc.wantCode && d.Severity == diag.SeverityError {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("expected diagnostic code %s, got: %+v", tc.wantCode, diags)
+				}
+			})
+		}
+	})
+
+	t.Run("freestanding_v02_c11_compile", func(t *testing.T) {
+		zig := findZig(t)
+		tmp := t.TempDir()
+		emittedC := filepath.Join(tmp, "freestanding_v02.c")
+		outObj := filepath.Join(tmp, "freestanding_v02.o")
+
+		_, stderr, code, err := runCmd(koraBin, "emit-c", filepath.Join("testdata", "v02_freestanding.kora"), "-o", emittedC)
+		if err != nil {
+			t.Fatalf("exec error: %v", err)
+		}
+		if code != 0 {
+			t.Fatalf("emit-c failed with exit %d; stderr:\n%s", code, stderr)
+		}
+
+		_, ccStderr, ccCode, ccErr := runCmd(zig, "cc", "-std=c11", "-DKORA_FREESTANDING", "-Wall", "-Wextra", "-Werror", "-c", emittedC, "-o", outObj)
+		if ccErr != nil {
+			t.Fatalf("zig cc exec error: %v", ccErr)
+		}
+		if ccCode != 0 {
+			t.Fatalf("freestanding v0.2 compilation failed with exit %d; stderr:\n%s", ccCode, ccStderr)
+		}
+		info, err := os.Stat(outObj)
+		if err != nil || info.Size() == 0 {
+			t.Fatalf("expected non-empty object file at %s (err=%v)", outObj, err)
+		}
+	})
 }

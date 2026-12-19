@@ -1,0 +1,72 @@
+struct Packet {
+    id: u16
+    gain: f32
+    offset: i8
+}
+
+fn main() {
+    let a: i8 = -128i8
+    let b: i16 = -32000
+    let c: i32 = 100000
+    let d: i64 = -9000000000
+
+    let e: u8 = 42u8
+    let f: u16 = 65000
+    let g: u32 = 4000000000
+    let h: u64 = 18446744073709551615u64
+
+    let x: f32 = 1.5f32
+    let z: f32 = 0f32
+    let y: f64 = 3.25
+
+    let e2: u8 = e + 8
+    let a2: i8 = a + 8
+    let p = Packet { offset: -5, gain: 0.25, id: 7 }
+
+    let wide_i64: i64 = a as i64
+    let wide_u64: u64 = e as u64
+    let narrow_u8: u8 = (200 as i32) as u8
+    let narrow_i16: i16 = (b as i64) as i16
+    let f_from_i: f32 = c as f32
+    let d_from_f: f64 = x as f64
+    let f_from_d: f32 = y as f32
+    let i_from_f: i32 = 12.9f32 as i32
+    let u_from_f: u8 = 255.0 as u8
+    let i_from_neg_f: i8 = -128.0 as i8
+    let u_from_u32: u16 = (60000u32) as u16
+    let max_u64_back: u64 = h as u64
+    let u8_to_i8: i8 = 127u8 as i8
+    let i8_to_u8: u8 = (0i8) as u8
+    let f64_trunc: i64 = -3.7 as i64
+
+    println(a)
+    println(a2)
+    println(b)
+    println(c)
+    println(d)
+    println(e)
+    println(e2)
+    println(f)
+    println(g)
+    println(max_u64_back)
+    println(x)
+    println(z)
+    println(y)
+    println(p.id)
+    println(p.gain)
+    println(p.offset)
+    println(wide_i64)
+    println(wide_u64)
+    println(narrow_u8)
+    println(narrow_i16)
+    println(f_from_i)
+    println(d_from_f)
+    println(f_from_d)
+    println(i_from_f)
+    println(u_from_f)
+    println(i_from_neg_f)
+    println(u_from_u32)
+    println(u8_to_i8)
+    println(i8_to_u8)
+    println(f64_trunc)
+}

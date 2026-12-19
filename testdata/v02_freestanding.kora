@@ -1,0 +1,50 @@
+struct Reading {
+    raw: f32
+    ok: bool
+}
+
+enum State {
+    Idle
+    Sample(Reading)
+    Fault(i32)
+}
+
+fn sum_f32(xs: []f32) -> f32 {
+    let mut acc: f32 = 0.0
+    for i in 0..xs.len {
+        acc = acc + xs[i]
+    }
+    return acc
+}
+
+fn eval_state(s: State) -> Result<i32, i32> {
+    return match s {
+        State.Idle => Ok(0)
+        State.Sample(r) => {
+            if not r.ok {
+                return Err(-1)
+            }
+            let buf: [f32; 4] = [r.raw, 1.0, 2.0, 3.0]
+            Ok(sum_f32(buf) as i32)
+        }
+        State.Fault(code) => Err(code)
+    }
+}
+
+fn run_cycle(s: State) -> Result<i32, i32> {
+    let v = eval_state(s)?
+    return Ok(v + 1)
+}
+
+fn main() {
+    let s = State.Sample(Reading { raw: 4.0, ok: true })
+    let r = run_cycle(s)
+    match r {
+        Ok(v) => {
+            let _out = v
+        }
+        Err(e) => {
+            let _err = e
+        }
+    }
+}

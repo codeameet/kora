@@ -1,0 +1,41 @@
+struct Wheel {
+    torque: f32
+    enabled: bool
+}
+
+struct Robot {
+    left: Wheel
+    right: Wheel
+}
+
+fn make_val() -> i32 {
+    println("make_val_called")
+    return 7
+}
+
+fn main() {
+    let mut r = Robot {
+        right: Wheel { enabled: false, torque: 1.0 },
+        left: Wheel { torque: 2.0, enabled: true },
+    }
+    r.left.torque = 3.5
+    r.right.enabled = true
+    println(r.left.torque)
+    println(r.right.torque)
+    println(r.right.enabled)
+
+    let repeated: [i32; 4] = [make_val(); 4]
+    println(repeated.len)
+    println(repeated[0])
+    println(repeated[3])
+
+    let mut wheels: [Wheel; 2] = [
+        Wheel { torque: 0.5, enabled: true },
+        Wheel { torque: 1.5, enabled: false },
+    ]
+    wheels[1].torque = 4.25
+    wheels[1].enabled = true
+    println(wheels[0].torque)
+    println(wheels[1].torque)
+    println(wheels[1].enabled)
+}

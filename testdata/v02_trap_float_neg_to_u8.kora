@@ -1,0 +1,5 @@
+fn main() {
+    let x: f64 = -0.5
+    let y: u8 = x as u8
+    println(y)
+}

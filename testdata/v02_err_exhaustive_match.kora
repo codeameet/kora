@@ -1,0 +1,14 @@
+enum Light {
+    Red
+    Yellow
+    Green
+}
+
+fn main() {
+    let l = Light.Red
+    let code = match l {
+        Light.Red => 1
+        Light.Green => 2
+    }
+    println(code)
+}

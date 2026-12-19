@@ -1,0 +1,100 @@
+struct MotorCmd {
+    torque: f32
+    enabled: bool
+}
+
+enum SensorState {
+    Idle
+    Reading(f32)
+    Fault(i32)
+}
+
+fn clamp_f32(value: f32, lo: f32, hi: f32) -> f32 {
+    if value < lo {
+        return lo
+    }
+    if value > hi {
+        return hi
+    }
+    return value
+}
+
+fn avg(xs: []f32) -> f32 {
+    let mut total: f32 = 0.0
+    for i in 0..xs.len {
+        total = total + xs[i]
+    }
+    return total / (xs.len as f32)
+}
+
+fn compute_cmd(state: SensorState, limit: f32) -> Result<MotorCmd, str> {
+    return match state {
+        SensorState.Idle => Ok(MotorCmd { enabled: false, torque: 0.0 })
+        SensorState.Reading(v) => {
+            let clamped = clamp_f32(v, -limit, limit)
+            Ok(MotorCmd { torque: clamped, enabled: true })
+        }
+        SensorState.Fault(code) => {
+            if code < 0 {
+                return Err("critical sensor fault")
+            }
+            Err("sensor fault")
+        }
+    }
+}
+
+fn run_step(state: SensorState) -> Result<f32, str> {
+    let cmd = compute_cmd(state, 1.5)?
+    if cmd.enabled {
+        return Ok(cmd.torque)
+    }
+    return Ok(0.0)
+}
+
+fn main() {
+    let samples: [f32; 4] = [0.5, 1.0, 1.5, 2.0]
+    let mean = avg(samples)
+    println("avg:")
+    println(mean)
+
+    let s_idle = SensorState.Idle
+    let s_read = SensorState.Reading(mean)
+    let s_fault = SensorState.Fault(404)
+
+    let r1 = run_step(s_idle)
+    let r2 = run_step(s_read)
+    let r3 = run_step(s_fault)
+
+    match r1 {
+        Ok(t) => {
+            println("idle:")
+            println(t)
+        }
+        Err(msg) => println(msg)
+    }
+    match r2 {
+        Ok(t) => {
+            println("reading:")
+            println(t)
+        }
+        Err(msg) => println(msg)
+    }
+    match r3 {
+        Ok(t) => println(t)
+        Err(msg) => {
+            println("fault:")
+            println(msg)
+        }
+    }
+
+    let ok_cmd = compute_cmd(SensorState.Reading(0.75), 1.5)
+    match ok_cmd {
+        Ok(cmd) => {
+            println("cmd_enabled:")
+            println(cmd.enabled)
+            println("cmd_torque:")
+            println(cmd.torque)
+        }
+        Err(msg) => println(msg)
+    }
+}

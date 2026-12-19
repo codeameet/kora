@@ -1,0 +1,33 @@
+fn sum(xs: []i32) -> i32 {
+    let mut total: i32 = 0
+    for i in 0..xs.len {
+        total = total + xs[i]
+    }
+    return total
+}
+
+fn bump_all(mut xs: []i32, delta: i32) {
+    for i in 0..xs.len {
+        xs[i] = xs[i] + delta
+    }
+}
+
+fn main() {
+    let mut a: [i32; 4] = [1, 2, 3, 4]
+    let full = a[..]
+    println(full.len)
+    println(sum(full))
+
+    let mid = a[1..3]
+    println(mid.len)
+    println(sum(mid))
+
+    bump_all(a[..], 10)
+    println(a[0])
+    println(a[1])
+    println(a[2])
+    println(a[3])
+
+    println(sum([1, 2, 3]))
+    println([1, 2, 3][..].len)
+}

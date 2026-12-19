@@ -1,0 +1,9 @@
+fn leak() -> []i32 {
+    let a: [i32; 3] = [1, 2, 3]
+    return a[..]
+}
+
+fn main() {
+    let s = leak()
+    println(s.len)
+}

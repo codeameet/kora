@@ -1,0 +1,39 @@
+fn parse_positive(x: i32) -> Result<i32, str> {
+    if x <= 0 {
+        return Err("non-positive")
+    }
+    return Ok(x)
+}
+
+fn double_try(x: i32) -> Result<i32, str> {
+    let v = parse_positive(x)?
+    return Ok(v * 2)
+}
+
+fn triple_match(x: i32) -> Result<i32, str> {
+    let v = match parse_positive(x) {
+        Ok(n) => n
+        Err(e) => return Err(e)
+    }
+    return Ok(v * 3)
+}
+
+fn print_res(r: Result<i32, str>) {
+    match r {
+        Ok(v) => {
+            println("ok")
+            println(v)
+        }
+        Err(e) => {
+            println("err")
+            println(e)
+        }
+    }
+}
+
+fn main() {
+    print_res(double_try(6))
+    print_res(double_try(-3))
+    print_res(triple_match(4))
+    print_res(triple_match(0))
+}
