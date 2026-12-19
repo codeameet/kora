@@ -1364,6 +1364,11 @@ func (c *checker) inferExpr(expr ast.Expr, expected *types.Type) *types.Type {
 			)
 			return types.TypeUnknown
 		}
+		if objType.Kind == types.Array {
+			if _, addressable := c.findSliceRoot(e.Object); !addressable {
+				c.info.RvalueSliceTemps[e.Object] = objType
+			}
+		}
 		return types.NewSlice(objType.Elem)
 
 	case *ast.ArrayLit:
@@ -2303,7 +2308,23 @@ func (c *checker) checkMatch(m *ast.MatchExpr, isValue bool, expected *types.Typ
 		if arm.Block != nil {
 			armFlow = c.checkStmtsFlow(arm.Block.Stmts)
 			if arm.Tail != nil {
-				tailType := c.checkExpr(arm.Tail, armExpected)
+				var tailType *types.Type
+				var tailFlow flowResult
+				if mTail, ok := arm.Tail.(*ast.MatchExpr); ok {
+					tailType, tailFlow = c.checkMatch(mTail, isValue, armExpected)
+					c.info.ExprTypes[mTail] = tailType
+				} else {
+					tailType = c.checkExpr(arm.Tail, armExpected)
+					if tailType.Kind == types.Never {
+						tailFlow.diverges = true
+					}
+				}
+				if tailFlow.returns {
+					armFlow.returns = true
+				}
+				if tailFlow.diverges {
+					armFlow.diverges = true
+				}
 				if armFlow.diverges {
 					armType = types.TypeNever
 				} else {
@@ -2439,6 +2460,15 @@ func (c *checker) checkMatch(m *ast.MatchExpr, isValue bool, expected *types.Typ
 		return types.TypeNever, fl
 	}
 	if unified == nil {
+		return types.TypeUnknown, fl
+	}
+	if unified.Kind != types.Unknown && c.info.Registry.TypeContainsSlice(unified) {
+		c.error(
+			m.Span,
+			"E2013",
+			"match expression cannot evaluate to a slice in v0.2",
+			"match on the slice or assign into a local slice inside each arm instead",
+		)
 		return types.TypeUnknown, fl
 	}
 	return unified, fl

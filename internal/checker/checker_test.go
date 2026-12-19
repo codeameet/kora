@@ -909,3 +909,93 @@ fn main() {
 		t.Errorf("expected E2012 for Result equality:\n%s", diags.FormatHuman(badSrc))
 	}
 }
+
+func TestV02MatchSliceAndTailFlowFixes(t *testing.T) {
+	// 1. Value-position match evaluating to a slice must be rejected with E2013.
+	sliceMatchSrc := `fn main() {
+	let s = match true {
+		true => {
+			let tmp = [1, 2, 3]
+			tmp[..]
+		}
+		false => [4, 5, 6][..]
+	}
+	println(s.len)
+}`
+	_, _, diags := checkSource(t, sliceMatchSrc)
+	if !hasCode(diags, "E2013") {
+		t.Fatalf("expected E2013 for slice-valued match expression, got:\n%s", diags.FormatHuman(sliceMatchSrc))
+	}
+
+	// 2. Braced match arm ending in a nested exhaustive match where every arm returns
+	//    must satisfy definite-return (no spurious E2006).
+	nestedRetSrc := `fn classify(a: bool, b: bool) -> i32 {
+	match a {
+		true => {
+			let base: i32 = 1
+			match b {
+				true => return base + 1
+				false => return base + 2
+			}
+		}
+		false => return 0
+	}
+}
+fn main() {
+	println(classify(true, false))
+}`
+	_, _, diags = checkSource(t, nestedRetSrc)
+	if diags.HasErrors() {
+		t.Fatalf("expected nested returning match in braced arm tail to pass definite-return, got:\n%s", diags.FormatHuman(nestedRetSrc))
+	}
+
+	// 3. Statement-position outer match whose braced arm ends in a nested match with
+	//    differing arm types (i32 vs str) compiles cleanly with MatchArmValues[inner] == false.
+	stmtNestedSrc := `fn main() {
+	match true {
+		true => {
+			let _x = 1
+			match false {
+				true => 42i32
+				false => "hello"
+			}
+		}
+		false => 0
+	}
+}`
+	prog, info, diags := checkSource(t, stmtNestedSrc)
+	if diags.HasErrors() {
+		t.Fatalf("expected statement-position nested match in braced tail to pass, got:\n%s", diags.FormatHuman(stmtNestedSrc))
+	}
+	outerMatch := prog.Funcs[0].Body.Stmts[0].(*ast.ExprStmt).Value.(*ast.MatchExpr)
+	innerMatch := outerMatch.Arms[0].Tail.(*ast.MatchExpr)
+	val, ok := info.MatchArmValues[innerMatch]
+	if !ok || val {
+		t.Errorf("expected MatchArmValues[innerMatch] == false, got (val=%v, ok=%v)", val, ok)
+	}
+
+	// 4. [1, 2, 3][..].len and make_arr()[0..2][0] populate RvalueSliceTemps for Object.
+	rvalueSliceSrc := `fn make_arr() -> [i32; 3] {
+	return [10, 20, 30]
+}
+fn main() {
+	let n = [1, 2, 3][..].len
+	let x = make_arr()[0..2][0]
+	println(n)
+	println(x)
+}`
+	prog, info, diags = checkSource(t, rvalueSliceSrc)
+	if diags.HasErrors() {
+		t.Fatalf("expected rvalue slice expressions to pass, got:\n%s", diags.FormatHuman(rvalueSliceSrc))
+	}
+	lenField := prog.Funcs[1].Body.Stmts[0].(*ast.LetStmt).Init.(*ast.FieldExpr)
+	litSlice := lenField.Object.(*ast.SliceExpr)
+	if got := info.RvalueSliceTemps[litSlice.Object]; got == nil || got.Kind != types.Array {
+		t.Errorf("expected RvalueSliceTemps populated for [1, 2, 3], got %v", got)
+	}
+	idxExpr := prog.Funcs[1].Body.Stmts[1].(*ast.LetStmt).Init.(*ast.IndexExpr)
+	callSlice := idxExpr.Object.(*ast.SliceExpr)
+	if got := info.RvalueSliceTemps[callSlice.Object]; got == nil || got.Kind != types.Array {
+		t.Errorf("expected RvalueSliceTemps populated for make_arr(), got %v", got)
+	}
+}
