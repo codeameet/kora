@@ -161,51 +161,91 @@ func TestCodegenPortableNoExtensions(t *testing.T) {
 }
 
 func TestCodegenStringEscaping(t *testing.T) {
-	sample := "quote:\" slash:\\ nl:\n tab:\t nul:\x00a nul0:\x000 utf8:नमस्ते"
-	mod := &ir.Module{
-		Funcs: []*ir.Function{
-			{
-				Name: "main",
-				Locals: []ir.Local{
-					{ID: 1, Name: "s", Type: types.Str},
-				},
-				Return: types.Void,
-				Body: &ir.Block{
-					Stmts: []ir.Stmt{
-						&ir.AssignStmt{
-							Target: 1,
-							Value:  ir.Value{Op: ir.OpConstStr, Type: types.Str, StrVal: sample},
-							Span:   diag.Span{File: "s.kora", Line: 1},
-						},
-						&ir.CallStmt{
-							Value: ir.Value{Op: ir.OpPrint, Type: types.Void, Args: []ir.TempID{1}},
-							Span:  diag.Span{File: "s.kora", Line: 2},
-						},
-					},
-				},
+	cases := []struct {
+		name   string
+		sample string
+		checks func(t *testing.T, src string)
+	}{
+		{
+			name:   "standard_and_nul_and_utf8",
+			sample: "quote:\" slash:\\ nl:\n tab:\t nul:\x00a nul0:\x000 utf8:नमस्ते",
+			checks: func(t *testing.T, src string) {
+				t.Helper()
+				if !strings.Contains(src, `\000a`) || !strings.Contains(src, `\0000`) {
+					t.Fatalf("expected 3-digit octal NUL escape immune to trailing hex/digit, got:\n%s", src)
+				}
+				if !strings.Contains(src, `\"`) || !strings.Contains(src, `\\`) || !strings.Contains(src, `\n`) || !strings.Contains(src, `\t`) {
+					t.Fatalf("expected standard escapes in emitted C, got:\n%s", src)
+				}
+			},
+		},
+		{
+			name:   "trigraph_wait",
+			sample: "wait??!",
+			checks: func(t *testing.T, src string) {
+				t.Helper()
+				if strings.Contains(src, "??") {
+					t.Fatalf("emitted C must not contain consecutive '??', got:\n%s", src)
+				}
+			},
+		},
+		{
+			name:   "trigraph_slash_before_quote",
+			sample: "a??/",
+			checks: func(t *testing.T, src string) {
+				t.Helper()
+				if strings.Contains(src, "??") {
+					t.Fatalf("emitted C must not contain consecutive '??', got:\n%s", src)
+				}
 			},
 		},
 	}
 
-	src := Emit(mod, "s.kora")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mod := &ir.Module{
+				Funcs: []*ir.Function{
+					{
+						Name: "main",
+						Locals: []ir.Local{
+							{ID: 1, Name: "s", Type: types.Str},
+						},
+						Return: types.Void,
+						Body: &ir.Block{
+							Stmts: []ir.Stmt{
+								&ir.AssignStmt{
+									Target: 1,
+									Value:  ir.Value{Op: ir.OpConstStr, Type: types.Str, StrVal: tc.sample},
+									Span:   diag.Span{File: "s.kora", Line: 1},
+								},
+								&ir.CallStmt{
+									Value: ir.Value{Op: ir.OpPrint, Type: types.Void, Args: []ir.TempID{1}},
+									Span:  diag.Span{File: "s.kora", Line: 2},
+								},
+							},
+						},
+					},
+				},
+			}
 
-	wantLen := fmt.Sprintf("(size_t)%d", len(sample))
-	if !strings.Contains(src, wantLen) {
-		t.Fatalf("expected byte length %s in emitted C, got:\n%s", wantLen, src)
-	}
-	if !strings.Contains(src, `\000a`) || !strings.Contains(src, `\0000`) {
-		t.Fatalf("expected 3-digit octal NUL escape immune to trailing hex/digit, got:\n%s", src)
-	}
-	if !strings.Contains(src, `\"`) || !strings.Contains(src, `\\`) || !strings.Contains(src, `\n`) || !strings.Contains(src, `\t`) {
-		t.Fatalf("expected standard escapes in emitted C, got:\n%s", src)
-	}
+			src := Emit(mod, "s.kora")
 
-	stdout, _ := zigCompileAndRun(t, "str_escape", map[string]string{"out.c": src})
-	if runtime.GOOS == "windows" {
-		stdout = strings.ReplaceAll(stdout, "\r\n", "\n")
-	}
-	if stdout != sample {
-		t.Fatalf("round-trip string mismatch:\ngot:  %q (len=%d)\nwant: %q (len=%d)", stdout, len(stdout), sample, len(sample))
+			wantLen := fmt.Sprintf("(size_t)%d", len(tc.sample))
+			if !strings.Contains(src, wantLen) {
+				t.Fatalf("expected byte length %s in emitted C, got:\n%s", wantLen, src)
+			}
+			if tc.checks != nil {
+				tc.checks(t, src)
+			}
+
+			stdout, _ := zigCompileAndRun(t, "str_escape_"+tc.name, map[string]string{"out.c": src})
+			if runtime.GOOS == "windows" {
+				stdout = strings.ReplaceAll(stdout, "\r\n", "\n")
+			}
+			if stdout != tc.sample {
+				t.Fatalf("round-trip string mismatch:\ngot:  %q (len=%d)\nwant: %q (len=%d)", stdout, len(stdout), tc.sample, len(tc.sample))
+			}
+		})
 	}
 }
 

@@ -13,4 +13,7 @@ fn main() {
     println("a\0b" != "a\0c")
     println("नमस्ते")
     println("नमस्ते" == "नमस्ते")
+    println("wait??!")
+    println("a??/")
+    println("a??/" == "a??/")
 }

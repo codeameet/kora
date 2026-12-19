@@ -132,6 +132,9 @@ func TestE2E(t *testing.T) {
 					"true",
 					"नमस्ते",
 					"true",
+					"wait??!",
+					"a??/",
+					"true",
 				}, "\n") + "\n",
 			},
 		}

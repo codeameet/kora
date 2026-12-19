@@ -452,6 +452,12 @@ func formatCString(s string) string {
 			b.WriteString(`\r`)
 		case '\t':
 			b.WriteString(`\t`)
+		case '?':
+			if i > 0 && s[i-1] == '?' {
+				b.WriteString(`\?`)
+			} else {
+				b.WriteByte('?')
+			}
 		default:
 			if c < 0x20 || c == 0x7f {
 				fmt.Fprintf(&b, `\%03o`, c)
@@ -476,6 +482,12 @@ func escapeLineFile(s string) string {
 			b.WriteString(`\"`)
 		case '\n', '\r':
 			b.WriteByte(' ')
+		case '?':
+			if i > 0 && s[i-1] == '?' {
+				b.WriteString(`\?`)
+			} else {
+				b.WriteByte('?')
+			}
 		default:
 			b.WriteByte(c)
 		}
