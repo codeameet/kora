@@ -68,6 +68,8 @@ const (
 	Struct
 	Enum
 	Match
+	Take
+	Arena
 	Underscore
 )
 
@@ -124,6 +126,8 @@ var kindNames = [...]string{
 	Struct:     "struct",
 	Enum:       "enum",
 	Match:      "match",
+	Take:       "take",
+	Arena:      "arena",
 	Underscore: "_",
 }
 
@@ -174,6 +178,8 @@ var keywords = map[string]Kind{
 	"struct":   Struct,
 	"enum":     Enum,
 	"match":    Match,
+	"take":     Take,
+	"arena":    Arena,
 }
 
 func lookupIdent(ident string) Kind {

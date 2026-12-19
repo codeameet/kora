@@ -31,6 +31,8 @@ func formatType(t ast.TypeExpr) string {
 		return fmt.Sprintf("[]%s", formatType(n.Elem))
 	case *ast.ResultType:
 		return fmt.Sprintf("Result<%s, %s>", formatType(n.Ok), formatType(n.Err))
+	case *ast.ListType:
+		return fmt.Sprintf("List<%s>", formatType(n.Elem))
 	default:
 		return fmt.Sprintf("<unknown-type %T>", t)
 	}
@@ -93,6 +95,8 @@ func formatExpr(e ast.Expr) string {
 		return fmt.Sprintf("[%s]", strings.Join(elems, ", "))
 	case *ast.ArrayRepeatLit:
 		return fmt.Sprintf("[%s; %s]", formatExpr(n.Value), n.CountRaw)
+	case *ast.ListNewExpr:
+		return fmt.Sprintf("(list-new %s)", formatType(n.Elem))
 	case *ast.TryExpr:
 		return fmt.Sprintf("(? %s)", formatExpr(n.Value))
 	case *ast.StructLit:
@@ -954,5 +958,228 @@ func TestParserUnaryExprOpKind(t *testing.T) {
 	u2 := prog.Funcs[0].Body.Stmts[1].(*ast.LetStmt).Init.(*ast.UnaryExpr)
 	if u2.Op != lexer.Minus {
 		t.Fatalf("expected lexer.Minus, got %v", u2.Op)
+	}
+}
+
+func TestParserPassModeParams(t *testing.T) {
+	src := `fn transfer(r: int, mut m: List<int>, take t: String) -> int {
+	return r
+}
+`
+	prog, diags := parseSrc(t, src)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics:\n%s", diags.FormatHuman(src))
+	}
+	params := prog.Funcs[0].Params
+	if len(params) != 3 {
+		t.Fatalf("expected 3 params, got %d", len(params))
+	}
+
+	if params[0].Name != "r" || params[0].Mode != ast.PassRead || params[0].Mode.String() != "read" || params[0].Mutable {
+		t.Fatalf("unexpected read param: %+v", params[0])
+	}
+	if got := src[params[0].Span.Offset:params[0].Span.EndOffset]; got != "r: int" {
+		t.Fatalf("unexpected read param span: %q", got)
+	}
+
+	if params[1].Name != "m" || params[1].Mode != ast.PassMut || params[1].Mode.String() != "mut" || !params[1].Mutable {
+		t.Fatalf("unexpected mut param: %+v", params[1])
+	}
+	if got := src[params[1].Span.Offset:params[1].Span.EndOffset]; got != "mut m: List<int>" {
+		t.Fatalf("unexpected mut param span: %q", got)
+	}
+
+	if params[2].Name != "t" || params[2].Mode != ast.PassTake || params[2].Mode.String() != "take" || params[2].Mutable {
+		t.Fatalf("unexpected take param: %+v", params[2])
+	}
+	if got := src[params[2].Span.Offset:params[2].Span.EndOffset]; got != "take t: String" {
+		t.Fatalf("unexpected take param span: %q", got)
+	}
+
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{"mut_take", "fn f(mut take x: int) {}\n"},
+		{"take_mut", "fn f(take mut x: int) {}\n"},
+		{"mut_mut", "fn f(mut mut x: int) {}\n"},
+		{"take_take", "fn f(take take x: int) {}\n"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, badDiags := parseSrc(t, tc.src)
+			if !hasDiagCode(badDiags, "E1102") {
+				t.Fatalf("expected E1102 for %s, got:\n%s", tc.name, badDiags.FormatHuman(tc.src))
+			}
+		})
+	}
+}
+
+func TestParserListTypesAndConstructors(t *testing.T) {
+	src := `fn lists(
+	a: List<int>,
+	b: List<List<int>>,
+	c: List<Result<int, str>>,
+	d: Result<List<String>, str>,
+	e: [List<int>; 4],
+	f: []List<int>,
+	g: Result<int, List<str>>,
+) -> List<int> {
+	let x = List<int>()
+	let y = List<List<int>>()
+	let z = List<Result<int, str>>()
+	let n = List<int>().len
+	let w = consume(List<int>())
+	return x
+}
+`
+	prog, diags := parseSrc(t, src)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics:\n%s", diags.FormatHuman(src))
+	}
+	fn := prog.Funcs[0]
+	wantTypes := []string{
+		"List<int>",
+		"List<List<int>>",
+		"List<Result<int, str>>",
+		"Result<List<String>, str>",
+		"[List<int>; 4]",
+		"[]List<int>",
+		"Result<int, List<str>>",
+	}
+	if len(fn.Params) != len(wantTypes) {
+		t.Fatalf("expected %d params, got %d", len(wantTypes), len(fn.Params))
+	}
+	for i, want := range wantTypes {
+		if got := formatType(fn.Params[i].Type); got != want {
+			t.Fatalf("param %d type: got %s, want %s", i, got, want)
+		}
+	}
+	if got := formatType(fn.ReturnType); got != "List<int>" {
+		t.Fatalf("return type: got %s, want List<int>", got)
+	}
+
+	stmts := fn.Body.Stmts
+	if got := formatExpr(stmts[0].(*ast.LetStmt).Init); got != "(list-new int)" {
+		t.Fatalf("x init: got %s", got)
+	}
+	if got := formatExpr(stmts[1].(*ast.LetStmt).Init); got != "(list-new List<int>)" {
+		t.Fatalf("y init: got %s", got)
+	}
+	if got := formatExpr(stmts[2].(*ast.LetStmt).Init); got != "(list-new Result<int, str>)" {
+		t.Fatalf("z init: got %s", got)
+	}
+	if got := formatExpr(stmts[3].(*ast.LetStmt).Init); got != "(. (list-new int) len)" {
+		t.Fatalf("n init: got %s", got)
+	}
+	if got := formatExpr(stmts[4].(*ast.LetStmt).Init); got != "(call consume (list-new int))" {
+		t.Fatalf("w init: got %s", got)
+	}
+
+	listNew := stmts[0].(*ast.LetStmt).Init.(*ast.ListNewExpr)
+	if got := src[listNew.Span.Offset:listNew.Span.EndOffset]; got != "List<int>()" {
+		t.Fatalf("unexpected ListNewExpr span: %q", got)
+	}
+
+	errCases := []struct {
+		name string
+		src  string
+	}{
+		{"single_arg", "fn f() {\n\tlet x = List<int>(1)\n}\n"},
+		{"multi_arg", "fn f() {\n\tlet x = List<int>(1, 2)\n}\n"},
+		{"missing_parens", "fn f() {\n\tlet x = List<int>\n}\n"},
+		{"extra_type_arg", "fn f() {\n\tlet x = List<int, str>()\n}\n"},
+	}
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, badDiags := parseSrc(t, tc.src)
+			if !hasDiagCode(badDiags, "E1102") {
+				t.Fatalf("expected E1102 for %s, got:\n%s", tc.name, badDiags.FormatHuman(tc.src))
+			}
+		})
+	}
+}
+
+func TestParserArenaStmt(t *testing.T) {
+	src := `fn work(pool: Pool, s: State) {
+	arena pool {
+		let xs = List<int>()
+	}
+	arena s.pool {
+		let ys = List<str>()
+	}
+	arena get_pool() {
+		let zs = List<bool>()
+	}
+	for i in 0..4 {
+		arena pool {
+			let item = List<int>()
+		}
+	}
+	while true {
+		arena (Pool { cap: 16 }) {
+			break
+		}
+	}
+}
+`
+	prog, diags := parseSrc(t, src)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics:\n%s", diags.FormatHuman(src))
+	}
+	stmts := prog.Funcs[0].Body.Stmts
+	if len(stmts) != 5 {
+		t.Fatalf("expected 5 stmts, got %d", len(stmts))
+	}
+
+	a0, ok := stmts[0].(*ast.ArenaStmt)
+	if !ok {
+		t.Fatalf("expected ArenaStmt, got %T", stmts[0])
+	}
+	if got := formatExpr(a0.Pool); got != "pool" {
+		t.Fatalf("arena 0 pool: got %s, want pool", got)
+	}
+	if len(a0.Body.Stmts) != 1 {
+		t.Fatalf("arena 0 body stmts: got %d, want 1", len(a0.Body.Stmts))
+	}
+
+	a1 := stmts[1].(*ast.ArenaStmt)
+	if got := formatExpr(a1.Pool); got != "(. s pool)" {
+		t.Fatalf("arena 1 pool: got %s, want (. s pool)", got)
+	}
+
+	a2 := stmts[2].(*ast.ArenaStmt)
+	if got := formatExpr(a2.Pool); got != "(call get_pool )" {
+		t.Fatalf("arena 2 pool: got %s, want (call get_pool )", got)
+	}
+
+	forStmt := stmts[3].(*ast.ForStmt)
+	if _, ok := forStmt.Body.Stmts[0].(*ast.ArenaStmt); !ok {
+		t.Fatalf("expected ArenaStmt inside for loop, got %T", forStmt.Body.Stmts[0])
+	}
+
+	whileStmt := stmts[4].(*ast.WhileStmt)
+	aWhile, ok := whileStmt.Body.Stmts[0].(*ast.ArenaStmt)
+	if !ok {
+		t.Fatalf("expected ArenaStmt inside while loop, got %T", whileStmt.Body.Stmts[0])
+	}
+	if got := formatExpr(aWhile.Pool); got != "(struct Pool {cap: 16})" {
+		t.Fatalf("arena while pool: got %s", got)
+	}
+
+	// Next-line '{' must fail with E1103 and same-line suggestion.
+	badSrc := "fn f(pool: Pool) {\n\tarena pool\n\t{\n\t}\n}\n"
+	_, badDiags := parseSrc(t, badSrc)
+	if !hasDiagCode(badDiags, "E1103") {
+		t.Fatalf("expected E1103 for next-line '{' after arena, got:\n%s", badDiags.FormatHuman(badSrc))
+	}
+	foundSuggestion := false
+	for _, d := range badDiags.All() {
+		if d.Code == "E1103" && strings.Contains(strings.ToLower(d.Suggestion), "same line") {
+			foundSuggestion = true
+		}
+	}
+	if !foundSuggestion {
+		t.Fatalf("expected E1103 suggestion mentioning same line, got:\n%s", badDiags.FormatHuman(badSrc))
 	}
 }

@@ -1,4 +1,4 @@
-// Package ast defines the Abstract Syntax Tree node types for Kora v0.2.
+// Package ast defines the Abstract Syntax Tree node types for Kora v0.3.
 package ast
 
 import (
@@ -76,6 +76,15 @@ type ResultType struct {
 func (t *ResultType) NodeSpan() diag.Span { return t.Span }
 func (t *ResultType) typeExprNode()       {}
 
+// ListType represents a dynamic list type: List<T>.
+type ListType struct {
+	Elem TypeExpr
+	Span diag.Span
+}
+
+func (t *ListType) NodeSpan() diag.Span { return t.Span }
+func (t *ListType) typeExprNode()       {}
+
 // --- Top-Level Declarations ---
 
 // StructField represents a single field declaration inside a struct.
@@ -119,10 +128,35 @@ type EnumDecl struct {
 // NodeSpan returns the enum declaration's source span.
 func (d *EnumDecl) NodeSpan() diag.Span { return d.Span }
 
-// Param represents a single function parameter ([mut] name: Type).
+// PassMode identifies how a function parameter is passed/owned.
+type PassMode int
+
+const (
+	PassRead PassMode = iota
+	PassMut
+	PassTake
+)
+
+// String returns a human-readable name for the parameter passing mode.
+func (m PassMode) String() string {
+	switch m {
+	case PassRead:
+		return "read"
+	case PassMut:
+		return "mut"
+	case PassTake:
+		return "take"
+	default:
+		return "unknown"
+	}
+}
+
+// Param represents a single function parameter ([mut | take] name: Type).
+// Mutable is kept in sync with Mode == PassMut.
 type Param struct {
 	Name    string
 	Type    TypeExpr
+	Mode    PassMode
 	Mutable bool
 	Span    diag.Span
 }
@@ -211,6 +245,16 @@ type ForStmt struct {
 
 func (s *ForStmt) NodeSpan() diag.Span { return s.Span }
 func (s *ForStmt) stmtNode()           {}
+
+// ArenaStmt represents an arena block statement: arena pool { body }.
+type ArenaStmt struct {
+	Pool Expr
+	Body *BlockStmt
+	Span diag.Span
+}
+
+func (s *ArenaStmt) NodeSpan() diag.Span { return s.Span }
+func (s *ArenaStmt) stmtNode()           {}
 
 // ReturnStmt represents a return statement. Value is nil for a bare return.
 type ReturnStmt struct {
@@ -428,6 +472,15 @@ type ArrayRepeatLit struct {
 
 func (e *ArrayRepeatLit) NodeSpan() diag.Span { return e.Span }
 func (e *ArrayRepeatLit) exprNode()           {}
+
+// ListNewExpr represents a dynamic list constructor expression: List<T>().
+type ListNewExpr struct {
+	Elem TypeExpr
+	Span diag.Span
+}
+
+func (e *ListNewExpr) NodeSpan() diag.Span { return e.Span }
+func (e *ListNewExpr) exprNode()           {}
 
 // TryExpr represents the error propagation postfix operator: expr?.
 type TryExpr struct {

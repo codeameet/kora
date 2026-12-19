@@ -1,4 +1,4 @@
-// Package parser implements a recursive-descent + Pratt parser for Kora v0.2.
+// Package parser implements a recursive-descent + Pratt parser for Kora v0.3.
 package parser
 
 import (
@@ -388,18 +388,34 @@ func (p *parser) parseFuncDecl() *ast.FuncDecl {
 	var params []ast.Param
 	if p.cur().Kind != lexer.RParen && p.cur().Kind != lexer.EOF {
 		for {
-			mutable := false
+			mode := ast.PassRead
 			var startSpan diag.Span
-			if p.cur().Kind == lexer.Mut {
-				mutTok := p.advance()
-				mutable = true
-				startSpan = mutTok.Span
+			if p.cur().Kind == lexer.Mut || p.cur().Kind == lexer.Take {
+				modTok := p.advance()
+				startSpan = modTok.Span
+				if modTok.Kind == lexer.Mut {
+					mode = ast.PassMut
+				} else {
+					mode = ast.PassTake
+				}
+				if p.cur().Kind == lexer.Mut || p.cur().Kind == lexer.Take {
+					dupTok := p.advance()
+					p.error(
+						mergeSpan(modTok.Span, dupTok.Span),
+						"E1102",
+						fmt.Sprintf("cannot combine parameter modifiers '%s' and '%s'", modTok.Kind.String(), dupTok.Kind.String()),
+						"use at most one modifier: 'mut name: Type' or 'take name: Type'",
+					)
+					for p.cur().Kind == lexer.Mut || p.cur().Kind == lexer.Take {
+						p.advance()
+					}
+				}
 			}
-			paramNameTok, ok := p.expect(lexer.Ident, "E1102", "expected parameter name", "declare parameters as 'name: Type' or 'mut name: Type'")
+			paramNameTok, ok := p.expect(lexer.Ident, "E1102", "expected parameter name", "declare parameters as 'name: Type', 'mut name: Type', or 'take name: Type'")
 			if !ok {
 				break
 			}
-			if !mutable {
+			if mode == ast.PassRead {
 				startSpan = paramNameTok.Span
 			}
 			if _, ok := p.expect(lexer.Colon, "E1102", "expected ':' after parameter name", "declare parameters as 'name: Type'"); !ok {
@@ -412,7 +428,8 @@ func (p *parser) parseFuncDecl() *ast.FuncDecl {
 			params = append(params, ast.Param{
 				Name:    paramNameTok.Lexeme,
 				Type:    paramType,
-				Mutable: mutable,
+				Mode:    mode,
+				Mutable: mode == ast.PassMut,
 				Span:    mergeSpan(startSpan, paramType.NodeSpan()),
 			})
 			if p.cur().Kind == lexer.Comma {
@@ -451,6 +468,21 @@ func (p *parser) parseTypeExpr() ast.TypeExpr {
 	switch tok.Kind {
 	case lexer.Ident:
 		p.advance()
+		if tok.Lexeme == "List" && p.cur().Kind == lexer.Lt {
+			p.advance() // consume '<'
+			elemType := p.parseTypeExpr()
+			endTok, ok := p.expect(lexer.Gt, "E1102", "expected '>' to close List<T> type", "add a closing '>'")
+			endSpan := tok.Span
+			if ok {
+				endSpan = endTok.Span
+			} else if elemType != nil {
+				endSpan = elemType.NodeSpan()
+			}
+			return &ast.ListType{
+				Elem: elemType,
+				Span: mergeSpan(tok.Span, endSpan),
+			}
+		}
 		if tok.Lexeme == "Result" && p.cur().Kind == lexer.Lt {
 			p.advance() // consume '<'
 			okType := p.parseTypeExpr()
@@ -511,7 +543,7 @@ func (p *parser) parseTypeExpr() ast.TypeExpr {
 			tok.Span,
 			"E1102",
 			fmt.Sprintf("expected type expression, got %s", tok.Kind.String()),
-			"provide a type such as i32, f64, bool, str, [T; N], []T, or Result<T, E>",
+			"provide a type such as i32, f64, bool, str, [T; N], []T, List<T>, or Result<T, E>",
 		)
 		return nil
 	}
@@ -639,6 +671,8 @@ func (p *parser) parseStmt() ast.Stmt {
 		return p.parseWhileStmt()
 	case lexer.For:
 		return p.parseForStmt()
+	case lexer.Arena:
+		return p.parseArenaStmt()
 	case lexer.Return:
 		return p.parseReturnStmt()
 	case lexer.Break:
@@ -814,6 +848,17 @@ func (p *parser) parseForStmt() *ast.ForStmt {
 		End:   endExpr,
 		Body:  body,
 		Span:  mergeSpan(forTok.Span, body.Span),
+	}
+}
+
+func (p *parser) parseArenaStmt() *ast.ArenaStmt {
+	arenaTok := p.advance() // consume 'arena'
+	pool := p.parseExpr(precLowest, false, false)
+	body := p.expectBlock("'arena'")
+	return &ast.ArenaStmt{
+		Pool: pool,
+		Body: body,
+		Span: mergeSpan(arenaTok.Span, body.Span),
 	}
 }
 
@@ -1004,6 +1049,9 @@ func (p *parser) parsePrimary(stopAtRange bool, allowStructLit bool) ast.Expr {
 		return &ast.StringLit{Value: tok.Lexeme, Span: tok.Span}
 	case lexer.Ident:
 		p.advance()
+		if tok.Lexeme == "List" && p.cur().Kind == lexer.Lt {
+			return p.parseListNewExpr(tok)
+		}
 		if allowStructLit && p.cur().Kind == lexer.LBrace {
 			return p.parseStructLit(tok)
 		}
@@ -1091,6 +1139,45 @@ func (p *parser) parsePostfix(expr ast.Expr) ast.Expr {
 		default:
 			return expr
 		}
+	}
+}
+
+func (p *parser) parseListNewExpr(listTok lexer.Token) ast.Expr {
+	p.advance() // consume '<'
+	elem := p.parseTypeExpr()
+	gtTok, gtOK := p.expect(lexer.Gt, "E1102", "expected '>' to close List<T> constructor type", "write 'List<T>()'")
+	endSpan := listTok.Span
+	if gtOK {
+		endSpan = gtTok.Span
+	} else if elem != nil {
+		endSpan = elem.NodeSpan()
+	}
+	if p.cur().Kind != lexer.LParen {
+		tok := p.cur()
+		p.error(
+			tok.Span,
+			"E1102",
+			fmt.Sprintf("expected '()' after List<T> constructor, got %s", tok.Kind.String()),
+			"write 'List<T>()' to construct an empty list",
+		)
+		return &ast.ListNewExpr{
+			Elem: elem,
+			Span: mergeSpan(listTok.Span, endSpan),
+		}
+	}
+	args, rpTok := p.parseArgList()
+	endSpan = rpTok.Span
+	if len(args) > 0 {
+		p.error(
+			mergeSpan(args[0].NodeSpan(), args[len(args)-1].NodeSpan()),
+			"E1102",
+			"List<T>() constructor takes no arguments",
+			"call 'List<T>()' with empty parentheses and append elements afterwards",
+		)
+	}
+	return &ast.ListNewExpr{
+		Elem: elem,
+		Span: mergeSpan(listTok.Span, endSpan),
 	}
 }
 

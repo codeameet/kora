@@ -413,3 +413,31 @@ func TestLexerV02ASIAndBrackets(t *testing.T) {
 		})
 	}
 }
+
+func TestLexerV03KeywordsAndNoASI(t *testing.T) {
+	src := "take arena\ntake\narena\nList<List<int>>"
+	var diags diag.Bag
+	tokens := Tokenize("v03.kora", src, &diags)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics: %+v", diags.All())
+	}
+
+	want := []Kind{
+		Take, Arena,
+		Take,
+		Arena,
+		Ident, Lt, Ident, Lt, Ident, Gt, Gt,
+		EOF,
+	}
+	assertKinds(t, tokens, want)
+
+	if tokens[0].Kind.String() != "take" || tokens[1].Kind.String() != "arena" {
+		t.Fatalf("unexpected keyword String() values: %q %q", tokens[0].Kind, tokens[1].Kind)
+	}
+	if Take.triggersASI() || Arena.triggersASI() {
+		t.Fatalf("expected neither take nor arena to trigger ASI")
+	}
+	if tokens[9].Kind != Gt || tokens[10].Kind != Gt {
+		t.Fatalf("expected two distinct Gt tokens for '>>', got %v and %v", tokens[9].Kind, tokens[10].Kind)
+	}
+}
