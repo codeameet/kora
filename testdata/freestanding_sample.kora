@@ -1,0 +1,12 @@
+fn sum_to(n: i64) -> i64 {
+    let mut acc = 0
+    for i in 0..n {
+        acc = acc + i
+    }
+    return acc
+}
+
+fn main() {
+    let total = sum_to(10)
+    let _unused = total
+}

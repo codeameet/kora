@@ -1,0 +1,4 @@
+fn main() {
+    let x = 9223372036854775808.0
+    println(x as i64)
+}

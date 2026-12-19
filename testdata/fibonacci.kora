@@ -1,0 +1,14 @@
+fn fib(n: i64) -> i64 {
+    if n <= 1 {
+        return n
+    } else {
+        return fib(n - 1) + fib(n - 2)
+    }
+}
+
+fn main() {
+    println(fib(0))
+    println(fib(1))
+    println(fib(7))
+    println(fib(10))
+}

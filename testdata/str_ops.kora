@@ -1,0 +1,16 @@
+fn main() {
+    let a = "hello"
+    let b = "hello"
+    let c = "world"
+    println(a == b)
+    println(a != c)
+    println(a == c)
+    println(a != b)
+    println("quote:\" backslash:\\ tab:\tend")
+    println("line1\nline2")
+    println("a\0b" == "a\0c")
+    println("a\0b" == "a\0b")
+    println("a\0b" != "a\0c")
+    println("नमस्ते")
+    println("नमस्ते" == "नमस्ते")
+}

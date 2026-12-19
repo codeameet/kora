@@ -1,0 +1,27 @@
+fn start_bound() -> i64 {
+    println("eval_start")
+    return 0
+}
+
+fn end_bound() -> i64 {
+    println("eval_end")
+    return 5
+}
+
+fn main() {
+    for i in 0..5 {
+        println(i)
+    }
+    for i in 5..5 {
+        println(i)
+    }
+    for i in 5..2 {
+        println(i)
+    }
+    for i in start_bound()..end_bound() {
+        if i == 2 {
+            continue
+        }
+        println(i)
+    }
+}

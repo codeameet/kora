@@ -1,0 +1,24 @@
+fn add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+fn clamp(value: f64, lo: f64, hi: f64) -> f64 {
+    if value < lo {
+        return lo
+    }
+    if value > hi {
+        return hi
+    }
+    return value
+}
+
+fn main() {
+    let x = add(10, 32)
+    let mut speed = 0.0
+    for i in 0..5 {
+        speed = clamp(speed + 0.4, 0.0, 1.0)
+        println(speed)
+    }
+    let ratio = x as f64 / 4.0
+    println(ratio)
+}

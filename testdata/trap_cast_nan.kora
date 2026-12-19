@@ -1,0 +1,5 @@
+fn main() {
+    let z = 0.0
+    let nan = z / z
+    println(nan as i64)
+}
