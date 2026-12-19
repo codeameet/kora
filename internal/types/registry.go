@@ -144,8 +144,8 @@ func (r *Registry) isDefined(name string) bool {
 }
 
 // TypeContainsSlice reports whether t directly or transitively contains a Slice
-// through Array, Result, Struct fields, or Enum variant payloads. Cycles are
-// handled safely.
+// through Array, List, Result, Struct fields, or Enum variant payloads. Cycles
+// are handled safely.
 func (r *Registry) TypeContainsSlice(t *Type) bool {
 	visited := make(map[string]bool)
 	return r.containsSlice(t, visited)
@@ -158,7 +158,7 @@ func (r *Registry) containsSlice(t *Type, visited map[string]bool) bool {
 	switch t.Kind {
 	case Slice:
 		return true
-	case Array:
+	case Array, List:
 		return r.containsSlice(t.Elem, visited)
 	case Result:
 		return r.containsSlice(t.Ok, visited) || r.containsSlice(t.Err, visited)
@@ -197,15 +197,82 @@ func (r *Registry) containsSlice(t *Type, visited map[string]bool) bool {
 	}
 }
 
+// IsOwning reports whether t is or transitively contains an owning/dynamic type
+// (List, String, or Arena) through Array, Result, Struct fields, or Enum
+// variant payloads. Cycles are handled safely. A nil registry is handled cleanly.
+func (r *Registry) IsOwning(t *Type) bool {
+	visited := make(map[string]bool)
+	return r.isOwning(t, visited)
+}
+
+func (r *Registry) isOwning(t *Type, visited map[string]bool) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case List, String, Arena:
+		return true
+	case Array:
+		return r.isOwning(t.Elem, visited)
+	case Result:
+		return r.isOwning(t.Ok, visited) || r.isOwning(t.Err, visited)
+	case Struct:
+		if r == nil || visited[t.Name] {
+			return false
+		}
+		def, ok := r.structs[t.Name]
+		if !ok {
+			return false
+		}
+		visited[t.Name] = true
+		for _, f := range def.Fields {
+			if r.isOwning(f.Type, visited) {
+				return true
+			}
+		}
+		return false
+	case Enum:
+		if r == nil || visited[t.Name] {
+			return false
+		}
+		def, ok := r.enums[t.Name]
+		if !ok {
+			return false
+		}
+		visited[t.Name] = true
+		for _, v := range def.Variants {
+			if v.Payload != nil && r.isOwning(v.Payload, visited) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// IsCopy reports whether values of type t are trivially copyable (non-owning).
+// nil, Unknown, Void, and Never return false.
+func (r *Registry) IsCopy(t *Type) bool {
+	return t != nil && t.Kind != Unknown && t.Kind != Void && t.Kind != Never && !r.IsOwning(t)
+}
+
+// UsesAllocType reports whether t directly or transitively contains List,
+// String, or Arena. It is equivalent to IsOwning.
+func (r *Registry) UsesAllocType(t *Type) bool {
+	return r.IsOwning(t)
+}
+
 // IsEqualityComparable reports whether values of type t support equality comparison.
 // All primitive types except Void, Never, and Unknown are comparable, as are
-// unit-only enums. Structs, arrays, slices, payload enums, and Results are not.
+// String and unit-only enums. Structs, arrays, slices, lists, arenas, payload
+// enums, and Results are not.
 func (r *Registry) IsEqualityComparable(t *Type) bool {
 	if t == nil {
 		return false
 	}
 	switch t.Kind {
-	case I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, Bool, Str:
+	case I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, Bool, Str, String:
 		return true
 	case Enum:
 		if r == nil {
@@ -220,7 +287,7 @@ func (r *Registry) IsEqualityComparable(t *Type) bool {
 
 // byValueDeps returns deduplicated names of defined struct/enum types contained
 // by value inside name. Array and Result preserve by-value containment; Slice
-// does not.
+// and List do not.
 func (r *Registry) byValueDeps(name string) []string {
 	var raw []string
 	if def, ok := r.structs[name]; ok {
@@ -262,8 +329,8 @@ func (r *Registry) collectByValueDeps(t *Type, out *[]string) {
 	case Result:
 		r.collectByValueDeps(t.Ok, out)
 		r.collectByValueDeps(t.Err, out)
-	case Slice:
-		// Slices are pointer+length fat pointers and do not embed their element by value.
+	case Slice, List:
+		// Slices and Lists hold heap/fat pointers and do not embed their element by value.
 	}
 }
 

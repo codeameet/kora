@@ -30,6 +30,9 @@ const (
 	Enum
 	Array
 	Slice
+	List
+	String
+	Arena
 	Result
 )
 
@@ -53,6 +56,9 @@ var kindNames = [...]string{
 	Enum:    "enum",
 	Array:   "array",
 	Slice:   "slice",
+	List:    "List",
+	String:  "String",
+	Arena:   "Arena",
 	Result:  "result",
 }
 
@@ -91,6 +97,10 @@ func Lookup(name string) (Kind, bool) {
 		return Bool, true
 	case "str":
 		return Str, true
+	case "String":
+		return String, true
+	case "Arena":
+		return Arena, true
 	case "void":
 		return Void, true
 	default:
@@ -102,7 +112,7 @@ func Lookup(name string) (Kind, bool) {
 type Type struct {
 	Kind Kind
 	Name string // for Struct / Enum
-	Elem *Type  // for Array / Slice
+	Elem *Type  // for Array / Slice / List
 	Len  int    // for Array (>= 1)
 	Ok   *Type  // for Result
 	Err  *Type  // for Result
@@ -125,6 +135,8 @@ var (
 	TypeF64     = &Type{Kind: F64}
 	TypeBool    = &Type{Kind: Bool}
 	TypeStr     = &Type{Kind: Str}
+	TypeString  = &Type{Kind: String}
+	TypeArena   = &Type{Kind: Arena}
 )
 
 // FromKind returns the singleton *Type for a primitive or special Kind.
@@ -161,6 +173,10 @@ func FromKind(k Kind) *Type {
 		return TypeBool
 	case Str:
 		return TypeStr
+	case String:
+		return TypeString
+	case Arena:
+		return TypeArena
 	default:
 		return TypeUnknown
 	}
@@ -184,6 +200,11 @@ func NewArray(elem *Type, n int) *Type {
 // NewSlice constructs a slice type []elem.
 func NewSlice(elem *Type) *Type {
 	return &Type{Kind: Slice, Elem: elem}
+}
+
+// NewList constructs a dynamic owning list type List<elem>.
+func NewList(elem *Type) *Type {
+	return &Type{Kind: List, Elem: elem}
 }
 
 // NewResult constructs a Result<ok, err> type.
@@ -216,7 +237,7 @@ func (t *Type) Equal(other *Type) bool {
 		return t.Name == other.Name
 	case Array:
 		return t.Len == other.Len && t.Elem.Equal(other.Elem)
-	case Slice:
+	case Slice, List:
 		return t.Elem.Equal(other.Elem)
 	case Result:
 		return t.Ok.Equal(other.Ok) && t.Err.Equal(other.Err)
@@ -237,6 +258,8 @@ func (t *Type) String() string {
 		return fmt.Sprintf("[%s; %d]", t.Elem.String(), t.Len)
 	case Slice:
 		return fmt.Sprintf("[]%s", t.Elem.String())
+	case List:
+		return fmt.Sprintf("List<%s>", t.Elem.String())
 	case Result:
 		return fmt.Sprintf("Result<%s, %s>", t.Ok.String(), t.Err.String())
 	default:
@@ -308,8 +331,8 @@ func (t *Type) IntBitWidth() int {
 }
 
 // ContainsSlice reports whether t directly is a Slice or structurally contains
-// one through Array or Result wrappers. Use Registry.TypeContainsSlice to also
-// check transitively through named Struct and Enum definitions.
+// one through Array, List, or Result wrappers. Use Registry.TypeContainsSlice
+// to also check transitively through named Struct and Enum definitions.
 func (t *Type) ContainsSlice() bool {
 	if t == nil {
 		return false
@@ -317,7 +340,7 @@ func (t *Type) ContainsSlice() bool {
 	switch t.Kind {
 	case Slice:
 		return true
-	case Array:
+	case Array, List:
 		return t.Elem.ContainsSlice()
 	case Result:
 		return t.Ok.ContainsSlice() || t.Err.ContainsSlice()
@@ -329,11 +352,12 @@ func (t *Type) ContainsSlice() bool {
 // Key returns a stable, unique, C11-identifier-safe string uniquely identifying t.
 //
 // Encoding is injective (collision-free across arbitrary nesting and names):
-//   - primitives: "i32", "f64", "str", ...
+//   - primitives: "i32", "f64", "str", "String", "Arena", ...
 //   - structs:    "struct_" + escapeIdent(Name)
 //   - enums:      "enum_" + escapeIdent(Name)
 //   - arrays:     "arr_" + len + "_" + Elem.Key()
 //   - slices:     "slice_" + Elem.Key()
+//   - lists:      "list_" + Elem.Key()
 //   - results:    "res_" + len(okKey) + "_" + okKey + "_" + errKey
 func (t *Type) Key() string {
 	if t == nil {
@@ -352,6 +376,8 @@ func (t *Type) Key() string {
 		return "arr_" + strconv.Itoa(t.Len) + "_" + t.Elem.Key()
 	case Slice:
 		return "slice_" + t.Elem.Key()
+	case List:
+		return "list_" + t.Elem.Key()
 	case Result:
 		okKey := t.Ok.Key()
 		errKey := t.Err.Key()

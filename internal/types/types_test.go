@@ -618,3 +618,282 @@ func TestFriendlyPrimitiveAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestV03TypesAndKeys(t *testing.T) {
+	// Lookup & LookupPrimitive & FromKind
+	for _, tc := range []struct {
+		name string
+		kind Kind
+		typ  *Type
+	}{
+		{"String", String, TypeString},
+		{"Arena", Arena, TypeArena},
+	} {
+		k, ok := Lookup(tc.name)
+		if !ok || k != tc.kind {
+			t.Errorf("Lookup(%q) = (%v, %v), want (%v, true)", tc.name, k, ok, tc.kind)
+		}
+		if k.String() != tc.name {
+			t.Errorf("Kind(%v).String() = %q, want %q", k, k.String(), tc.name)
+		}
+		typ, ok := LookupPrimitive(tc.name)
+		if !ok || typ != tc.typ {
+			t.Errorf("LookupPrimitive(%q) = (%v, %v), want (%v, true)", tc.name, typ, ok, tc.typ)
+		}
+		if FromKind(tc.kind) != tc.typ {
+			t.Errorf("FromKind(%v) did not return singleton %v", tc.kind, tc.typ)
+		}
+		if typ.String() != tc.name {
+			t.Errorf("%v.String() = %q, want %q", tc.typ, typ.String(), tc.name)
+		}
+	}
+
+	if List.String() != "List" {
+		t.Errorf("List.String() = %q, want \"List\"", List.String())
+	}
+
+	intType, _ := LookupPrimitive("int")
+	listInt := NewList(intType)
+	listInt2 := NewList(TypeI64)
+	listStr := NewList(TypeString)
+	nested := NewList(NewList(TypeString))
+
+	if !listInt.Equal(listInt2) {
+		t.Error("List<int> should equal List<i64>")
+	}
+	if listInt.Equal(listStr) || listInt.Equal(NewSlice(TypeI64)) || listInt.Equal(nested) {
+		t.Error("distinct List/Slice types must not compare equal")
+	}
+	if !nested.Equal(NewList(NewList(TypeString))) {
+		t.Error("nested List<List<String>> should equal itself")
+	}
+	if listInt.String() != "List<i64>" {
+		t.Errorf("listInt.String() = %q, want \"List<i64>\"", listInt.String())
+	}
+	if nested.String() != "List<List<String>>" {
+		t.Errorf("nested.String() = %q, want \"List<List<String>>\"", nested.String())
+	}
+
+	// Verify exact keys and collision freedom against structs, slices, arrays, and results.
+	if got := TypeString.Key(); got != "String" {
+		t.Errorf("TypeString.Key() = %q, want \"String\"", got)
+	}
+	if got := TypeArena.Key(); got != "Arena" {
+		t.Errorf("TypeArena.Key() = %q, want \"Arena\"", got)
+	}
+	if got := listInt.Key(); got != "list_i64" {
+		t.Errorf("listInt.Key() = %q, want \"list_i64\"", got)
+	}
+	if got := nested.Key(); got != "list_list_String" {
+		t.Errorf("nested.Key() = %q, want \"list_list_String\"", got)
+	}
+
+	allTypes := []*Type{
+		TypeStr,
+		TypeString,
+		TypeArena,
+		NewStruct("String"),
+		NewStruct("Arena"),
+		NewStruct("List"),
+		NewStruct("list_i64"),
+		NewEnum("String"),
+		NewEnum("Arena"),
+		listInt,
+		listStr,
+		nested,
+		NewSlice(TypeI64),
+		NewSlice(TypeString),
+		NewArray(TypeString, 3),
+		NewList(NewArray(TypeI64, 3)),
+		NewArray(NewList(TypeI64), 3),
+		NewList(NewSlice(TypeI64)),
+		NewSlice(NewList(TypeI64)),
+		NewResult(TypeString, TypeStr),
+		NewResult(TypeStr, TypeString),
+		NewResult(NewList(TypeI64), TypeArena),
+	}
+
+	seen := make(map[string]string, len(allTypes))
+	for _, typ := range allTypes {
+		k := typ.Key()
+		if k == "" {
+			t.Errorf("type %s produced empty key", typ.String())
+		}
+		for i := 0; i < len(k); i++ {
+			c := k[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+				t.Errorf("type %s key %q contains non-identifier char %q", typ.String(), k, c)
+			}
+		}
+		if prev, exists := seen[k]; exists {
+			t.Errorf("key collision: %q for both %s and %s", k, prev, typ.String())
+		}
+		seen[k] = typ.String()
+	}
+}
+
+func TestV03OwnershipPredicates(t *testing.T) {
+	r := NewRegistry()
+	r.DefineStruct(&StructDef{
+		Name:   "PlainStruct",
+		Fields: []StructField{{Name: "x", Type: TypeI64}, {Name: "s", Type: TypeStr}},
+	})
+	r.DefineStruct(&StructDef{
+		Name:   "ListHolder",
+		Fields: []StructField{{Name: "items", Type: NewList(TypeI32)}},
+	})
+	r.DefineEnum(&EnumDef{
+		Name:     "UnitEnum",
+		Variants: []EnumVariant{{Name: "A", Tag: 0}, {Name: "B", Tag: 1}},
+	})
+	r.DefineEnum(&EnumDef{
+		Name: "StringEnum",
+		Variants: []EnumVariant{
+			{Name: "Empty", Tag: 0},
+			{Name: "Text", Tag: 1, Payload: TypeString},
+		},
+	})
+	r.DefineStruct(&StructDef{
+		Name:   "Node",
+		Fields: []StructField{{Name: "val", Type: TypeI64}, {Name: "kids", Type: NewList(NewStruct("Node"))}},
+	})
+	// Mutual cycle without any owning field must terminate and report false.
+	r.DefineStruct(&StructDef{
+		Name:   "CycA",
+		Fields: []StructField{{Name: "b", Type: NewStruct("CycB")}},
+	})
+	r.DefineStruct(&StructDef{
+		Name:   "CycB",
+		Fields: []StructField{{Name: "a", Type: NewStruct("CycA")}},
+	})
+	// Mutual cycle where only the partner owns.
+	r.DefineStruct(&StructDef{
+		Name:   "MutA",
+		Fields: []StructField{{Name: "b", Type: NewStruct("MutB")}},
+	})
+	r.DefineStruct(&StructDef{
+		Name:   "MutB",
+		Fields: []StructField{{Name: "a", Type: NewStruct("MutA")}, {Name: "s", Type: TypeString}},
+	})
+
+	cases := []struct {
+		name       string
+		typ        *Type
+		wantOwning bool
+		wantCopy   bool
+	}{
+		{"nil", nil, false, false},
+		{"unknown", TypeUnknown, false, false},
+		{"void", TypeVoid, false, false},
+		{"never", TypeNever, false, false},
+		{"i8", TypeI8, false, true},
+		{"i16", TypeI16, false, true},
+		{"i32", TypeI32, false, true},
+		{"i64", TypeI64, false, true},
+		{"u8", TypeU8, false, true},
+		{"u16", TypeU16, false, true},
+		{"u32", TypeU32, false, true},
+		{"u64", TypeU64, false, true},
+		{"f32", TypeF32, false, true},
+		{"f64", TypeF64, false, true},
+		{"bool", TypeBool, false, true},
+		{"str", TypeStr, false, true},
+		{"slice_i32", NewSlice(TypeI32), false, true},
+		{"list_i32", NewList(TypeI32), true, false},
+		{"String", TypeString, true, false},
+		{"Arena", TypeArena, true, false},
+		{"PlainStruct", NewStruct("PlainStruct"), false, true},
+		{"ListHolder", NewStruct("ListHolder"), true, false},
+		{"UnitEnum", NewEnum("UnitEnum"), false, true},
+		{"StringEnum", NewEnum("StringEnum"), true, false},
+		{"arr_String_3", NewArray(TypeString, 3), true, false},
+		{"arr_i32_3", NewArray(TypeI32, 3), false, true},
+		{"Result_int_String", NewResult(TypeI64, TypeString), true, false},
+		{"Result_int_str", NewResult(TypeI64, TypeStr), false, true},
+		{"Node_cyclic_list", NewStruct("Node"), true, false},
+		{"CycA_nonowning", NewStruct("CycA"), false, true},
+		{"MutA_indirect_owning", NewStruct("MutA"), true, false},
+	}
+
+	for _, tc := range cases {
+		if got := r.IsOwning(tc.typ); got != tc.wantOwning {
+			t.Errorf("IsOwning(%s) = %v, want %v", tc.name, got, tc.wantOwning)
+		}
+		if got := r.UsesAllocType(tc.typ); got != tc.wantOwning {
+			t.Errorf("UsesAllocType(%s) = %v, want %v", tc.name, got, tc.wantOwning)
+		}
+		if got := r.IsCopy(tc.typ); got != tc.wantCopy {
+			t.Errorf("IsCopy(%s) = %v, want %v", tc.name, got, tc.wantCopy)
+		}
+	}
+
+	// Nil registry must work cleanly.
+	var nilReg *Registry
+	if !nilReg.IsOwning(TypeString) || !nilReg.IsOwning(NewList(TypeI64)) || !nilReg.IsOwning(TypeArena) {
+		t.Error("nil registry should report List, String, Arena as owning")
+	}
+	if nilReg.IsOwning(TypeI64) || nilReg.IsOwning(NewStruct("Node")) {
+		t.Error("nil registry should report primitives and unresolved structs as non-owning")
+	}
+	if !nilReg.IsCopy(TypeI64) || nilReg.IsCopy(TypeString) || nilReg.IsCopy(TypeVoid) {
+		t.Error("nil registry IsCopy mismatch")
+	}
+}
+
+func TestV03ListBreaksByValueCycle(t *testing.T) {
+	r := NewRegistry()
+	r.DefineStruct(&StructDef{
+		Name: "Node",
+		Fields: []StructField{
+			{Name: "value", Type: TypeI64},
+			{Name: "kids", Type: NewList(NewStruct("Node"))},
+		},
+	})
+	r.DefineStruct(&StructDef{
+		Name:   "Tree",
+		Fields: []StructField{{Name: "root", Type: NewStruct("Node")}},
+	})
+
+	if cycles := r.DetectCycles(); len(cycles) != 0 {
+		t.Fatalf("expected no by-value cycles with List<Node>, got %v", cycles)
+	}
+	order, ok := r.TopoOrder()
+	if !ok {
+		t.Fatal("TopoOrder returned ok=false for struct Node { kids: List<Node> }")
+	}
+	if len(order) != 2 {
+		t.Fatalf("TopoOrder returned %d decls, want 2", len(order))
+	}
+	pos := make(map[string]int, len(order))
+	for i, d := range order {
+		pos[d.Struct.Name] = i
+	}
+	if pos["Node"] >= pos["Tree"] {
+		t.Errorf("expected Node (pos %d) before Tree (pos %d)", pos["Node"], pos["Tree"])
+	}
+}
+
+func TestV03EqualityAndSliceBan(t *testing.T) {
+	r := NewRegistry()
+	if !r.IsEqualityComparable(TypeString) {
+		t.Error("IsEqualityComparable(TypeString) = false, want true")
+	}
+	if r.IsEqualityComparable(TypeArena) {
+		t.Error("IsEqualityComparable(TypeArena) = true, want false")
+	}
+	if r.IsEqualityComparable(NewList(TypeI64)) {
+		t.Error("IsEqualityComparable(List<i64>) = true, want false")
+	}
+	if !NewList(NewSlice(TypeI32)).ContainsSlice() {
+		t.Error("NewList(NewSlice(TypeI32)).ContainsSlice() = false, want true")
+	}
+	if !r.TypeContainsSlice(NewList(NewSlice(TypeI32))) {
+		t.Error("Registry.TypeContainsSlice(List<[]i32>) = false, want true")
+	}
+	if NewList(TypeI32).ContainsSlice() {
+		t.Error("NewList(TypeI32).ContainsSlice() = true, want false")
+	}
+	if r.TypeContainsSlice(NewList(TypeI32)) {
+		t.Error("Registry.TypeContainsSlice(List<i32>) = true, want false")
+	}
+}
