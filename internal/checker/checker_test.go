@@ -1618,3 +1618,64 @@ fn main() {
 		t.Errorf("expected >=6 E2019 arena safety errors, got %d:\n%s", n, badDiags.FormatHuman(badSrc))
 	}
 }
+
+func TestV03InterproceduralArenaWhileCondAndMutStrFixes(t *testing.T) {
+	// 1. Interprocedural arena escapes (stash, overwrite, return id, outer = id).
+	arenaEscSrc := `fn id(take s: String) -> String { return s }
+fn stash(mut dst: List<String>, take s: String) { push(dst, s) }
+fn overwrite(mut dst: String, take s: String) { dst = s }
+fn bad_ret() -> String {
+	let mut pool = Arena(64)
+	arena pool {
+		return id(to_string("dangling"))
+	}
+	return String()
+}
+fn main() {
+	let mut pool = Arena(64)
+	let mut outer = List<String>()
+	let mut out_s = String()
+	arena pool {
+		let s = to_string("dangling")
+		stash(outer, s)
+		overwrite(out_s, to_string("dangling2"))
+		out_s = id(to_string("dangling3"))
+	}
+}`
+	_, _, aDiags := checkSource(t, arenaEscSrc)
+	if n := countCode(aDiags, "E2019"); n != 4 {
+		t.Errorf("expected 4 E2019 interprocedural arena escape errors, got %d:\n%s", n, aDiags.FormatHuman(arenaEscSrc))
+	}
+
+	// 2. While condition moves must be visible after loop exit.
+	whileSrc := `fn consume_bool(take s: String) -> bool { return false }
+fn exit_via_return() {
+	let s = to_string("x")
+	while consume_bool(s) {
+		return
+	}
+	println(s)
+}
+fn main() {
+	let mut s = to_string("x")
+	while consume_bool(s) {
+		s = to_string("y")
+	}
+	println(s)
+}`
+	_, _, wDiags := checkSource(t, whileSrc)
+	if n := countCode(wDiags, "E2017"); n < 2 {
+		t.Errorf("expected >=2 E2017 while-cond move-on-exit errors, got %d:\n%s", n, wDiags.FormatHuman(whileSrc))
+	}
+
+	// 3. String -> str auto-borrow must reject mut str parameters.
+	mutStrSrc := `fn mutate_str(mut s: str) {}
+fn main() {
+	let mut s = to_string("hi")
+	mutate_str(s)
+}`
+	_, _, mDiags := checkSource(t, mutStrSrc)
+	if !hasCode(mDiags, "E2008") {
+		t.Errorf("expected E2008 for auto-borrowed String passed to 'mut str':\n%s", mDiags.FormatHuman(mutStrSrc))
+	}
+}

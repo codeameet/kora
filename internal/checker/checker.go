@@ -877,7 +877,6 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 
 		initType, initFlow := c.checkValueExprFlow(s.Init, expected)
 		varType := types.TypeUnknown
-		movedInit := false
 
 		if s.Type != nil {
 			varType = annotType
@@ -896,7 +895,6 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 					)
 				} else {
 					c.moveValue(s.Init, initType)
-					movedInit = true
 				}
 			}
 		} else {
@@ -913,11 +911,9 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 					c.checkSliceSource(s.Init, s.Mutable, s.Span)
 				} else if varType.Kind != types.Unknown && varType.Kind != types.Never {
 					c.moveValue(s.Init, initType)
-					movedInit = true
 				}
 			}
 		}
-		_ = movedInit
 		c.markAllocIfNeeded(varType)
 
 		if _, dup := c.scope.vars[s.Name]; dup {
@@ -1045,6 +1041,7 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 				"use a boolean expression or comparison",
 			)
 		}
+		condMoved := c.snapshotMoved()
 		bodyFlow := c.checkBlockFlow(s.Body)
 		if !bodyFlow.diverges {
 			mergeExistingMovedInto(ls.contMoved, c.snapshotMoved(), ls.entryMoved)
@@ -1055,6 +1052,7 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 
 		c.reportLoopMoves(ls)
 		post := copyMoved(ls.entryMoved)
+		mergeExistingMovedInto(post, condMoved, ls.entryMoved)
 		mergeExistingMovedInto(post, ls.contMoved, ls.entryMoved)
 		mergeExistingMovedInto(post, ls.breakMoved, ls.entryMoved)
 		c.applyMoved(post)
@@ -2390,6 +2388,15 @@ func (c *checker) checkCallExpr(e *ast.CallExpr, expected *types.Type) *types.Ty
 			continue
 		}
 		if paramType.Kind == types.Str && argType.Kind == types.String {
+			if mode == ast.PassMut {
+				c.error(
+					e.Args[i].NodeSpan(),
+					"E2008",
+					fmt.Sprintf("argument %d of '%s': cannot pass auto-borrowed 'String' to a 'mut str' parameter", i+1, e.Callee),
+					"declare the parameter as 'mut s: String' or 's: str' instead",
+				)
+				continue
+			}
 			c.info.StringAutoBorrow[e.Args[i]] = true
 			continue
 		}
@@ -2409,6 +2416,7 @@ func (c *checker) checkCallExpr(e *ast.CallExpr, expected *types.Type) *types.Ty
 
 	c.checkCallExclusivity(e.Callee, accesses)
 
+	maxTakeDepth := 0
 	for i, paramType := range sig.Params {
 		if sig.ParamModes[i] != ast.PassTake {
 			continue
@@ -2418,7 +2426,28 @@ func (c *checker) checkCallExpr(e *ast.CallExpr, expected *types.Type) *types.Ty
 		}
 		// Only move when the parameter itself is owning (auto-borrowed String->str is Copy).
 		if c.info.Registry.IsOwning(paramType) && argTypes[i].Equal(paramType) {
+			if d := c.exprArenaDepth(e.Args[i]); d > maxTakeDepth {
+				maxTakeDepth = d
+			}
 			c.moveValue(e.Args[i], paramType)
+		}
+	}
+	if maxTakeDepth > 0 {
+		for i, paramType := range sig.Params {
+			if sig.ParamModes[i] != ast.PassMut || !c.info.Registry.IsOwning(paramType) {
+				continue
+			}
+			if root := accesses[i].root; root != nil && root.arenaDepth < maxTakeDepth {
+				c.error(
+					e.Args[i].NodeSpan(),
+					"E2019",
+					"cannot pass arena-allocated value to 'take' alongside a 'mut' parameter from an outer scope",
+					"keep the arena-allocated value inside the arena block or allocate it on the heap instead",
+				)
+			}
+		}
+		if c.info.Registry.IsOwning(sig.Return) {
+			c.setExprArenaDepth(e, maxTakeDepth)
 		}
 	}
 	return sig.Return
