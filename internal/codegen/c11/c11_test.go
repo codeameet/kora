@@ -59,25 +59,63 @@ func zigCompileAndRun(t *testing.T, name string, files map[string]string, flags 
 	return stdout.String(), stderr.String()
 }
 
+func zigCompileAndExpectExit(t *testing.T, name string, src string, wantCode int, wantStderrSubstr string) {
+	t.Helper()
+	dir := t.TempDir()
+	cPath := filepath.Join(dir, "out.c")
+	if err := os.WriteFile(cPath, []byte(src), 0o644); err != nil {
+		t.Fatalf("write out.c: %v", err)
+	}
+	outBin := filepath.Join(dir, exeName(name))
+	args := []string{"cc", "-std=c11", "-Wall", "-Wextra", "-Werror", cPath, "-o", outBin}
+	if runtime.GOOS != "windows" {
+		args = append(args, "-lm")
+	}
+	cmd := exec.Command(zigBin, args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("zig cc failed (%v):\n%s", err, string(out))
+	}
+	runCmd := exec.Command(outBin)
+	var stdout, stderr strings.Builder
+	runCmd.Stdout = &stdout
+	runCmd.Stderr = &stderr
+	err := runCmd.Run()
+	if wantCode == 0 {
+		if err != nil {
+			t.Fatalf("expected exit 0, got %v (stderr: %s)", err, stderr.String())
+		}
+		return
+	}
+	if err == nil {
+		t.Fatalf("expected non-zero exit %d, got 0 (stdout: %q)", wantCode, stdout.String())
+	}
+	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() != wantCode {
+		t.Fatalf("expected exit %d, got %d (stderr: %s)", wantCode, exitErr.ExitCode(), stderr.String())
+	}
+	if wantStderrSubstr != "" && !strings.Contains(stderr.String(), wantStderrSubstr) {
+		t.Fatalf("stderr = %q, want substring %q", stderr.String(), wantStderrSubstr)
+	}
+}
+
 func TestCodegenPortableNoExtensions(t *testing.T) {
 	mod := &ir.Module{
 		Funcs: []*ir.Function{
 			{
 				Name: "helper",
 				Params: []ir.Param{
-					{ID: 1, Name: "a", Type: types.I64, Mode: ir.PassRead},
-					{ID: 2, Name: "b", Type: types.I64, Mode: ir.PassRead},
+					{ID: 1, Name: "a", Type: types.TypeI64, Mode: ir.PassRead},
+					{ID: 2, Name: "b", Type: types.TypeI64, Mode: ir.PassRead},
 				},
 				Locals: []ir.Local{
-					{ID: 3, Name: "sum", Type: types.I64, Mutable: false},
+					{ID: 3, Name: "sum", Type: types.TypeI64, Mutable: false},
 				},
-				Return: types.I64,
+				Return: types.TypeI64,
 				Body: &ir.Block{
 					Span: diag.Span{File: "test.kora", Line: 2},
 					Stmts: []ir.Stmt{
 						&ir.AssignStmt{
 							Target: 3,
-							Value:  ir.Value{Op: ir.OpAdd, Type: types.I64, Left: 1, Right: 2},
+							Value:  ir.Value{Op: ir.OpAdd, Type: types.TypeI64, Left: 1, Right: 2},
 							Span:   diag.Span{File: "test.kora", Line: 3},
 						},
 						&ir.ReturnStmt{
@@ -92,23 +130,23 @@ func TestCodegenPortableNoExtensions(t *testing.T) {
 			{
 				Name: "main",
 				Locals: []ir.Local{
-					{ID: 1, Name: "unused_i", Type: types.I64},
-					{ID: 2, Name: "unused_f", Type: types.F64},
-					{ID: 3, Name: "unused_b", Type: types.Bool},
-					{ID: 4, Name: "unused_s", Type: types.Str},
+					{ID: 1, Name: "unused_i", Type: types.TypeI64},
+					{ID: 2, Name: "unused_f", Type: types.TypeF64},
+					{ID: 3, Name: "unused_b", Type: types.TypeBool},
+					{ID: 4, Name: "unused_s", Type: types.TypeStr},
 				},
-				Return: types.Void,
+				Return: types.TypeVoid,
 				Body: &ir.Block{
 					Span: diag.Span{File: "test.kora", Line: 7},
 					Stmts: []ir.Stmt{
 						&ir.AssignStmt{
 							Target: 1,
-							Value:  ir.Value{Op: ir.OpConstInt, Type: types.I64, IntVal: 40},
+							Value:  ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: 40},
 							Span:   diag.Span{File: "test.kora", Line: 8},
 						},
 						&ir.AssignStmt{
 							Target: 1,
-							Value:  ir.Value{Op: ir.OpCall, Type: types.I64, Callee: "helper", Args: []ir.TempID{1, 1}},
+							Value:  ir.Value{Op: ir.OpCall, Type: types.TypeI64, Callee: "helper", Args: []ir.TempID{1, 1}},
 							Span:   diag.Span{File: "test.kora", Line: 9},
 						},
 					},
@@ -208,18 +246,18 @@ func TestCodegenStringEscaping(t *testing.T) {
 					{
 						Name: "main",
 						Locals: []ir.Local{
-							{ID: 1, Name: "s", Type: types.Str},
+							{ID: 1, Name: "s", Type: types.TypeStr},
 						},
-						Return: types.Void,
+						Return: types.TypeVoid,
 						Body: &ir.Block{
 							Stmts: []ir.Stmt{
 								&ir.AssignStmt{
 									Target: 1,
-									Value:  ir.Value{Op: ir.OpConstStr, Type: types.Str, StrVal: tc.sample},
+									Value:  ir.Value{Op: ir.OpConstStr, Type: types.TypeStr, StrVal: tc.sample},
 									Span:   diag.Span{File: "s.kora", Line: 1},
 								},
 								&ir.CallStmt{
-									Value: ir.Value{Op: ir.OpPrint, Type: types.Void, Args: []ir.TempID{1}},
+									Value: ir.Value{Op: ir.OpPrint, Type: types.TypeVoid, Args: []ir.TempID{1}},
 									Span:  diag.Span{File: "s.kora", Line: 2},
 								},
 							},
@@ -255,18 +293,18 @@ func TestCodegenInt64MinLiteral(t *testing.T) {
 			{
 				Name: "main",
 				Locals: []ir.Local{
-					{ID: 1, Name: "m", Type: types.I64},
+					{ID: 1, Name: "m", Type: types.TypeI64},
 				},
-				Return: types.Void,
+				Return: types.TypeVoid,
 				Body: &ir.Block{
 					Stmts: []ir.Stmt{
 						&ir.AssignStmt{
 							Target: 1,
-							Value:  ir.Value{Op: ir.OpConstInt, Type: types.I64, IntVal: math.MinInt64},
+							Value:  ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: math.MinInt64},
 							Span:   diag.Span{File: "m.kora", Line: 1},
 						},
 						&ir.CallStmt{
-							Value: ir.Value{Op: ir.OpPrintln, Type: types.Void, Args: []ir.TempID{1}},
+							Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{1}},
 							Span:  diag.Span{File: "m.kora", Line: 2},
 						},
 					},
@@ -287,63 +325,61 @@ func TestCodegenInt64MinLiteral(t *testing.T) {
 }
 
 func TestCodegenWhileAndPrintDispatch(t *testing.T) {
-	// Sums even numbers in [0, 6) using WhileStmt with non-empty CondBlock and continue,
-	// then prints i64, f64 (1.0 and 0.4), bool, and str.
 	mod := &ir.Module{
 		Funcs: []*ir.Function{
 			{
 				Name: "main",
 				Locals: []ir.Local{
-					{ID: 1, Name: "i", Type: types.I64, Mutable: true},
-					{ID: 2, Name: "acc", Type: types.I64, Mutable: true},
-					{ID: 3, Type: types.I64},
-					{ID: 4, Type: types.Bool},
-					{ID: 5, Type: types.I64},
-					{ID: 6, Type: types.I64},
-					{ID: 7, Type: types.Bool},
-					{ID: 8, Type: types.F64},
-					{ID: 9, Type: types.F64},
-					{ID: 10, Type: types.Bool},
-					{ID: 11, Type: types.Str},
+					{ID: 1, Name: "i", Type: types.TypeI64, Mutable: true},
+					{ID: 2, Name: "acc", Type: types.TypeI64, Mutable: true},
+					{ID: 3, Type: types.TypeI64},
+					{ID: 4, Type: types.TypeBool},
+					{ID: 5, Type: types.TypeI64},
+					{ID: 6, Type: types.TypeI64},
+					{ID: 7, Type: types.TypeBool},
+					{ID: 8, Type: types.TypeF64},
+					{ID: 9, Type: types.TypeF64},
+					{ID: 10, Type: types.TypeBool},
+					{ID: 11, Type: types.TypeStr},
 				},
-				Return: types.Void,
+				Return: types.TypeVoid,
 				Body: &ir.Block{
 					Stmts: []ir.Stmt{
-						&ir.AssignStmt{Target: 1, Value: ir.Value{Op: ir.OpConstInt, Type: types.I64, IntVal: 0}},
-						&ir.AssignStmt{Target: 2, Value: ir.Value{Op: ir.OpConstInt, Type: types.I64, IntVal: 0}},
+						&ir.AssignStmt{Target: 1, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: 0}},
+						&ir.AssignStmt{Target: 2, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: 0}},
 						&ir.WhileStmt{
 							CondBlock: &ir.Block{
 								Stmts: []ir.Stmt{
-									&ir.AssignStmt{Target: 3, Value: ir.Value{Op: ir.OpConstInt, Type: types.I64, IntVal: 6}},
-									&ir.AssignStmt{Target: 4, Value: ir.Value{Op: ir.OpLt, Type: types.Bool, Left: 1, Right: 3}},
+									&ir.AssignStmt{Target: 3, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: 6}},
+									&ir.AssignStmt{Target: 4, Value: ir.Value{Op: ir.OpLt, Type: types.TypeBool, Left: 1, Right: 3}},
 								},
 							},
 							Cond: 4,
 							Body: &ir.Block{
 								Stmts: []ir.Stmt{
-									&ir.AssignStmt{Target: 5, Value: ir.Value{Op: ir.OpConstInt, Type: types.I64, IntVal: 1}},
-									&ir.AssignStmt{Target: 1, Value: ir.Value{Op: ir.OpAdd, Type: types.I64, Left: 1, Right: 5}},
-									&ir.AssignStmt{Target: 6, Value: ir.Value{Op: ir.OpConstInt, Type: types.I64, IntVal: 2}},
-									&ir.AssignStmt{Target: 5, Value: ir.Value{Op: ir.OpMod, Type: types.I64, Left: 1, Right: 6}},
-									&ir.AssignStmt{Target: 6, Value: ir.Value{Op: ir.OpConstInt, Type: types.I64, IntVal: 0}},
-									&ir.AssignStmt{Target: 7, Value: ir.Value{Op: ir.OpNe, Type: types.Bool, Left: 5, Right: 6}},
+									&ir.AssignStmt{Target: 5, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: 1}},
+									&ir.AssignStmt{Target: 1, Value: ir.Value{Op: ir.OpAdd, Type: types.TypeI64, Left: 1, Right: 5}},
+									&ir.AssignStmt{Target: 6, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: 2}},
+									&ir.AssignStmt{Target: 5, Value: ir.Value{Op: ir.OpMod, Type: types.TypeI64, Left: 1, Right: 6}},
+									&ir.AssignStmt{Target: 6, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: 0}},
+									&ir.AssignStmt{Target: 7, Value: ir.Value{Op: ir.OpNe, Type: types.TypeBool, Left: 5, Right: 6}},
 									&ir.IfStmt{
 										Cond: 7,
 										Then: &ir.Block{Stmts: []ir.Stmt{&ir.ContinueStmt{}}},
 									},
-									&ir.AssignStmt{Target: 2, Value: ir.Value{Op: ir.OpAdd, Type: types.I64, Left: 2, Right: 1}},
+									&ir.AssignStmt{Target: 2, Value: ir.Value{Op: ir.OpAdd, Type: types.TypeI64, Left: 2, Right: 1}},
 								},
 							},
 						},
-						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.Void, Args: []ir.TempID{2}}},
-						&ir.AssignStmt{Target: 8, Value: ir.Value{Op: ir.OpConstFloat, Type: types.F64, FloatVal: 1.0}},
-						&ir.AssignStmt{Target: 9, Value: ir.Value{Op: ir.OpConstFloat, Type: types.F64, FloatVal: 0.4}},
-						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.Void, Args: []ir.TempID{8}}},
-						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.Void, Args: []ir.TempID{9}}},
-						&ir.AssignStmt{Target: 10, Value: ir.Value{Op: ir.OpConstBool, Type: types.Bool, BoolVal: true}},
-						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.Void, Args: []ir.TempID{10}}},
-						&ir.AssignStmt{Target: 11, Value: ir.Value{Op: ir.OpConstStr, Type: types.Str, StrVal: "hi"}},
-						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.Void, Args: []ir.TempID{11}}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{2}}},
+						&ir.AssignStmt{Target: 8, Value: ir.Value{Op: ir.OpConstFloat, Type: types.TypeF64, FloatVal: 1.0}},
+						&ir.AssignStmt{Target: 9, Value: ir.Value{Op: ir.OpConstFloat, Type: types.TypeF64, FloatVal: 0.4}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{8}}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{9}}},
+						&ir.AssignStmt{Target: 10, Value: ir.Value{Op: ir.OpConstBool, Type: types.TypeBool, BoolVal: true}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{10}}},
+						&ir.AssignStmt{Target: 11, Value: ir.Value{Op: ir.OpConstStr, Type: types.TypeStr, StrVal: "hi"}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{11}}},
 					},
 				},
 			},
@@ -367,7 +403,7 @@ func TestRTArithmeticEdgeCases(t *testing.T) {
 #include <stdio.h>
 
 int main(void) {
-    /* Floored division and modulo */
+    /* Floored division and modulo (i64) */
     assert(kora_i64_div(-7, 3) == -3);
     assert(kora_i64_mod(-7, 3) == 2);
     assert(kora_i64_div(7, -3) == -3);
@@ -385,7 +421,45 @@ int main(void) {
     assert(kora_i64_div(INT64_MIN, 3) == -3074457345618258603LL);
     assert(kora_i64_mod(INT64_MIN, 3) == 1);
 
-    /* Safe add/sub/neg */
+    /* Safe i8/i16/i32 arithmetic */
+    assert(kora_i8_add(100, 27) == 127);
+    assert(kora_i8_sub(-100, 28) == -128);
+    assert(kora_i8_mul(-16, 8) == -128);
+    assert(kora_i8_neg(127) == -127);
+    assert(kora_i8_div(-7, 3) == -3);
+    assert(kora_i8_mod(-7, 3) == 2);
+    assert(kora_i16_add(30000, 2767) == 32767);
+    assert(kora_i16_sub(-30000, 2768) == -32768);
+    assert(kora_i16_mul(256, -128) == -32768);
+    assert(kora_i16_div(-7, 3) == -3);
+    assert(kora_i16_mod(-7, 3) == 2);
+    assert(kora_i32_add(INT32_MAX, 0) == INT32_MAX);
+    assert(kora_i32_sub(INT32_MIN, 0) == INT32_MIN);
+    assert(kora_i32_mul(65536, -32768) == INT32_MIN);
+    assert(kora_i32_neg(INT32_MAX) == INT32_MIN + 1);
+    assert(kora_i32_div(-7, 3) == -3);
+    assert(kora_i32_mod(-7, 3) == 2);
+
+    /* Safe u8/u16/u32/u64 arithmetic */
+    assert(kora_u8_add(200, 55) == 255);
+    assert(kora_u8_sub(255, 255) == 0);
+    assert(kora_u8_mul(15, 17) == 255);
+    assert(kora_u8_div(255, 10) == 25);
+    assert(kora_u8_mod(255, 10) == 5);
+    assert(kora_u16_add(65530, 5) == 65535);
+    assert(kora_u16_sub(65535, 65535) == 0);
+    assert(kora_u16_mul(257, 255) == 65535);
+    assert(kora_u32_add(UINT32_MAX, 0) == UINT32_MAX);
+    assert(kora_u32_sub(UINT32_MAX, UINT32_MAX) == 0);
+    assert(kora_u32_mul(65535U, 65537U) == UINT32_MAX);
+    assert(kora_u64_add(UINT64_MAX - 10ULL, 10ULL) == UINT64_MAX);
+    assert(kora_u64_sub(UINT64_MAX, UINT64_MAX) == 0ULL);
+    assert(kora_u64_mul(UINT64_MAX, 1ULL) == UINT64_MAX);
+    assert(kora_u64_mul(0ULL, UINT64_MAX) == 0ULL);
+    assert(kora_u64_div(UINT64_MAX, 3ULL) == 6148914691236517205ULL);
+    assert(kora_u64_mod(UINT64_MAX, 3ULL) == 0ULL);
+
+    /* Safe add/sub/neg (i64) */
     assert(kora_i64_add(INT64_MAX, 0) == INT64_MAX);
     assert(kora_i64_add(INT64_MIN, 0) == INT64_MIN);
     assert(kora_i64_add(INT64_MAX, INT64_MIN) == -1);
@@ -435,23 +509,72 @@ int main(void) {
 	}
 }
 
-func TestRTFloatToIntBoundaries(t *testing.T) {
+func TestRTFloatToIntAndCastBoundaries(t *testing.T) {
 	harness := `#include "kora_rt.h"
 #include <assert.h>
 #include <stdio.h>
 
 int main(void) {
+    /* Float -> Int valid boundaries */
+    assert(kora_f64_to_i8(-128.0) == -128);
+    assert(kora_f64_to_i8(127.0) == 127);
+    assert(kora_f64_to_i8(42.9) == 42);
+    assert(kora_f64_to_i8(-42.9) == -42);
+    assert(kora_f64_to_i16(-32768.0) == -32768);
+    assert(kora_f64_to_i16(32767.0) == 32767);
+    assert(kora_f64_to_i32(-2147483648.0) == INT32_MIN);
+    assert(kora_f64_to_i32(2147483647.0) == INT32_MAX);
     assert(kora_f64_to_i64(-9223372036854775808.0) == INT64_MIN);
     assert(kora_f64_to_i64(9223372036854774784.0) == 9223372036854774784LL);
     assert(kora_f64_to_i64(42.9) == 42);
     assert(kora_f64_to_i64(-42.9) == -42);
     assert(kora_f64_to_i64(0.0) == 0);
     assert(kora_f64_to_i64(-0.0) == 0);
+
+    assert(kora_f64_to_u8(0.0) == 0);
+    assert(kora_f64_to_u8(-0.0) == 0);
+    assert(kora_f64_to_u8(255.0) == 255);
+    assert(kora_f64_to_u8(42.9) == 42);
+    assert(kora_f64_to_u16(0.0) == 0);
+    assert(kora_f64_to_u16(65535.0) == 65535);
+    assert(kora_f64_to_u32(0.0) == 0);
+    assert(kora_f64_to_u32(4294967295.0) == UINT32_MAX);
+    assert(kora_f64_to_u64(0.0) == 0ULL);
+    assert(kora_f64_to_u64(18446744073709549568.0) == 18446744073709549568ULL);
+
+    /* Int -> Int valid boundaries */
+    assert(kora_i64_to_i8(-128) == -128);
+    assert(kora_i64_to_i8(127) == 127);
+    assert(kora_i64_to_i16(-32768) == -32768);
+    assert(kora_i64_to_i16(32767) == 32767);
+    assert(kora_i64_to_i32(INT32_MIN) == INT32_MIN);
+    assert(kora_i64_to_i32(INT32_MAX) == INT32_MAX);
+    assert(kora_i64_to_u8(0) == 0);
+    assert(kora_i64_to_u8(255) == 255);
+    assert(kora_i64_to_u16(65535) == 65535);
+    assert(kora_i64_to_u32(UINT32_MAX) == UINT32_MAX);
+    assert(kora_i64_to_u64(INT64_MAX) == (uint64_t)INT64_MAX);
+    assert(kora_u64_to_i8(127ULL) == 127);
+    assert(kora_u64_to_i16(32767ULL) == 32767);
+    assert(kora_u64_to_i32((uint64_t)INT32_MAX) == INT32_MAX);
+    assert(kora_u64_to_i64((uint64_t)INT64_MAX) == INT64_MAX);
+    assert(kora_u64_to_u8(255ULL) == 255);
+    assert(kora_u64_to_u16(65535ULL) == 65535);
+    assert(kora_u64_to_u32(UINT32_MAX) == UINT32_MAX);
+
+    /* Bounds checks valid cases */
+    assert(kora_check_index(0, 3) == 0);
+    assert(kora_check_index(2, 3) == 2);
+    kora_check_slice(0, 0, 0);
+    kora_check_slice(0, 3, 3);
+    kora_check_slice(3, 3, 3);
+    kora_check_slice(1, 2, 3);
+
     puts("ok");
     return 0;
 }
 `
-	stdout, _ := zigCompileAndRun(t, "rt_f2i", map[string]string{
+	stdout, _ := zigCompileAndRun(t, "rt_f2i_bounds", map[string]string{
 		"kora_rt.h": RuntimeHeader,
 		"test.c":    harness,
 	})
@@ -483,7 +606,7 @@ void kora_write_bytes(const char *ptr, size_t len) {
 #define EXPECT_TRAP(label, expr) do { \
     last_msg = NULL; \
     if (setjmp(trap_env) == 0) { \
-        volatile int64_t _r = (expr); \
+        volatile uint64_t _r = (uint64_t)(expr); \
         (void)_r; \
         fprintf(stderr, "EXPECTED TRAP FAILED: %s\n", label); \
         return 1; \
@@ -491,29 +614,140 @@ void kora_write_bytes(const char *ptr, size_t len) {
     assert(last_msg != NULL && last_msg[0] != '\0'); \
 } while (0)
 
+#define EXPECT_TRAP_VOID(label, stmt) do { \
+    last_msg = NULL; \
+    if (setjmp(trap_env) == 0) { \
+        stmt; \
+        fprintf(stderr, "EXPECTED TRAP FAILED: %s\n", label); \
+        return 1; \
+    } \
+    assert(last_msg != NULL && last_msg[0] != '\0'); \
+} while (0)
+
 int main(void) {
-    EXPECT_TRAP("add overflow+", kora_i64_add(INT64_MAX, 1));
-    EXPECT_TRAP("add overflow-", kora_i64_add(INT64_MIN, -1));
-    EXPECT_TRAP("sub overflow-", kora_i64_sub(INT64_MIN, 1));
-    EXPECT_TRAP("sub overflow+", kora_i64_sub(INT64_MAX, -1));
-    EXPECT_TRAP("sub overflow min", kora_i64_sub(0, INT64_MIN));
-    EXPECT_TRAP("mul min*-1", kora_i64_mul(INT64_MIN, -1));
-    EXPECT_TRAP("mul -1*min", kora_i64_mul(-1, INT64_MIN));
-    EXPECT_TRAP("mul max*2", kora_i64_mul(INT64_MAX, 2));
-    EXPECT_TRAP("mul min*2", kora_i64_mul(INT64_MIN, 2));
-    EXPECT_TRAP("mul 2*min", kora_i64_mul(2, INT64_MIN));
-    EXPECT_TRAP("mul neg*neg", kora_i64_mul(-3074457345618258603LL, -3));
-    EXPECT_TRAP("mul min*min", kora_i64_mul(INT64_MIN, INT64_MIN));
-    EXPECT_TRAP("neg min", kora_i64_neg(INT64_MIN));
-    EXPECT_TRAP("div min/-1", kora_i64_div(INT64_MIN, -1));
-    EXPECT_TRAP("mod min/-1", kora_i64_mod(INT64_MIN, -1));
-    EXPECT_TRAP("div by zero", kora_i64_div(1, 0));
-    EXPECT_TRAP("mod by zero", kora_i64_mod(1, 0));
-    EXPECT_TRAP("f2i +2^63", kora_f64_to_i64(9223372036854775808.0));
-    EXPECT_TRAP("f2i -2^63-2048", kora_f64_to_i64(-9223372036854775808.0 - 2048.0));
-    EXPECT_TRAP("f2i NaN", kora_f64_to_i64(NAN));
-    EXPECT_TRAP("f2i +Inf", kora_f64_to_i64(INFINITY));
-    EXPECT_TRAP("f2i -Inf", kora_f64_to_i64(-INFINITY));
+    /* i64 traps */
+    EXPECT_TRAP("i64 add overflow+", kora_i64_add(INT64_MAX, 1));
+    EXPECT_TRAP("i64 add overflow-", kora_i64_add(INT64_MIN, -1));
+    EXPECT_TRAP("i64 sub overflow-", kora_i64_sub(INT64_MIN, 1));
+    EXPECT_TRAP("i64 sub overflow+", kora_i64_sub(INT64_MAX, -1));
+    EXPECT_TRAP("i64 sub overflow min", kora_i64_sub(0, INT64_MIN));
+    EXPECT_TRAP("i64 mul min*-1", kora_i64_mul(INT64_MIN, -1));
+    EXPECT_TRAP("i64 mul -1*min", kora_i64_mul(-1, INT64_MIN));
+    EXPECT_TRAP("i64 mul max*2", kora_i64_mul(INT64_MAX, 2));
+    EXPECT_TRAP("i64 mul min*2", kora_i64_mul(INT64_MIN, 2));
+    EXPECT_TRAP("i64 mul 2*min", kora_i64_mul(2, INT64_MIN));
+    EXPECT_TRAP("i64 mul neg*neg", kora_i64_mul(-3074457345618258603LL, -3));
+    EXPECT_TRAP("i64 mul min*min", kora_i64_mul(INT64_MIN, INT64_MIN));
+    EXPECT_TRAP("i64 neg min", kora_i64_neg(INT64_MIN));
+    EXPECT_TRAP("i64 div min/-1", kora_i64_div(INT64_MIN, -1));
+    EXPECT_TRAP("i64 mod min/-1", kora_i64_mod(INT64_MIN, -1));
+    EXPECT_TRAP("i64 div by zero", kora_i64_div(1, 0));
+    EXPECT_TRAP("i64 mod by zero", kora_i64_mod(1, 0));
+
+    /* i8/i16/i32 traps */
+    EXPECT_TRAP("i8 add+", kora_i8_add(127, 1));
+    EXPECT_TRAP("i8 add-", kora_i8_add(-128, -1));
+    EXPECT_TRAP("i8 sub-", kora_i8_sub(-128, 1));
+    EXPECT_TRAP("i8 mul+", kora_i8_mul(16, 8));
+    EXPECT_TRAP("i8 neg min", kora_i8_neg(-128));
+    EXPECT_TRAP("i8 div min/-1", kora_i8_div(-128, -1));
+    EXPECT_TRAP("i8 mod min/-1", kora_i8_mod(-128, -1));
+    EXPECT_TRAP("i8 div 0", kora_i8_div(1, 0));
+    EXPECT_TRAP("i8 mod 0", kora_i8_mod(1, 0));
+    EXPECT_TRAP("i16 add+", kora_i16_add(32767, 1));
+    EXPECT_TRAP("i16 sub-", kora_i16_sub(-32768, 1));
+    EXPECT_TRAP("i16 mul+", kora_i16_mul(256, 128));
+    EXPECT_TRAP("i16 neg min", kora_i16_neg(-32768));
+    EXPECT_TRAP("i16 div min/-1", kora_i16_div(-32768, -1));
+    EXPECT_TRAP("i16 mod min/-1", kora_i16_mod(-32768, -1));
+    EXPECT_TRAP("i16 div 0", kora_i16_div(1, 0));
+    EXPECT_TRAP("i32 add+", kora_i32_add(INT32_MAX, 1));
+    EXPECT_TRAP("i32 sub-", kora_i32_sub(INT32_MIN, 1));
+    EXPECT_TRAP("i32 mul+", kora_i32_mul(65536, 32768));
+    EXPECT_TRAP("i32 neg min", kora_i32_neg(INT32_MIN));
+    EXPECT_TRAP("i32 div min/-1", kora_i32_div(INT32_MIN, -1));
+    EXPECT_TRAP("i32 mod min/-1", kora_i32_mod(INT32_MIN, -1));
+    EXPECT_TRAP("i32 div 0", kora_i32_div(1, 0));
+    EXPECT_TRAP("i32 mod 0", kora_i32_mod(1, 0));
+
+    /* u8/u16/u32/u64 traps */
+    EXPECT_TRAP("u8 add wrap", kora_u8_add(255, 1));
+    EXPECT_TRAP("u8 sub under", kora_u8_sub(0, 1));
+    EXPECT_TRAP("u8 mul wrap", kora_u8_mul(16, 16));
+    EXPECT_TRAP("u8 div 0", kora_u8_div(1, 0));
+    EXPECT_TRAP("u8 mod 0", kora_u8_mod(1, 0));
+    EXPECT_TRAP("u16 add wrap", kora_u16_add(65535, 1));
+    EXPECT_TRAP("u16 sub under", kora_u16_sub(1, 2));
+    EXPECT_TRAP("u16 mul wrap", kora_u16_mul(256, 256));
+    EXPECT_TRAP("u16 div 0", kora_u16_div(1, 0));
+    EXPECT_TRAP("u16 mod 0", kora_u16_mod(1, 0));
+    EXPECT_TRAP("u32 add wrap", kora_u32_add(UINT32_MAX, 1U));
+    EXPECT_TRAP("u32 sub under", kora_u32_sub(0U, 1U));
+    EXPECT_TRAP("u32 mul wrap", kora_u32_mul(65536U, 65536U));
+    EXPECT_TRAP("u32 div 0", kora_u32_div(1U, 0U));
+    EXPECT_TRAP("u32 mod 0", kora_u32_mod(1U, 0U));
+    EXPECT_TRAP("u64 add wrap", kora_u64_add(UINT64_MAX, 1ULL));
+    EXPECT_TRAP("u64 sub under", kora_u64_sub(0ULL, 1ULL));
+    EXPECT_TRAP("u64 mul wrap", kora_u64_mul(UINT64_MAX, 2ULL));
+    EXPECT_TRAP("u64 div 0", kora_u64_div(1ULL, 0ULL));
+    EXPECT_TRAP("u64 mod 0", kora_u64_mod(1ULL, 0ULL));
+
+    /* Int -> Int traps */
+    EXPECT_TRAP("i64->i8 high", kora_i64_to_i8(128));
+    EXPECT_TRAP("i64->i8 low", kora_i64_to_i8(-129));
+    EXPECT_TRAP("i64->i16 high", kora_i64_to_i16(32768));
+    EXPECT_TRAP("i64->i16 low", kora_i64_to_i16(-32769));
+    EXPECT_TRAP("i64->i32 high", kora_i64_to_i32((int64_t)INT32_MAX + 1));
+    EXPECT_TRAP("i64->i32 low", kora_i64_to_i32((int64_t)INT32_MIN - 1));
+    EXPECT_TRAP("i64->u8 neg", kora_i64_to_u8(-1));
+    EXPECT_TRAP("i64->u8 high", kora_i64_to_u8(256));
+    EXPECT_TRAP("i64->u16 neg", kora_i64_to_u16(-1));
+    EXPECT_TRAP("i64->u16 high", kora_i64_to_u16(65536));
+    EXPECT_TRAP("i64->u32 neg", kora_i64_to_u32(-1));
+    EXPECT_TRAP("i64->u32 high", kora_i64_to_u32((int64_t)UINT32_MAX + 1));
+    EXPECT_TRAP("i64->u64 neg", kora_i64_to_u64(-1));
+    EXPECT_TRAP("u64->i8 high", kora_u64_to_i8(128ULL));
+    EXPECT_TRAP("u64->i16 high", kora_u64_to_i16(32768ULL));
+    EXPECT_TRAP("u64->i32 high", kora_u64_to_i32((uint64_t)INT32_MAX + 1ULL));
+    EXPECT_TRAP("u64->i64 high", kora_u64_to_i64((uint64_t)INT64_MAX + 1ULL));
+    EXPECT_TRAP("u64->u8 high", kora_u64_to_u8(256ULL));
+    EXPECT_TRAP("u64->u16 high", kora_u64_to_u16(65536ULL));
+    EXPECT_TRAP("u64->u32 high", kora_u64_to_u32((uint64_t)UINT32_MAX + 1ULL));
+
+    /* Float -> Int raw bound traps */
+    EXPECT_TRAP("f->u8 -0.5", kora_f64_to_u8(-0.5));
+    EXPECT_TRAP("f->u8 255.9", kora_f64_to_u8(255.9));
+    EXPECT_TRAP("f->u8 NaN", kora_f64_to_u8(NAN));
+    EXPECT_TRAP("f->u8 +Inf", kora_f64_to_u8(INFINITY));
+    EXPECT_TRAP("f->u16 -0.1", kora_f64_to_u16(-0.1));
+    EXPECT_TRAP("f->u16 65535.5", kora_f64_to_u16(65535.5));
+    EXPECT_TRAP("f->u32 -0.5", kora_f64_to_u32(-0.5));
+    EXPECT_TRAP("f->u32 4294967295.5", kora_f64_to_u32(4294967295.5));
+    EXPECT_TRAP("f->u64 -0.5", kora_f64_to_u64(-0.5));
+    EXPECT_TRAP("f->u64 2^64", kora_f64_to_u64(18446744073709551616.0));
+    EXPECT_TRAP("f->u64 NaN", kora_f64_to_u64(NAN));
+    EXPECT_TRAP("f->u64 +Inf", kora_f64_to_u64(INFINITY));
+    EXPECT_TRAP("f->i8 -128.5", kora_f64_to_i8(-128.5));
+    EXPECT_TRAP("f->i8 127.5", kora_f64_to_i8(127.5));
+    EXPECT_TRAP("f->i16 -32768.5", kora_f64_to_i16(-32768.5));
+    EXPECT_TRAP("f->i16 32767.5", kora_f64_to_i16(32767.5));
+    EXPECT_TRAP("f->i32 -2147483648.5", kora_f64_to_i32(-2147483648.5));
+    EXPECT_TRAP("f->i32 2147483647.5", kora_f64_to_i32(2147483647.5));
+    EXPECT_TRAP("f->i64 +2^63", kora_f64_to_i64(9223372036854775808.0));
+    EXPECT_TRAP("f->i64 -2^63-2048", kora_f64_to_i64(-9223372036854775808.0 - 2048.0));
+    EXPECT_TRAP("f->i64 NaN", kora_f64_to_i64(NAN));
+    EXPECT_TRAP("f->i64 +Inf", kora_f64_to_i64(INFINITY));
+    EXPECT_TRAP("f->i64 -Inf", kora_f64_to_i64(-INFINITY));
+
+    /* Bounds traps */
+    EXPECT_TRAP("idx -1", kora_check_index(-1, 3));
+    EXPECT_TRAP("idx == len", kora_check_index(3, 3));
+    EXPECT_TRAP("idx > len", kora_check_index(100, 3));
+    EXPECT_TRAP("idx 0 on empty", kora_check_index(0, 0));
+    EXPECT_TRAP_VOID("slice start < 0", kora_check_slice(-1, 2, 3));
+    EXPECT_TRAP_VOID("slice end < start", kora_check_slice(2, 1, 3));
+    EXPECT_TRAP_VOID("slice end > len", kora_check_slice(0, 4, 3));
+    EXPECT_TRAP_VOID("slice start > len", kora_check_slice(4, 4, 3));
 
     puts("ok");
     return 0;
@@ -526,4 +760,410 @@ int main(void) {
 	if strings.TrimSpace(stdout) != "ok" {
 		t.Fatalf("unexpected output: %q", stdout)
 	}
+}
+
+func TestRTPrintAllWidths(t *testing.T) {
+	mod := &ir.Module{
+		Funcs: []*ir.Function{
+			{
+				Name: "main",
+				Locals: []ir.Local{
+					{ID: 1, Type: types.TypeI8},
+					{ID: 2, Type: types.TypeI16},
+					{ID: 3, Type: types.TypeI32},
+					{ID: 4, Type: types.TypeI64},
+					{ID: 5, Type: types.TypeU8},
+					{ID: 6, Type: types.TypeU16},
+					{ID: 7, Type: types.TypeU32},
+					{ID: 8, Type: types.TypeU64},
+					{ID: 9, Type: types.TypeF32},
+					{ID: 10, Type: types.TypeF64},
+				},
+				Return: types.TypeVoid,
+				Body: &ir.Block{
+					Stmts: []ir.Stmt{
+						&ir.AssignStmt{Target: 1, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI8, IntVal: -128}},
+						&ir.AssignStmt{Target: 2, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI16, IntVal: -32768}},
+						&ir.AssignStmt{Target: 3, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI32, IntVal: math.MinInt32}},
+						&ir.AssignStmt{Target: 4, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: math.MinInt64}},
+						&ir.AssignStmt{Target: 5, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeU8, UintVal: 255}},
+						&ir.AssignStmt{Target: 6, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeU16, UintVal: 65535}},
+						&ir.AssignStmt{Target: 7, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeU32, UintVal: math.MaxUint32}},
+						&ir.AssignStmt{Target: 8, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeU64, UintVal: math.MaxUint64}},
+						&ir.AssignStmt{Target: 9, Value: ir.Value{Op: ir.OpConstFloat, Type: types.TypeF32, FloatVal: float64(float32(0.4))}},
+						&ir.AssignStmt{Target: 10, Value: ir.Value{Op: ir.OpConstFloat, Type: types.TypeF64, FloatVal: 0.4}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{1}}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{2}}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{3}}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{4}}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{5}}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{6}}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{7}}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{8}}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{9}}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{10}}},
+					},
+				},
+			},
+		},
+	}
+
+	src := Emit(mod, "widths.kora")
+	stdout, _ := zigCompileAndRun(t, "print_widths", map[string]string{"out.c": src})
+	if runtime.GOOS == "windows" {
+		stdout = strings.ReplaceAll(stdout, "\r\n", "\n")
+	}
+	want := "-128\n-32768\n-2147483648\n-9223372036854775808\n255\n65535\n4294967295\n18446744073709551615\n0.4\n0.4\n"
+	if stdout != want {
+		t.Fatalf("unexpected stdout:\ngot:  %q\nwant: %q", stdout, want)
+	}
+}
+
+func TestCodegenV02TypesAndOps(t *testing.T) {
+	reg := types.NewRegistry()
+	motorT := types.NewStruct("MotorCmd")
+	arrMotorsT := types.NewArray(motorT, 2)
+	sliceMotorsT := types.NewSlice(motorT)
+	robotT := types.NewStruct("Robot")
+	modeT := types.NewEnum("Mode")
+	sensorT := types.NewEnum("SensorState")
+	resT := types.NewResult(motorT, types.TypeI32)
+
+	// Intentionally define Robot BEFORE MotorCmd to verify topological ordering.
+	reg.DefineStruct(&types.StructDef{
+		Name: "Robot",
+		Fields: []types.StructField{
+			{Name: "motors", Type: arrMotorsT},
+			{Name: "mode", Type: modeT},
+		},
+	})
+	reg.DefineStruct(&types.StructDef{
+		Name: "MotorCmd",
+		Fields: []types.StructField{
+			{Name: "torque", Type: types.TypeF32},
+			{Name: "enabled", Type: types.TypeBool},
+		},
+	})
+	reg.DefineEnum(&types.EnumDef{
+		Name: "Mode",
+		Variants: []types.EnumVariant{
+			{Name: "Idle", Tag: 0},
+			{Name: "Run", Tag: 1},
+		},
+	})
+	reg.DefineEnum(&types.EnumDef{
+		Name: "SensorState",
+		Variants: []types.EnumVariant{
+			{Name: "Off", Tag: 0},
+			{Name: "Reading", Tag: 1, Payload: types.TypeF32},
+			{Name: "Fault", Tag: 2, Payload: types.TypeI32},
+		},
+	})
+
+	mod := &ir.Module{
+		Registry: reg,
+		Funcs: []*ir.Function{
+			{
+				Name: "bump_first",
+				Params: []ir.Param{
+					{ID: 1, Name: "xs", Type: sliceMotorsT, Mode: ir.PassMut},
+				},
+				Locals: []ir.Local{
+					{ID: 2, Type: types.TypeI64},
+					{ID: 3, Type: types.TypeF32},
+					{ID: 4, Type: types.TypeBool},
+					{ID: 5, Type: motorT},
+				},
+				Return: types.TypeVoid,
+				Body: &ir.Block{
+					Stmts: []ir.Stmt{
+						&ir.AssignStmt{Target: 2, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: 0}},
+						&ir.AssignStmt{Target: 3, Value: ir.Value{Op: ir.OpConstFloat, Type: types.TypeF32, FloatVal: 9.5}},
+						&ir.AssignStmt{Target: 4, Value: ir.Value{Op: ir.OpConstBool, Type: types.TypeBool, BoolVal: true}},
+						&ir.AssignStmt{Target: 5, Value: ir.Value{Op: ir.OpStructLit, Type: motorT, FieldNames: []string{"enabled", "torque"}, Args: []ir.TempID{4, 3}}},
+						&ir.AssignPlaceStmt{
+							Target: ir.Place{
+								Root:  1,
+								Steps: []ir.PlaceStep{{Kind: ir.StepIndex, Index: 2}},
+							},
+							Value: 5,
+						},
+					},
+				},
+			},
+			{
+				Name: "main",
+				Locals: []ir.Local{
+					{ID: 1, Type: types.TypeF32},
+					{ID: 2, Type: types.TypeBool},
+					{ID: 3, Type: motorT},
+					{ID: 4, Type: arrMotorsT},
+					{ID: 5, Type: modeT},
+					{ID: 6, Type: modeT},
+					{ID: 7, Type: types.TypeBool},
+					{ID: 8, Type: robotT, Mutable: true},
+					{ID: 9, Type: types.TypeI64},
+					{ID: 10, Type: types.TypeI64},
+					{ID: 11, Type: sliceMotorsT},
+					{ID: 12, Type: sliceMotorsT},
+					{ID: 13, Type: types.TypeI64},
+					{ID: 14, Type: motorT},
+					{ID: 15, Type: types.TypeF32},
+					{ID: 16, Type: sensorT},
+					{ID: 17, Type: types.TypeI32},
+					{ID: 18, Type: types.TypeF32},
+					{ID: 19, Type: resT},
+					{ID: 20, Type: types.TypeI32},
+					{ID: 21, Type: motorT},
+					{ID: 22, Type: types.TypeF32},
+					{ID: 23, Type: types.TypeI64},
+					{ID: 24, Type: arrMotorsT},
+					{ID: 25, Type: types.TypeF32},
+					{ID: 26, Type: types.TypeI64},
+					{ID: 27, Type: types.TypeF32},
+					{ID: 28, Type: resT},
+					{ID: 29, Type: types.TypeI32},
+				},
+				Return: types.TypeVoid,
+				Body: &ir.Block{
+					Stmts: []ir.Stmt{
+						// MotorCmd { torque: 1.5, enabled: false }
+						&ir.AssignStmt{Target: 1, Value: ir.Value{Op: ir.OpConstFloat, Type: types.TypeF32, FloatVal: 1.5}},
+						&ir.AssignStmt{Target: 2, Value: ir.Value{Op: ir.OpConstBool, Type: types.TypeBool, BoolVal: false}},
+						&ir.AssignStmt{Target: 3, Value: ir.Value{Op: ir.OpStructLit, Type: motorT, FieldNames: []string{"torque", "enabled"}, Args: []ir.TempID{1, 2}}},
+						// [m; 2]
+						&ir.AssignStmt{Target: 4, Value: ir.Value{Op: ir.OpArrayRepeat, Type: arrMotorsT, Left: 3, IntVal: 2}},
+						// Mode unit enum equality
+						&ir.AssignStmt{Target: 5, Value: ir.Value{Op: ir.OpEnumLit, Type: modeT, Tag: 1, HasPayload: false}},
+						&ir.AssignStmt{Target: 6, Value: ir.Value{Op: ir.OpEnumLit, Type: modeT, Tag: 1, HasPayload: false}},
+						&ir.AssignStmt{Target: 7, Value: ir.Value{Op: ir.OpEq, Type: types.TypeBool, Left: 5, Right: 6}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{7}}},
+						// Robot struct
+						&ir.AssignStmt{Target: 8, Value: ir.Value{Op: ir.OpStructLit, Type: robotT, FieldNames: []string{"motors", "mode"}, Args: []ir.TempID{4, 5}}},
+						// OpSliceFromArr directly referencing robot.motors[1..2] (no copy!)
+						&ir.AssignStmt{Target: 9, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: 1}},
+						&ir.AssignStmt{Target: 10, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: 2}},
+						&ir.AssignStmt{
+							Target: 11,
+							Value: ir.Value{
+								Op:        ir.OpSliceFromArr,
+								Type:      sliceMotorsT,
+								HasBounds: true,
+								Args:      []ir.TempID{9, 10},
+								HasPlace:  true,
+								SrcPlace:  ir.Place{Root: 8, Steps: []ir.PlaceStep{{Kind: ir.StepField, Field: "motors"}}},
+							},
+						},
+						// Sub-slice s[0..1]
+						&ir.AssignStmt{Target: 26, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: 0}},
+						&ir.AssignStmt{
+							Target: 12,
+							Value: ir.Value{
+								Op:        ir.OpSliceFromSlice,
+								Type:      sliceMotorsT,
+								Left:      11,
+								HasBounds: true,
+								Args:      []ir.TempID{26, 9},
+							},
+						},
+						// Print len of sub-slice
+						&ir.AssignStmt{Target: 13, Value: ir.Value{Op: ir.OpLen, Type: types.TypeI64, Left: 12}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{13}}},
+						// Mutate through sub-slice -> must update robot.motors[1]!
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpCall, Type: types.TypeVoid, Callee: "bump_first", Args: []ir.TempID{12}}},
+						// Read robot.motors[1].torque via OpFieldGet + OpIndexGet
+						&ir.AssignStmt{Target: 24, Value: ir.Value{Op: ir.OpFieldGet, Type: arrMotorsT, Left: 8, FieldName: "motors"}},
+						&ir.AssignStmt{Target: 14, Value: ir.Value{Op: ir.OpIndexGet, Type: motorT, Left: 24, Right: 9}},
+						&ir.AssignStmt{Target: 15, Value: ir.Value{Op: ir.OpFieldGet, Type: types.TypeF32, Left: 14, FieldName: "torque"}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{15}}},
+						// Mutate robot.motors[0].torque directly via AssignPlaceStmt
+						&ir.AssignStmt{Target: 25, Value: ir.Value{Op: ir.OpConstFloat, Type: types.TypeF32, FloatVal: 3.25}},
+						&ir.AssignPlaceStmt{
+							Target: ir.Place{
+								Root: 8,
+								Steps: []ir.PlaceStep{
+									{Kind: ir.StepField, Field: "motors"},
+									{Kind: ir.StepIndex, Index: 26},
+									{Kind: ir.StepField, Field: "torque"},
+								},
+							},
+							Value: 25,
+						},
+						&ir.AssignStmt{Target: 24, Value: ir.Value{Op: ir.OpFieldGet, Type: arrMotorsT, Left: 8, FieldName: "motors"}},
+						&ir.AssignStmt{Target: 14, Value: ir.Value{Op: ir.OpIndexGet, Type: motorT, Left: 24, Right: 26}},
+						&ir.AssignStmt{Target: 27, Value: ir.Value{Op: ir.OpFieldGet, Type: types.TypeF32, Left: 14, FieldName: "torque"}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{27}}},
+						// Array len
+						&ir.AssignStmt{Target: 23, Value: ir.Value{Op: ir.OpLen, Type: types.TypeI64, Left: 24}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{23}}},
+						// Payload enum tag + payload
+						&ir.AssignStmt{Target: 16, Value: ir.Value{Op: ir.OpEnumLit, Type: sensorT, Tag: 1, HasPayload: true, Left: 1}},
+						&ir.AssignStmt{Target: 17, Value: ir.Value{Op: ir.OpTag, Type: types.TypeI32, Left: 16}},
+						&ir.AssignStmt{Target: 18, Value: ir.Value{Op: ir.OpPayload, Type: types.TypeF32, Left: 16, Tag: 1}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{17}}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{18}}},
+						// Result Ok & Err
+						&ir.AssignStmt{Target: 19, Value: ir.Value{Op: ir.OpResultOk, Type: resT, Left: 3}},
+						&ir.AssignStmt{Target: 20, Value: ir.Value{Op: ir.OpTag, Type: types.TypeI32, Left: 19}},
+						&ir.AssignStmt{Target: 21, Value: ir.Value{Op: ir.OpPayload, Type: motorT, Left: 19, Tag: 0}},
+						&ir.AssignStmt{Target: 22, Value: ir.Value{Op: ir.OpFieldGet, Type: types.TypeF32, Left: 21, FieldName: "torque"}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{20}}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{22}}},
+						&ir.AssignStmt{Target: 28, Value: ir.Value{Op: ir.OpResultErr, Type: resT, Left: 20}},
+						&ir.AssignStmt{Target: 29, Value: ir.Value{Op: ir.OpTag, Type: types.TypeI32, Left: 28}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpPrintln, Type: types.TypeVoid, Args: []ir.TempID{29}}},
+					},
+				},
+			},
+		},
+	}
+
+	src := Emit(mod, "v02.kora")
+
+	// Unit-only enum must NOT emit a union!
+	wantUnitEnum := "typedef struct { int32_t tag; } kora_enum_Mode;"
+	if !strings.Contains(src, wantUnitEnum) {
+		t.Fatalf("expected unit-only enum without union (%s), got:\n%s", wantUnitEnum, src)
+	}
+	// Topological order: MotorCmd must appear before arr_2_struct_MotorCmd, which must appear before Robot.
+	idxMotor := strings.Index(src, "} kora_struct_MotorCmd;")
+	idxArr := strings.Index(src, "} kora_arr_2_struct_MotorCmd;")
+	idxRobot := strings.Index(src, "} kora_struct_Robot;")
+	if idxMotor < 0 || idxArr < 0 || idxRobot < 0 || !(idxMotor < idxArr && idxArr < idxRobot) {
+		t.Fatalf("expected topological order MotorCmd (%d) < arr (%d) < Robot (%d)", idxMotor, idxArr, idxRobot)
+	}
+	// Direct SrcPlace address taken without copying the array.
+	if !strings.Contains(src, "kora_arr_2_struct_MotorCmd *kora_sp = &kora_v8.f_motors;") {
+		t.Fatalf("expected direct SrcPlace pointer for OpSliceFromArr, got:\n%s", src)
+	}
+	// Result struct emitted cleanly.
+	if !strings.Contains(src, "kora_result_") {
+		t.Fatalf("expected kora_result_ typedef in emitted C")
+	}
+
+	stdout, _ := zigCompileAndRun(t, "v02_ops", map[string]string{"out.c": src})
+	if runtime.GOOS == "windows" {
+		stdout = strings.ReplaceAll(stdout, "\r\n", "\n")
+	}
+	want := "true\n1\n9.5\n3.25\n2\n1\n1.5\n0\n1.5\n1\n"
+	if stdout != want {
+		t.Fatalf("unexpected stdout:\ngot:  %q\nwant: %q", stdout, want)
+	}
+
+	// Verify freestanding compilation passes with zero warnings for non-printing v0.2 code.
+	fsMod := &ir.Module{
+		Registry: reg,
+		Funcs: []*ir.Function{
+			mod.Funcs[0], // bump_first (slice mutation, struct lit, AssignPlaceStmt)
+			{
+				Name: "main",
+				Locals: []ir.Local{
+					{ID: 1, Type: types.TypeF32},
+					{ID: 2, Type: types.TypeBool},
+					{ID: 3, Type: motorT},
+					{ID: 4, Type: arrMotorsT},
+					{ID: 5, Type: modeT},
+					{ID: 6, Type: robotT, Mutable: true},
+					{ID: 7, Type: sliceMotorsT},
+					{ID: 8, Type: sensorT},
+					{ID: 9, Type: types.TypeI32},
+					{ID: 10, Type: resT},
+					{ID: 11, Type: motorT},
+				},
+				Return: types.TypeVoid,
+				Body: &ir.Block{
+					Stmts: []ir.Stmt{
+						&ir.AssignStmt{Target: 1, Value: ir.Value{Op: ir.OpConstFloat, Type: types.TypeF32, FloatVal: 1.5}},
+						&ir.AssignStmt{Target: 2, Value: ir.Value{Op: ir.OpConstBool, Type: types.TypeBool, BoolVal: true}},
+						&ir.AssignStmt{Target: 3, Value: ir.Value{Op: ir.OpStructLit, Type: motorT, FieldNames: []string{"torque", "enabled"}, Args: []ir.TempID{1, 2}}},
+						&ir.AssignStmt{Target: 4, Value: ir.Value{Op: ir.OpArrayRepeat, Type: arrMotorsT, Left: 3, IntVal: 2}},
+						&ir.AssignStmt{Target: 5, Value: ir.Value{Op: ir.OpEnumLit, Type: modeT, Tag: 0, HasPayload: false}},
+						&ir.AssignStmt{Target: 6, Value: ir.Value{Op: ir.OpStructLit, Type: robotT, FieldNames: []string{"motors", "mode"}, Args: []ir.TempID{4, 5}}},
+						&ir.AssignStmt{Target: 7, Value: ir.Value{Op: ir.OpSliceFromArr, Type: sliceMotorsT, HasPlace: true, SrcPlace: ir.Place{Root: 6, Steps: []ir.PlaceStep{{Kind: ir.StepField, Field: "motors"}}}}},
+						&ir.CallStmt{Value: ir.Value{Op: ir.OpCall, Type: types.TypeVoid, Callee: "bump_first", Args: []ir.TempID{7}}},
+						&ir.AssignStmt{Target: 8, Value: ir.Value{Op: ir.OpEnumLit, Type: sensorT, Tag: 1, HasPayload: true, Left: 1}},
+						&ir.AssignStmt{Target: 9, Value: ir.Value{Op: ir.OpTag, Type: types.TypeI32, Left: 8}},
+						&ir.AssignStmt{Target: 10, Value: ir.Value{Op: ir.OpResultOk, Type: resT, Left: 3}},
+						&ir.AssignStmt{Target: 11, Value: ir.Value{Op: ir.OpPayload, Type: motorT, Left: 10, Tag: 0}},
+					},
+				},
+			},
+		},
+	}
+	fsSrc := Emit(fsMod, "v02_fs.kora")
+	dir := t.TempDir()
+	cPath := filepath.Join(dir, "out.c")
+	oPath := filepath.Join(dir, "out.o")
+	if err := os.WriteFile(cPath, []byte(fsSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(zigBin, "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DKORA_FREESTANDING", "-c", cPath, "-o", oPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("freestanding compile failed (%v):\n%s", err, string(out))
+	}
+}
+
+func TestCodegenV02BoundsTraps(t *testing.T) {
+	arrT := types.NewArray(types.TypeI64, 3)
+	sliceT := types.NewSlice(types.TypeI64)
+
+	idxMod := &ir.Module{
+		Funcs: []*ir.Function{
+			{
+				Name: "main",
+				Locals: []ir.Local{
+					{ID: 1, Type: types.TypeI64},
+					{ID: 2, Type: arrT},
+					{ID: 3, Type: types.TypeI64},
+					{ID: 4, Type: types.TypeI64},
+				},
+				Return: types.TypeVoid,
+				Body: &ir.Block{
+					Stmts: []ir.Stmt{
+						&ir.AssignStmt{Target: 1, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: 7}},
+						&ir.AssignStmt{Target: 2, Value: ir.Value{Op: ir.OpArrayRepeat, Type: arrT, Left: 1, IntVal: 3}},
+						&ir.AssignStmt{Target: 3, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: 3}},
+						&ir.AssignStmt{Target: 4, Value: ir.Value{Op: ir.OpIndexGet, Type: types.TypeI64, Left: 2, Right: 3}},
+					},
+				},
+			},
+		},
+	}
+	zigCompileAndExpectExit(t, "idx_trap", Emit(idxMod, "idx.kora"), 1, "index out of bounds")
+
+	sliceMod := &ir.Module{
+		Funcs: []*ir.Function{
+			{
+				Name: "main",
+				Locals: []ir.Local{
+					{ID: 1, Type: types.TypeI64},
+					{ID: 2, Type: arrT},
+					{ID: 3, Type: types.TypeI64},
+					{ID: 4, Type: types.TypeI64},
+					{ID: 5, Type: sliceT},
+				},
+				Return: types.TypeVoid,
+				Body: &ir.Block{
+					Stmts: []ir.Stmt{
+						&ir.AssignStmt{Target: 1, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: 7}},
+						&ir.AssignStmt{Target: 2, Value: ir.Value{Op: ir.OpArrayRepeat, Type: arrT, Left: 1, IntVal: 3}},
+						&ir.AssignStmt{Target: 3, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: 2}},
+						&ir.AssignStmt{Target: 4, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI64, IntVal: 4}},
+						&ir.AssignStmt{
+							Target: 5,
+							Value: ir.Value{
+								Op:        ir.OpSliceFromArr,
+								Type:      sliceT,
+								HasBounds: true,
+								Args:      []ir.TempID{3, 4},
+								HasPlace:  true,
+								SrcPlace:  ir.Place{Root: 2},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	zigCompileAndExpectExit(t, "slice_trap", Emit(sliceMod, "slice.kora"), 1, "slice bounds out of range")
 }

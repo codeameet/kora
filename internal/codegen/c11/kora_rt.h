@@ -2,7 +2,7 @@
 #define KORA_RT_H
 
 /* =========================================================================
- * Kora v0.1 Freestanding Core Runtime (Pure Portable ISO C11)
+ * Kora v0.2 Freestanding Core Runtime (Pure Portable ISO C11)
  * Zero GCC/Clang extensions, zero signed overflow or conversion UB.
  * ========================================================================= */
 
@@ -21,6 +21,10 @@ typedef struct {
  * when compiling with -DKORA_FREESTANDING. */
 _Noreturn void kora_trap(const char *msg);
 void kora_write_bytes(const char *ptr, size_t len);
+
+/* =========================================================================
+ * Signed Checked Arithmetic (i64)
+ * ========================================================================= */
 
 static inline int64_t kora_i64_add(int64_t a, int64_t b) {
     if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
@@ -105,11 +109,502 @@ static inline int64_t kora_i64_mod(int64_t a, int64_t b) {
     return r;
 }
 
+/* =========================================================================
+ * Signed Checked Arithmetic (i8, i16, i32) via int64_t
+ * ========================================================================= */
+
+static inline int8_t kora_i8_add(int8_t a, int8_t b) {
+    int64_t r = (int64_t)a + (int64_t)b;
+    if (r < INT8_MIN || r > INT8_MAX) {
+        kora_trap("integer overflow in addition");
+    }
+    return (int8_t)r;
+}
+
+static inline int8_t kora_i8_sub(int8_t a, int8_t b) {
+    int64_t r = (int64_t)a - (int64_t)b;
+    if (r < INT8_MIN || r > INT8_MAX) {
+        kora_trap("integer overflow in subtraction");
+    }
+    return (int8_t)r;
+}
+
+static inline int8_t kora_i8_mul(int8_t a, int8_t b) {
+    int64_t r = (int64_t)a * (int64_t)b;
+    if (r < INT8_MIN || r > INT8_MAX) {
+        kora_trap("integer overflow in multiplication");
+    }
+    return (int8_t)r;
+}
+
+static inline int8_t kora_i8_neg(int8_t a) {
+    if (a == INT8_MIN) {
+        kora_trap("integer overflow in negation");
+    }
+    return (int8_t)(-(int64_t)a);
+}
+
+static inline int8_t kora_i8_div(int8_t a, int8_t b) {
+    if (b == 0) {
+        kora_trap("division by zero");
+    }
+    if (a == INT8_MIN && b == -1) {
+        kora_trap("integer overflow in division");
+    }
+    int64_t r = kora_i64_div((int64_t)a, (int64_t)b);
+    if (r < INT8_MIN || r > INT8_MAX) {
+        kora_trap("integer overflow in division");
+    }
+    return (int8_t)r;
+}
+
+static inline int8_t kora_i8_mod(int8_t a, int8_t b) {
+    if (b == 0) {
+        kora_trap("modulo by zero");
+    }
+    if (a == INT8_MIN && b == -1) {
+        kora_trap("integer overflow in modulo");
+    }
+    return (int8_t)kora_i64_mod((int64_t)a, (int64_t)b);
+}
+
+static inline int16_t kora_i16_add(int16_t a, int16_t b) {
+    int64_t r = (int64_t)a + (int64_t)b;
+    if (r < INT16_MIN || r > INT16_MAX) {
+        kora_trap("integer overflow in addition");
+    }
+    return (int16_t)r;
+}
+
+static inline int16_t kora_i16_sub(int16_t a, int16_t b) {
+    int64_t r = (int64_t)a - (int64_t)b;
+    if (r < INT16_MIN || r > INT16_MAX) {
+        kora_trap("integer overflow in subtraction");
+    }
+    return (int16_t)r;
+}
+
+static inline int16_t kora_i16_mul(int16_t a, int16_t b) {
+    int64_t r = (int64_t)a * (int64_t)b;
+    if (r < INT16_MIN || r > INT16_MAX) {
+        kora_trap("integer overflow in multiplication");
+    }
+    return (int16_t)r;
+}
+
+static inline int16_t kora_i16_neg(int16_t a) {
+    if (a == INT16_MIN) {
+        kora_trap("integer overflow in negation");
+    }
+    return (int16_t)(-(int64_t)a);
+}
+
+static inline int16_t kora_i16_div(int16_t a, int16_t b) {
+    if (b == 0) {
+        kora_trap("division by zero");
+    }
+    if (a == INT16_MIN && b == -1) {
+        kora_trap("integer overflow in division");
+    }
+    int64_t r = kora_i64_div((int64_t)a, (int64_t)b);
+    if (r < INT16_MIN || r > INT16_MAX) {
+        kora_trap("integer overflow in division");
+    }
+    return (int16_t)r;
+}
+
+static inline int16_t kora_i16_mod(int16_t a, int16_t b) {
+    if (b == 0) {
+        kora_trap("modulo by zero");
+    }
+    if (a == INT16_MIN && b == -1) {
+        kora_trap("integer overflow in modulo");
+    }
+    return (int16_t)kora_i64_mod((int64_t)a, (int64_t)b);
+}
+
+static inline int32_t kora_i32_add(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a + (int64_t)b;
+    if (r < INT32_MIN || r > INT32_MAX) {
+        kora_trap("integer overflow in addition");
+    }
+    return (int32_t)r;
+}
+
+static inline int32_t kora_i32_sub(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a - (int64_t)b;
+    if (r < INT32_MIN || r > INT32_MAX) {
+        kora_trap("integer overflow in subtraction");
+    }
+    return (int32_t)r;
+}
+
+static inline int32_t kora_i32_mul(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a * (int64_t)b;
+    if (r < INT32_MIN || r > INT32_MAX) {
+        kora_trap("integer overflow in multiplication");
+    }
+    return (int32_t)r;
+}
+
+static inline int32_t kora_i32_neg(int32_t a) {
+    if (a == INT32_MIN) {
+        kora_trap("integer overflow in negation");
+    }
+    return (int32_t)(-(int64_t)a);
+}
+
+static inline int32_t kora_i32_div(int32_t a, int32_t b) {
+    if (b == 0) {
+        kora_trap("division by zero");
+    }
+    if (a == INT32_MIN && b == -1) {
+        kora_trap("integer overflow in division");
+    }
+    int64_t r = kora_i64_div((int64_t)a, (int64_t)b);
+    if (r < INT32_MIN || r > INT32_MAX) {
+        kora_trap("integer overflow in division");
+    }
+    return (int32_t)r;
+}
+
+static inline int32_t kora_i32_mod(int32_t a, int32_t b) {
+    if (b == 0) {
+        kora_trap("modulo by zero");
+    }
+    if (a == INT32_MIN && b == -1) {
+        kora_trap("integer overflow in modulo");
+    }
+    return (int32_t)kora_i64_mod((int64_t)a, (int64_t)b);
+}
+
+/* =========================================================================
+ * Unsigned Checked Arithmetic (u8, u16, u32, u64)
+ * ========================================================================= */
+
+static inline uint8_t kora_u8_add(uint8_t a, uint8_t b) {
+    uint64_t r = (uint64_t)a + (uint64_t)b;
+    if (r > UINT8_MAX) {
+        kora_trap("unsigned integer overflow in addition");
+    }
+    return (uint8_t)r;
+}
+
+static inline uint8_t kora_u8_sub(uint8_t a, uint8_t b) {
+    if (b > a) {
+        kora_trap("unsigned integer underflow in subtraction");
+    }
+    return (uint8_t)(a - b);
+}
+
+static inline uint8_t kora_u8_mul(uint8_t a, uint8_t b) {
+    uint64_t r = (uint64_t)a * (uint64_t)b;
+    if (r > UINT8_MAX) {
+        kora_trap("unsigned integer overflow in multiplication");
+    }
+    return (uint8_t)r;
+}
+
+static inline uint8_t kora_u8_div(uint8_t a, uint8_t b) {
+    if (b == 0) {
+        kora_trap("division by zero");
+    }
+    return (uint8_t)(a / b);
+}
+
+static inline uint8_t kora_u8_mod(uint8_t a, uint8_t b) {
+    if (b == 0) {
+        kora_trap("modulo by zero");
+    }
+    return (uint8_t)(a % b);
+}
+
+static inline uint16_t kora_u16_add(uint16_t a, uint16_t b) {
+    uint64_t r = (uint64_t)a + (uint64_t)b;
+    if (r > UINT16_MAX) {
+        kora_trap("unsigned integer overflow in addition");
+    }
+    return (uint16_t)r;
+}
+
+static inline uint16_t kora_u16_sub(uint16_t a, uint16_t b) {
+    if (b > a) {
+        kora_trap("unsigned integer underflow in subtraction");
+    }
+    return (uint16_t)(a - b);
+}
+
+static inline uint16_t kora_u16_mul(uint16_t a, uint16_t b) {
+    uint64_t r = (uint64_t)a * (uint64_t)b;
+    if (r > UINT16_MAX) {
+        kora_trap("unsigned integer overflow in multiplication");
+    }
+    return (uint16_t)r;
+}
+
+static inline uint16_t kora_u16_div(uint16_t a, uint16_t b) {
+    if (b == 0) {
+        kora_trap("division by zero");
+    }
+    return (uint16_t)(a / b);
+}
+
+static inline uint16_t kora_u16_mod(uint16_t a, uint16_t b) {
+    if (b == 0) {
+        kora_trap("modulo by zero");
+    }
+    return (uint16_t)(a % b);
+}
+
+static inline uint32_t kora_u32_add(uint32_t a, uint32_t b) {
+    uint64_t r = (uint64_t)a + (uint64_t)b;
+    if (r > UINT32_MAX) {
+        kora_trap("unsigned integer overflow in addition");
+    }
+    return (uint32_t)r;
+}
+
+static inline uint32_t kora_u32_sub(uint32_t a, uint32_t b) {
+    if (b > a) {
+        kora_trap("unsigned integer underflow in subtraction");
+    }
+    return (uint32_t)(a - b);
+}
+
+static inline uint32_t kora_u32_mul(uint32_t a, uint32_t b) {
+    uint64_t r = (uint64_t)a * (uint64_t)b;
+    if (r > UINT32_MAX) {
+        kora_trap("unsigned integer overflow in multiplication");
+    }
+    return (uint32_t)r;
+}
+
+static inline uint32_t kora_u32_div(uint32_t a, uint32_t b) {
+    if (b == 0) {
+        kora_trap("division by zero");
+    }
+    return (uint32_t)(a / b);
+}
+
+static inline uint32_t kora_u32_mod(uint32_t a, uint32_t b) {
+    if (b == 0) {
+        kora_trap("modulo by zero");
+    }
+    return (uint32_t)(a % b);
+}
+
+static inline uint64_t kora_u64_add(uint64_t a, uint64_t b) {
+    if (b > UINT64_MAX - a) {
+        kora_trap("unsigned integer overflow in addition");
+    }
+    return a + b;
+}
+
+static inline uint64_t kora_u64_sub(uint64_t a, uint64_t b) {
+    if (b > a) {
+        kora_trap("unsigned integer underflow in subtraction");
+    }
+    return a - b;
+}
+
+static inline uint64_t kora_u64_mul(uint64_t a, uint64_t b) {
+    if (a != 0 && b > UINT64_MAX / a) {
+        kora_trap("unsigned integer overflow in multiplication");
+    }
+    return a * b;
+}
+
+static inline uint64_t kora_u64_div(uint64_t a, uint64_t b) {
+    if (b == 0) {
+        kora_trap("division by zero");
+    }
+    return a / b;
+}
+
+static inline uint64_t kora_u64_mod(uint64_t a, uint64_t b) {
+    if (b == 0) {
+        kora_trap("modulo by zero");
+    }
+    return a % b;
+}
+
+/* =========================================================================
+ * Bounds Checks (arrays and slices)
+ * ========================================================================= */
+
+static inline size_t kora_check_index(int64_t idx, size_t len) {
+    if (idx < 0 || (uint64_t)idx >= (uint64_t)len) {
+        kora_trap("index out of bounds");
+    }
+    return (size_t)idx;
+}
+
+static inline void kora_check_slice(int64_t start, int64_t end, size_t len) {
+    if (start < 0 || end < start || (uint64_t)end > (uint64_t)len) {
+        kora_trap("slice bounds out of range");
+    }
+}
+
+/* =========================================================================
+ * Checked Numeric Casts: Int -> Int
+ * ========================================================================= */
+
+static inline int8_t kora_i64_to_i8(int64_t x) {
+    if (x < INT8_MIN || x > INT8_MAX) {
+        kora_trap("integer cast to i8 out of range");
+    }
+    return (int8_t)x;
+}
+
+static inline int16_t kora_i64_to_i16(int64_t x) {
+    if (x < INT16_MIN || x > INT16_MAX) {
+        kora_trap("integer cast to i16 out of range");
+    }
+    return (int16_t)x;
+}
+
+static inline int32_t kora_i64_to_i32(int64_t x) {
+    if (x < INT32_MIN || x > INT32_MAX) {
+        kora_trap("integer cast to i32 out of range");
+    }
+    return (int32_t)x;
+}
+
+static inline uint8_t kora_i64_to_u8(int64_t x) {
+    if (x < 0 || x > UINT8_MAX) {
+        kora_trap("integer cast to u8 out of range");
+    }
+    return (uint8_t)x;
+}
+
+static inline uint16_t kora_i64_to_u16(int64_t x) {
+    if (x < 0 || x > UINT16_MAX) {
+        kora_trap("integer cast to u16 out of range");
+    }
+    return (uint16_t)x;
+}
+
+static inline uint32_t kora_i64_to_u32(int64_t x) {
+    if (x < 0 || x > UINT32_MAX) {
+        kora_trap("integer cast to u32 out of range");
+    }
+    return (uint32_t)x;
+}
+
+static inline uint64_t kora_i64_to_u64(int64_t x) {
+    if (x < 0) {
+        kora_trap("integer cast to u64 out of range");
+    }
+    return (uint64_t)x;
+}
+
+static inline int8_t kora_u64_to_i8(uint64_t x) {
+    if (x > (uint64_t)INT8_MAX) {
+        kora_trap("integer cast to i8 out of range");
+    }
+    return (int8_t)x;
+}
+
+static inline int16_t kora_u64_to_i16(uint64_t x) {
+    if (x > (uint64_t)INT16_MAX) {
+        kora_trap("integer cast to i16 out of range");
+    }
+    return (int16_t)x;
+}
+
+static inline int32_t kora_u64_to_i32(uint64_t x) {
+    if (x > (uint64_t)INT32_MAX) {
+        kora_trap("integer cast to i32 out of range");
+    }
+    return (int32_t)x;
+}
+
+static inline int64_t kora_u64_to_i64(uint64_t x) {
+    if (x > (uint64_t)INT64_MAX) {
+        kora_trap("integer cast to i64 out of range");
+    }
+    return (int64_t)x;
+}
+
+static inline uint8_t kora_u64_to_u8(uint64_t x) {
+    if (x > UINT8_MAX) {
+        kora_trap("integer cast to u8 out of range");
+    }
+    return (uint8_t)x;
+}
+
+static inline uint16_t kora_u64_to_u16(uint64_t x) {
+    if (x > UINT16_MAX) {
+        kora_trap("integer cast to u16 out of range");
+    }
+    return (uint16_t)x;
+}
+
+static inline uint32_t kora_u64_to_u32(uint64_t x) {
+    if (x > UINT32_MAX) {
+        kora_trap("integer cast to u32 out of range");
+    }
+    return (uint32_t)x;
+}
+
+/* =========================================================================
+ * Checked Numeric Casts: Float -> Int (raw float bounds [MIN, MAX])
+ * ========================================================================= */
+
+static inline int8_t kora_f64_to_i8(double x) {
+    if (isnan(x) || isinf(x) || x < -128.0 || x > 127.0) {
+        kora_trap("float to i8 conversion out of range");
+    }
+    return (int8_t)x;
+}
+
+static inline int16_t kora_f64_to_i16(double x) {
+    if (isnan(x) || isinf(x) || x < -32768.0 || x > 32767.0) {
+        kora_trap("float to i16 conversion out of range");
+    }
+    return (int16_t)x;
+}
+
+static inline int32_t kora_f64_to_i32(double x) {
+    if (isnan(x) || isinf(x) || x < -2147483648.0 || x > 2147483647.0) {
+        kora_trap("float to i32 conversion out of range");
+    }
+    return (int32_t)x;
+}
+
 static inline int64_t kora_f64_to_i64(double x) {
     if (isnan(x) || isinf(x) || x < -9223372036854775808.0 || x >= 9223372036854775808.0) {
         kora_trap("float to i64 conversion out of range");
     }
     return (int64_t)x;
+}
+
+static inline uint8_t kora_f64_to_u8(double x) {
+    if (isnan(x) || isinf(x) || x < 0.0 || x > 255.0) {
+        kora_trap("float to u8 conversion out of range");
+    }
+    return (uint8_t)x;
+}
+
+static inline uint16_t kora_f64_to_u16(double x) {
+    if (isnan(x) || isinf(x) || x < 0.0 || x > 65535.0) {
+        kora_trap("float to u16 conversion out of range");
+    }
+    return (uint16_t)x;
+}
+
+static inline uint32_t kora_f64_to_u32(double x) {
+    if (isnan(x) || isinf(x) || x < 0.0 || x > 4294967295.0) {
+        kora_trap("float to u32 conversion out of range");
+    }
+    return (uint32_t)x;
+}
+
+static inline uint64_t kora_f64_to_u64(double x) {
+    if (isnan(x) || isinf(x) || x < 0.0 || x >= 18446744073709551616.0) {
+        kora_trap("float to u64 conversion out of range");
+    }
+    return (uint64_t)x;
 }
 
 static inline bool kora_str_eq(kora_str a, kora_str b) {
@@ -152,6 +647,32 @@ static inline void kora_print_i64(int64_t x) {
 
 static inline void kora_println_i64(int64_t x) {
     kora_print_i64(x);
+    kora_write_bytes("\n", 1);
+}
+
+static inline void kora_print_u64(uint64_t x) {
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%" PRIu64, x);
+    if (n > 0) {
+        kora_write_bytes(buf, (size_t)n);
+    }
+}
+
+static inline void kora_println_u64(uint64_t x) {
+    kora_print_u64(x);
+    kora_write_bytes("\n", 1);
+}
+
+static inline void kora_print_f32(float x) {
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%.7g", (double)x);
+    if (n > 0) {
+        kora_write_bytes(buf, (size_t)n);
+    }
+}
+
+static inline void kora_println_f32(float x) {
+    kora_print_f32(x);
     kora_write_bytes("\n", 1);
 }
 
