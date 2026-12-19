@@ -1302,7 +1302,8 @@ func (p *parser) parseMatchExpr() *ast.MatchExpr {
 			p.syncMember()
 			continue
 		}
-		if p.cur().Kind == lexer.LBrace {
+		switch p.cur().Kind {
+		case lexer.LBrace:
 			block, tail := p.parseMatchArmBlock()
 			arms = append(arms, ast.MatchArm{
 				Pattern: pattern,
@@ -1310,7 +1311,18 @@ func (p *parser) parseMatchExpr() *ast.MatchExpr {
 				Tail:    tail,
 				Span:    mergeSpan(pattern.Span, block.Span),
 			})
-		} else {
+		case lexer.Return, lexer.Break, lexer.Continue:
+			stmt := p.parseMatchArmControlStmt()
+			block := &ast.BlockStmt{
+				Stmts: []ast.Stmt{stmt},
+				Span:  stmt.NodeSpan(),
+			}
+			arms = append(arms, ast.MatchArm{
+				Pattern: pattern,
+				Block:   block,
+				Span:    mergeSpan(pattern.Span, block.Span),
+			})
+		default:
 			val := p.parseExpr(precLowest, false, true)
 			span := pattern.Span
 			if val != nil {
@@ -1330,6 +1342,31 @@ func (p *parser) parseMatchExpr() *ast.MatchExpr {
 		Subject: subject,
 		Arms:    arms,
 		Span:    mergeSpan(matchTok.Span, rbrace.Span),
+	}
+}
+
+func (p *parser) parseMatchArmControlStmt() ast.Stmt {
+	tok := p.advance()
+	switch tok.Kind {
+	case lexer.Break:
+		return &ast.BreakStmt{Span: tok.Span}
+	case lexer.Continue:
+		return &ast.ContinueStmt{Span: tok.Span}
+	case lexer.Return:
+		if p.cur().Kind == lexer.Comma || p.cur().Kind == lexer.Semi || p.cur().Kind == lexer.RBrace || p.cur().Kind == lexer.EOF {
+			return &ast.ReturnStmt{Span: tok.Span}
+		}
+		val := p.parseExpr(precLowest, false, true)
+		span := tok.Span
+		if val != nil {
+			span = mergeSpan(tok.Span, val.NodeSpan())
+		}
+		return &ast.ReturnStmt{
+			Value: val,
+			Span:  span,
+		}
+	default:
+		return nil
 	}
 }
 

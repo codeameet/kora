@@ -687,6 +687,90 @@ func TestParserMatchExprAndPatterns(t *testing.T) {
 	}
 }
 
+func TestParserMatchBareControlFlowArms(t *testing.T) {
+	src := `fn f(r: Result<i32, str>, b: bool) -> Result<i32, str> {
+	let v1 = match r { Ok(x) => x, Err(e) => return Err(e) }
+	let v2 = match r {
+		Ok(x) => x
+		Err(e) => return Err(e)
+	}
+	match b { true => return, false => return }
+	match b {
+		true => return
+		false => return
+	}
+	while b {
+		match r { Ok(_) => break, Err(_) => continue }
+		match r {
+			Ok(_) => continue
+			Err(_) => break
+		}
+	}
+	return Ok(v1 + v2)
+}
+`
+	prog, diags := parseSrc(t, src)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics:\n%s", diags.FormatHuman(src))
+	}
+	stmts := prog.Funcs[0].Body.Stmts
+
+	assertReturnArm := func(name string, arm ast.MatchArm, wantVal string) {
+		t.Helper()
+		if arm.Block == nil || arm.Tail != nil || arm.Value != nil || len(arm.Block.Stmts) != 1 {
+			t.Fatalf("%s: expected single-stmt Block with nil Tail/Value, got %+v", name, arm)
+		}
+		ret, ok := arm.Block.Stmts[0].(*ast.ReturnStmt)
+		if !ok {
+			t.Fatalf("%s: expected *ast.ReturnStmt, got %T", name, arm.Block.Stmts[0])
+		}
+		if wantVal == "" {
+			if ret.Value != nil {
+				t.Fatalf("%s: expected bare return, got %s", name, formatExpr(ret.Value))
+			}
+		} else if got := formatExpr(ret.Value); got != wantVal {
+			t.Fatalf("%s: return value mismatch: got %s, want %s", name, got, wantVal)
+		}
+	}
+
+	m1 := stmts[0].(*ast.LetStmt).Init.(*ast.MatchExpr)
+	assertReturnArm("v1 Err arm (comma, trailing)", m1.Arms[1], "(call Err e)")
+
+	m2 := stmts[1].(*ast.LetStmt).Init.(*ast.MatchExpr)
+	assertReturnArm("v2 Err arm (newline, trailing)", m2.Arms[1], "(call Err e)")
+
+	m3 := stmts[2].(*ast.ExprStmt).Value.(*ast.MatchExpr)
+	assertReturnArm("m3 true bare return (comma)", m3.Arms[0], "")
+	assertReturnArm("m3 false bare return (trailing)", m3.Arms[1], "")
+
+	m4 := stmts[3].(*ast.ExprStmt).Value.(*ast.MatchExpr)
+	assertReturnArm("m4 true bare return (newline)", m4.Arms[0], "")
+	assertReturnArm("m4 false bare return (trailing)", m4.Arms[1], "")
+
+	whileBody := stmts[4].(*ast.WhileStmt).Body.Stmts
+	m5 := whileBody[0].(*ast.ExprStmt).Value.(*ast.MatchExpr)
+	if m5.Arms[0].Block == nil || m5.Arms[0].Tail != nil || m5.Arms[0].Value != nil || len(m5.Arms[0].Block.Stmts) != 1 {
+		t.Fatalf("m5 break arm: expected single-stmt Block, got %+v", m5.Arms[0])
+	}
+	if _, ok := m5.Arms[0].Block.Stmts[0].(*ast.BreakStmt); !ok {
+		t.Fatalf("m5 break arm: expected BreakStmt, got %T", m5.Arms[0].Block.Stmts[0])
+	}
+	if m5.Arms[1].Block == nil || m5.Arms[1].Tail != nil || m5.Arms[1].Value != nil || len(m5.Arms[1].Block.Stmts) != 1 {
+		t.Fatalf("m5 continue arm: expected single-stmt Block, got %+v", m5.Arms[1])
+	}
+	if _, ok := m5.Arms[1].Block.Stmts[0].(*ast.ContinueStmt); !ok {
+		t.Fatalf("m5 continue arm: expected ContinueStmt, got %T", m5.Arms[1].Block.Stmts[0])
+	}
+
+	m6 := whileBody[1].(*ast.ExprStmt).Value.(*ast.MatchExpr)
+	if _, ok := m6.Arms[0].Block.Stmts[0].(*ast.ContinueStmt); !ok {
+		t.Fatalf("m6 continue arm (newline): expected ContinueStmt, got %T", m6.Arms[0].Block.Stmts[0])
+	}
+	if _, ok := m6.Arms[1].Block.Stmts[0].(*ast.BreakStmt); !ok {
+		t.Fatalf("m6 break arm (newline, trailing): expected BreakStmt, got %T", m6.Arms[1].Block.Stmts[0])
+	}
+}
+
 func TestParserLValueAssignments(t *testing.T) {
 	src := `fn f() {
 	x = 1
