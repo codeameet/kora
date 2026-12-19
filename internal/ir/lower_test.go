@@ -1126,3 +1126,39 @@ fn main() {}
 		}
 	}
 }
+
+func TestLowerUnannotatedNeverLetWithAndWithoutUnreachableReturn(t *testing.T) {
+	src := `
+fn f_no_tail(flag: bool) -> i32 {
+	let x = match flag {
+		true => return 1,
+		false => return 2,
+	}
+}
+fn f_with_tail(flag: bool) -> i32 {
+	let x = match flag {
+		true => return 1,
+		false => return 2,
+	}
+	return x
+}
+fn f_assign_with_tail(flag: bool) -> i32 {
+	let mut x: i32 = 0
+	x = match flag {
+		true => return 1,
+		false => return 2,
+	}
+	return x
+}
+fn main() {}
+`
+	mod := lowerSource(t, src)
+	for _, fn := range mod.Funcs {
+		assertNoZeroTemp(t, fn.Name, fn.Body)
+		for _, l := range fn.Locals {
+			if l.Type != nil && l.Type.Kind == types.Never {
+				t.Fatalf("%s: unexpected Local with TypeNever: %+v", fn.Name, l)
+			}
+		}
+	}
+}

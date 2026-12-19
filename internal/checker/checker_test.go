@@ -999,3 +999,38 @@ fn main() {
 		t.Errorf("expected RvalueSliceTemps populated for make_arr(), got %v", got)
 	}
 }
+
+func TestV02NeverLetAndAssignFlowPropagation(t *testing.T) {
+	src := `fn f(flag: bool) -> i32 {
+	let x = match flag {
+		true => return 1,
+		false => return 2,
+	}
+}
+
+fn f_with_unreachable_return(flag: bool) -> i32 {
+	let x = match flag {
+		true => return 1,
+		false => return 2,
+	}
+	return x
+}
+
+fn f_assign(flag: bool) -> i32 {
+	let mut x: i32 = 0
+	x = match flag {
+		true => return 1,
+		false => return 2,
+	}
+}
+
+fn main() {
+	println(f(true))
+	println(f_with_unreachable_return(false))
+	println(f_assign(true))
+}`
+	_, _, diags := checkSource(t, src)
+	if diags.HasErrors() {
+		t.Fatalf("expected diverging let/assign match functions to compile with zero errors, got:\n%s", diags.FormatHuman(src))
+	}
+}

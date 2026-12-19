@@ -674,7 +674,7 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 			}
 		}
 
-		initType := c.checkExpr(s.Init, expected)
+		initType, initFlow := c.checkValueExprFlow(s.Init, expected)
 		varType := types.TypeUnknown
 
 		if s.Type != nil {
@@ -726,7 +726,7 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 			span:    s.Span,
 		}
 		c.info.VarTypes[s] = varType
-		return flowResult{}
+		return initFlow
 
 	case *ast.AssignStmt:
 		root, targetType, ok := c.checkAssignTarget(s.Target, s.Span)
@@ -735,7 +735,7 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 		if targetType.Kind != types.Unknown {
 			expected = targetType
 		}
-		valType := c.checkExpr(s.Value, expected)
+		valType, valFlow := c.checkValueExprFlow(s.Value, expected)
 		if ok && targetType.Kind != types.Unknown && valType.Kind != types.Unknown && valType.Kind != types.Never && !targetType.Equal(valType) {
 			c.error(
 				s.Span,
@@ -744,7 +744,7 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 				expectedMismatchSuggestion(targetType, valType),
 			)
 		}
-		return flowResult{}
+		return valFlow
 
 	case *ast.IfStmt:
 		condType := c.checkExpr(s.Cond, types.TypeBool)
@@ -1173,6 +1173,20 @@ func immutabilitySuggestion(b binding) string {
 }
 
 // --- Expressions (Bidirectional) ---
+
+func (c *checker) checkValueExprFlow(expr ast.Expr, expected *types.Type) (*types.Type, flowResult) {
+	if m, ok := expr.(*ast.MatchExpr); ok {
+		t, fl := c.checkMatch(m, true, expected)
+		c.info.ExprTypes[m] = t
+		return t, fl
+	}
+	t := c.checkExpr(expr, expected)
+	var fl flowResult
+	if t.Kind == types.Never {
+		fl.diverges = true
+	}
+	return t, fl
+}
 
 func (c *checker) checkExpr(expr ast.Expr, expected *types.Type) *types.Type {
 	if expr == nil {

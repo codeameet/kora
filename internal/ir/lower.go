@@ -147,39 +147,46 @@ func (l *lowerer) lowerFunc(decl *ast.FuncDecl) *Function {
 }
 
 func (l *lowerer) lowerBlock(b *ast.BlockStmt) *Block {
+	blk, _ := l.lowerBlockFlow(b)
+	return blk
+}
+
+func (l *lowerer) lowerBlockFlow(b *ast.BlockStmt) (*Block, bool) {
 	if b == nil {
-		return &Block{}
+		return &Block{}, false
 	}
 	out := &Block{Span: b.Span}
 	l.pushScope()
+	diverged := false
 	for _, stmt := range b.Stmts {
-		l.lowerStmt(out, stmt)
+		if l.lowerStmt(out, stmt) {
+			diverged = true
+			break
+		}
 	}
 	l.popScope()
-	return out
+	return out, diverged
 }
 
-func (l *lowerer) lowerStmt(out *Block, stmt ast.Stmt) {
+func (l *lowerer) lowerStmt(out *Block, stmt ast.Stmt) bool {
 	if stmt == nil {
-		return
+		return false
 	}
 	switch s := stmt.(type) {
 	case *ast.BlockStmt:
-		l.emit(out, l.lowerBlock(s))
+		blk, div := l.lowerBlockFlow(s)
+		l.emit(out, blk)
+		return div
 
 	case *ast.LetStmt:
 		varType := l.info.VarTypes[s]
 		initT := l.lowerMaybeCoercedExpr(out, s.Init, varType)
-		if varType == nil || varType.Kind == types.Never || varType.Kind == types.Void || varType.Kind == types.Unknown {
-			return
+		if initT == 0 || varType == nil || varType.Kind == types.Never || varType.Kind == types.Void || varType.Kind == types.Unknown {
+			// Initializer diverged (e.g. Never match); stop lowering unreachable statements in this block.
+			return true
 		}
 		localID := l.newLocal(s.Name, varType, s.Mutable)
 		l.bind(s.Name, localID)
-		if initT == 0 {
-			// Initializer diverged via return/break/continue; keep the local
-			// bound for any unreachable reference without emitting OpCopy{Left: 0}.
-			return
-		}
 		l.emit(out, &AssignStmt{
 			Target: localID,
 			Value: Value{
@@ -189,12 +196,13 @@ func (l *lowerer) lowerStmt(out *Block, stmt ast.Stmt) {
 			},
 			Span: s.Span,
 		})
+		return false
 
 	case *ast.AssignStmt:
 		place := l.lowerPlace(out, s.Target)
 		valT := l.lowerExpr(out, s.Value)
 		if valT == 0 {
-			return
+			return true
 		}
 		if len(place.Steps) == 0 {
 			valType := l.info.ExprTypes[s.Value]
@@ -210,28 +218,33 @@ func (l *lowerer) lowerStmt(out *Block, stmt ast.Stmt) {
 				},
 				Span: s.Span,
 			})
-			return
+			return false
 		}
 		l.emit(out, &AssignPlaceStmt{
 			Target: place,
 			Value:  valT,
 			Span:   s.Span,
 		})
+		return false
 
 	case *ast.IfStmt:
 		condT := l.lowerExpr(out, s.Cond)
-		thenBlock := l.lowerBlock(s.Then)
+		if condT == 0 {
+			return true
+		}
+		thenBlock, thenDiv := l.lowerBlockFlow(s.Then)
 		var elseBlock *Block
+		elseDiv := false
 		if s.Else != nil {
 			switch e := s.Else.(type) {
 			case *ast.BlockStmt:
-				elseBlock = l.lowerBlock(e)
+				elseBlock, elseDiv = l.lowerBlockFlow(e)
 			case *ast.IfStmt:
 				elseBlock = &Block{Span: e.Span}
-				l.lowerStmt(elseBlock, e)
+				elseDiv = l.lowerStmt(elseBlock, e)
 			default:
 				elseBlock = &Block{Span: s.Else.NodeSpan()}
-				l.lowerStmt(elseBlock, e)
+				elseDiv = l.lowerStmt(elseBlock, e)
 			}
 		}
 		l.emit(out, &IfStmt{
@@ -240,6 +253,7 @@ func (l *lowerer) lowerStmt(out *Block, stmt ast.Stmt) {
 			Else: elseBlock,
 			Span: s.Span,
 		})
+		return s.Else != nil && thenDiv && elseDiv
 
 	case *ast.WhileStmt:
 		condBlock := &Block{Span: s.Cond.NodeSpan()}
@@ -251,35 +265,43 @@ func (l *lowerer) lowerStmt(out *Block, stmt ast.Stmt) {
 			Body:      body,
 			Span:      s.Span,
 		})
+		return false
 
 	case *ast.ForStmt:
 		l.lowerFor(out, s)
+		return false
 
 	case *ast.BreakStmt:
 		l.emit(out, &BreakStmt{Span: s.Span})
+		return true
 
 	case *ast.ContinueStmt:
 		l.emit(out, &ContinueStmt{Span: s.Span})
+		return true
 
 	case *ast.ReturnStmt:
 		if s.Value == nil {
 			l.emit(out, &ReturnStmt{HasValue: false, Span: s.Span})
-			return
+			return true
 		}
 		valT := l.lowerExpr(out, s.Value)
 		if valT == 0 {
-			return
+			return true
 		}
 		l.emit(out, &ReturnStmt{HasValue: true, Value: valT, Span: s.Span})
+		return true
 
 	case *ast.ExprStmt:
 		if call, ok := s.Value.(*ast.CallExpr); ok && call.Callee != "Ok" && call.Callee != "Err" {
 			val := l.lowerCallValue(out, call)
 			l.emit(out, &CallStmt{Value: val, Span: s.Span})
-			return
+			return false
 		}
-		_ = l.lowerExpr(out, s.Value)
+		t := l.lowerExpr(out, s.Value)
+		et := l.info.ExprTypes[s.Value]
+		return et != nil && et.Kind == types.Never && t == 0
 	}
+	return false
 }
 
 // lowerFor lowers `for i in start..end { body }` into:
@@ -451,7 +473,9 @@ func (l *lowerer) lowerFor(out *Block, s *ast.ForStmt) {
 	l.bind(s.Var, iT)
 	if s.Body != nil {
 		for _, stmt := range s.Body.Stmts {
-			l.lowerStmt(whileBody, stmt)
+			if l.lowerStmt(whileBody, stmt) {
+				break
+			}
 		}
 	}
 	l.popScope()
@@ -1218,10 +1242,14 @@ func (l *lowerer) lowerMatchArmInto(armBlock *Block, arm *ast.MatchArm, subjT Te
 	}
 
 	if arm.Block != nil {
+		diverged := false
 		for _, stmt := range arm.Block.Stmts {
-			l.lowerStmt(armBlock, stmt)
+			if l.lowerStmt(armBlock, stmt) {
+				diverged = true
+				break
+			}
 		}
-		if arm.Tail != nil {
+		if !diverged && arm.Tail != nil {
 			tailT := l.lowerExpr(armBlock, arm.Tail)
 			tailType := l.info.ExprTypes[arm.Tail]
 			if hasRes && tailT != 0 && tailType != nil && tailType.Kind != types.Never && tailType.Kind != types.Void {

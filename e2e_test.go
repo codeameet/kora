@@ -514,16 +514,25 @@ func TestE2E(t *testing.T) {
 		cases := []struct {
 			name     string
 			file     string
+			wantLen  int
+			wantLine int
+			wantCol  int
 			wantCode string
 		}{
 			{
 				name:     "v02_err_slice_escape",
 				file:     filepath.Join("testdata", "v02_err_slice_escape.kora"),
+				wantLen:  1,
+				wantLine: 1,
+				wantCol:  14,
 				wantCode: "E2013",
 			},
 			{
 				name:     "v02_err_exhaustive_match",
 				file:     filepath.Join("testdata", "v02_err_exhaustive_match.kora"),
+				wantLen:  1,
+				wantLine: 9,
+				wantCol:  16,
 				wantCode: "E2015",
 			},
 		}
@@ -541,18 +550,16 @@ func TestE2E(t *testing.T) {
 				if err := json.Unmarshal([]byte(stdout), &diags); err != nil {
 					t.Fatalf("stdout is not valid JSON array: %v\nstdout:\n%s", err, stdout)
 				}
-				if len(diags) == 0 {
-					t.Fatalf("expected at least 1 diagnostic, got 0")
+				if len(diags) != tc.wantLen {
+					t.Fatalf("expected %d diagnostic(s), got %d: %+v", tc.wantLen, len(diags), diags)
 				}
-				found := false
-				for _, d := range diags {
-					if d.Code == tc.wantCode && d.Severity == diag.SeverityError {
-						found = true
-						break
-					}
+				d := diags[0]
+				if d.Line != tc.wantLine || d.Col != tc.wantCol || d.Code != tc.wantCode || d.Severity != diag.SeverityError {
+					t.Fatalf("unexpected diagnostic fields: got %+v, want line=%d col=%d code=%s severity=%s",
+						d, tc.wantLine, tc.wantCol, tc.wantCode, diag.SeverityError)
 				}
-				if !found {
-					t.Fatalf("expected diagnostic code %s, got: %+v", tc.wantCode, diags)
+				if strings.TrimSpace(d.Message) == "" {
+					t.Fatalf("expected non-empty diagnostic message, got %+v", d)
 				}
 			})
 		}
