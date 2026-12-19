@@ -1011,10 +1011,18 @@ func assertNoZeroTemp(t *testing.T, fnName string, block *ir.Block) {
 			}
 			v := s.Value
 			switch v.Op {
-			case ir.OpCopy, ir.OpNeg, ir.OpNot, ir.OpCast, ir.OpFieldGet, ir.OpLen,
+			case ir.OpCopy, ir.OpMove, ir.OpNeg, ir.OpNot, ir.OpCast,
 				ir.OpArrayRepeat, ir.OpResultOk, ir.OpResultErr, ir.OpTag, ir.OpPayload,
-				ir.OpSliceFromSlice:
+				ir.OpSliceFromSlice, ir.OpArenaNew, ir.OpStringFromStr:
 				if v.Left == 0 {
+					t.Fatalf("%s: op %s has Left TempID(0)", fnName, v.Op)
+				}
+			case ir.OpLen, ir.OpFieldGet, ir.OpStringView, ir.OpArenaUsed, ir.OpArenaCap:
+				if v.HasPlace {
+					if v.SrcPlace.Root == 0 {
+						t.Fatalf("%s: op %s has HasPlace=true with SrcPlace.Root TempID(0)", fnName, v.Op)
+					}
+				} else if v.Left == 0 {
 					t.Fatalf("%s: op %s has Left TempID(0)", fnName, v.Op)
 				}
 			case ir.OpAdd, ir.OpSub, ir.OpMul, ir.OpDiv, ir.OpMod, ir.OpEq, ir.OpNe,
@@ -1026,9 +1034,11 @@ func assertNoZeroTemp(t *testing.T, fnName string, block *ir.Block) {
 				if v.HasPayload && v.Left == 0 {
 					t.Fatalf("%s: OpEnumLit with payload has Left TempID(0)", fnName)
 				}
-			case ir.OpSliceFromArr:
+			case ir.OpSliceFromArr, ir.OpSliceFromList, ir.OpAddrOf,
+				ir.OpListPush, ir.OpListPop, ir.OpListClear,
+				ir.OpStringPush, ir.OpStringClear, ir.OpArenaReset:
 				if v.HasPlace && v.SrcPlace.Root == 0 {
-					t.Fatalf("%s: OpSliceFromArr has SrcPlace.Root TempID(0)", fnName)
+					t.Fatalf("%s: op %s has SrcPlace.Root TempID(0)", fnName, v.Op)
 				}
 			}
 			for _, arg := range v.Args {
@@ -1062,6 +1072,27 @@ func assertNoZeroTemp(t *testing.T, fnName string, block *ir.Block) {
 			}
 			assertNoZeroTemp(t, fnName, s.CondBlock)
 			assertNoZeroTemp(t, fnName, s.Body)
+		case *ir.ArenaScopeStmt:
+			if s.Pool.Root == 0 || s.Watermark == 0 {
+				t.Fatalf("%s: ArenaScopeStmt has zero Pool.Root (%d) or Watermark (%d)", fnName, s.Pool.Root, s.Watermark)
+			}
+			assertNoZeroTemp(t, fnName, s.Body)
+		case *ir.ArenaRestoreStmt:
+			if s.Pool.Root == 0 || s.Watermark == 0 {
+				t.Fatalf("%s: ArenaRestoreStmt has zero Pool.Root (%d) or Watermark (%d)", fnName, s.Pool.Root, s.Watermark)
+			}
+		case *ir.DropStmt:
+			if s.Target == 0 {
+				t.Fatalf("%s: DropStmt has zero Target TempID", fnName)
+			}
+		case *ir.DropPlaceStmt:
+			if s.Target.Root == 0 {
+				t.Fatalf("%s: DropPlaceStmt has zero Target.Root TempID", fnName)
+			}
+		case *ir.MarkDeadStmt:
+			if s.Target == 0 {
+				t.Fatalf("%s: MarkDeadStmt has zero Target TempID", fnName)
+			}
 		case *ir.ReturnStmt:
 			if s.HasValue && s.Value == 0 {
 				t.Fatalf("%s: ReturnStmt has HasValue=true with TempID(0)", fnName)
@@ -1161,4 +1192,734 @@ fn main() {}
 			}
 		}
 	}
+}
+
+// --- v0.3 Tests ---
+
+func findLocalByName(t *testing.T, fn *ir.Function, name string) ir.Local {
+	t.Helper()
+	for _, l := range fn.Locals {
+		if l.Name == name {
+			return l
+		}
+	}
+	t.Fatalf("local %q not found in function %q", name, fn.Name)
+	return ir.Local{}
+}
+
+func collectDrops(block *ir.Block) []*ir.DropStmt {
+	if block == nil {
+		return nil
+	}
+	var out []*ir.DropStmt
+	for _, stmt := range block.Stmts {
+		switch s := stmt.(type) {
+		case *ir.Block:
+			out = append(out, collectDrops(s)...)
+		case *ir.DropStmt:
+			out = append(out, s)
+		case *ir.IfStmt:
+			out = append(out, collectDrops(s.Then)...)
+			out = append(out, collectDrops(s.Else)...)
+		case *ir.WhileStmt:
+			out = append(out, collectDrops(s.CondBlock)...)
+			out = append(out, collectDrops(s.Body)...)
+		case *ir.ArenaScopeStmt:
+			out = append(out, collectDrops(s.Body)...)
+		}
+	}
+	return out
+}
+
+func TestLowerPassModesAndOwnershipFlags(t *testing.T) {
+	src := `
+struct MotorCmd {
+	torque: f64,
+}
+struct Holder {
+	name: String,
+	count: i64,
+}
+fn inspect(s: String, mut cmd: MotorCmd, take xs: List<i64>) -> i64 {
+	cmd.torque = 1.0
+	return xs.len + s.len
+}
+fn main() {
+	let h = Holder { name: to_string("a"), count: 1 }
+	let c = 42
+	let m = MotorCmd { torque: 0.0 }
+	let xs = List<i64>()
+	let mut mm = m
+	let n = inspect(h.name, mm, xs)
+}
+`
+	mod := lowerSource(t, src)
+	if !mod.UsesAlloc {
+		t.Fatalf("expected Module.UsesAlloc=true for List/String program")
+	}
+
+	inspectFn := findFunc(t, mod, "inspect")
+	if len(inspectFn.Params) != 3 {
+		t.Fatalf("expected 3 params on inspect, got %d", len(inspectFn.Params))
+	}
+	if inspectFn.Params[0].Mode != ir.PassRead || inspectFn.Params[1].Mode != ir.PassMut || inspectFn.Params[2].Mode != ir.PassTake {
+		t.Fatalf("unexpected pass modes: %v, %v, %v",
+			inspectFn.Params[0].Mode, inspectFn.Params[1].Mode, inspectFn.Params[2].Mode)
+	}
+
+	// Only take param (xs) must be dropped on exit; read (s) and mut (cmd) must NOT be dropped.
+	drops := collectDrops(inspectFn.Body)
+	var droppedS, droppedCmd, droppedXs bool
+	for _, d := range drops {
+		switch d.Target {
+		case inspectFn.Params[0].ID:
+			droppedS = true
+		case inspectFn.Params[1].ID:
+			droppedCmd = true
+		case inspectFn.Params[2].ID:
+			droppedXs = true
+		}
+	}
+	if droppedS || droppedCmd || !droppedXs {
+		t.Fatalf("expected only take param xs dropped: droppedS=%v droppedCmd=%v droppedXs=%v",
+			droppedS, droppedCmd, droppedXs)
+	}
+
+	mainFn := findFunc(t, mod, "main")
+	h := findLocalByName(t, mainFn, "h")
+	c := findLocalByName(t, mainFn, "c")
+	m := findLocalByName(t, mainFn, "m")
+	xs := findLocalByName(t, mainFn, "xs")
+	if !h.Owning || !xs.Owning {
+		t.Fatalf("expected h and xs to be Owning=true, got h=%v xs=%v", h.Owning, xs.Owning)
+	}
+	if c.Owning || m.Owning {
+		t.Fatalf("expected c and m to be Owning=false, got c=%v m=%v", c.Owning, m.Owning)
+	}
+
+	// Verify OpCall ArgModes and MarkDeadStmt for take arg.
+	var foundCall bool
+	var markedXsDead bool
+	for _, stmt := range mainFn.Body.Stmts {
+		switch s := stmt.(type) {
+		case *ir.AssignStmt:
+			if s.Value.Op == ir.OpCall && s.Value.Callee == "inspect" {
+				foundCall = true
+				if len(s.Value.ArgModes) != 3 ||
+					s.Value.ArgModes[0] != ir.PassRead ||
+					s.Value.ArgModes[1] != ir.PassMut ||
+					s.Value.ArgModes[2] != ir.PassTake {
+					t.Fatalf("unexpected ArgModes on inspect call: %v", s.Value.ArgModes)
+				}
+				if !s.Value.ArgHasPlace[0] || !s.Value.ArgHasPlace[1] || s.Value.ArgHasPlace[2] {
+					t.Fatalf("unexpected ArgHasPlace on inspect call: %v", s.Value.ArgHasPlace)
+				}
+			}
+		case *ir.MarkDeadStmt:
+			if s.Target == xs.ID {
+				markedXsDead = true
+			}
+		}
+	}
+	if !foundCall || !markedXsDead {
+		t.Fatalf("expected inspect call (got %v) and MarkDeadStmt for take arg xs (got %v)", foundCall, markedXsDead)
+	}
+
+	assertNoZeroTemp(t, "inspect", inspectFn.Body)
+	assertNoZeroTemp(t, "main", mainFn.Body)
+
+	// Pure Copy module must keep UsesAlloc=false.
+	copyMod := lowerSource(t, `fn main() { let x = 1 }`)
+	if copyMod.UsesAlloc {
+		t.Fatalf("expected Module.UsesAlloc=false for pure Copy program")
+	}
+}
+
+func TestLowerDropOnScopeExitReturnBreakContinue(t *testing.T) {
+	src := `
+fn early(flag: bool) -> String {
+	let a = to_string("a")
+	let b = to_string("b")
+	if flag {
+		return a
+	}
+	return b
+}
+fn loops() {
+	let outer = to_string("outer")
+	for i in 0..4 {
+		let inner = to_string("inner")
+		if i == 1 {
+			continue
+		}
+		if i == 3 {
+			break
+		}
+	}
+}
+fn main() {}
+`
+	mod := lowerSource(t, src)
+
+	earlyFn := findFunc(t, mod, "early")
+	a := findLocalByName(t, earlyFn, "a")
+	b := findLocalByName(t, earlyFn, "b")
+
+	// In `if flag { return a }`: b must be dropped before return, and a must be excluded.
+	ifStmt := findFirstIf(earlyFn.Body)
+	if ifStmt == nil {
+		t.Fatalf("expected IfStmt in early")
+	}
+	var thenDrops []ir.TempID
+	var thenHasRet bool
+	for _, stmt := range ifStmt.Then.Stmts {
+		if d, ok := stmt.(*ir.DropStmt); ok {
+			thenDrops = append(thenDrops, d.Target)
+		}
+		if r, ok := stmt.(*ir.ReturnStmt); ok && r.HasValue && r.Value == a.ID {
+			thenHasRet = true
+		}
+	}
+	if !thenHasRet || len(thenDrops) != 1 || thenDrops[0] != b.ID {
+		t.Fatalf("expected `return a` to drop only b (%d) and skip a (%d); drops=%v ret=%v",
+			b.ID, a.ID, thenDrops, thenHasRet)
+	}
+
+	// On outer `return b`: a must be dropped and b must be excluded.
+	var outerDrops []ir.TempID
+	for _, stmt := range earlyFn.Body.Stmts {
+		if d, ok := stmt.(*ir.DropStmt); ok {
+			outerDrops = append(outerDrops, d.Target)
+		}
+	}
+	if len(outerDrops) != 1 || outerDrops[0] != a.ID {
+		t.Fatalf("expected outer `return b` to drop only a (%d); drops=%v", a.ID, outerDrops)
+	}
+
+	// Verify reverse-order drop + loop-scoped drops on continue/break (outer NOT dropped on break/continue!).
+	loopsFn := findFunc(t, mod, "loops")
+	outer := findLocalByName(t, loopsFn, "outer")
+	inner := findLocalByName(t, loopsFn, "inner")
+	ws := findFirstWhile(loopsFn.Body)
+	if ws == nil {
+		t.Fatalf("expected lowered WhileStmt inside loops")
+	}
+	var contDrops, breakDrops []ir.TempID
+	for _, stmt := range ws.Body.Stmts {
+		ifs, ok := stmt.(*ir.IfStmt)
+		if !ok {
+			continue
+		}
+		var sawCont, sawBreak bool
+		var ds []ir.TempID
+		for _, innerStmt := range ifs.Then.Stmts {
+			if d, ok := innerStmt.(*ir.DropStmt); ok {
+				ds = append(ds, d.Target)
+			}
+			if _, ok := innerStmt.(*ir.ContinueStmt); ok {
+				sawCont = true
+			}
+			if _, ok := innerStmt.(*ir.BreakStmt); ok {
+				sawBreak = true
+			}
+		}
+		if sawCont {
+			contDrops = ds
+		}
+		if sawBreak {
+			breakDrops = ds
+		}
+	}
+	if len(contDrops) != 1 || contDrops[0] != inner.ID {
+		t.Fatalf("expected continue to drop only inner (%d), got %v", inner.ID, contDrops)
+	}
+	if len(breakDrops) != 1 || breakDrops[0] != inner.ID {
+		t.Fatalf("expected break to drop only inner (%d), got %v", inner.ID, breakDrops)
+	}
+
+	// Check reverse order at function exit when multiple owning locals exist.
+	revFn := findFunc(t, lowerSource(t, `
+fn f() {
+	let first = to_string("1")
+	let second = to_string("2")
+	let third = to_string("3")
+}
+fn main() {}
+`), "f")
+	first := findLocalByName(t, revFn, "first")
+	second := findLocalByName(t, revFn, "second")
+	third := findLocalByName(t, revFn, "third")
+	revDrops := collectDrops(revFn.Body)
+	if len(revDrops) != 3 ||
+		revDrops[0].Target != third.ID ||
+		revDrops[1].Target != second.ID ||
+		revDrops[2].Target != first.ID {
+		t.Fatalf("expected reverse-order drops [%d, %d, %d], got %+v",
+			third.ID, second.ID, first.ID, revDrops)
+	}
+
+	// Confirm outer is dropped after the loop, not during break/continue.
+	var outerDroppedAtEnd bool
+	for _, stmt := range loopsFn.Body.Stmts {
+		if d, ok := stmt.(*ir.DropStmt); ok && d.Target == outer.ID {
+			outerDroppedAtEnd = true
+		}
+	}
+	if !outerDroppedAtEnd {
+		t.Fatalf("expected outer (%d) to be dropped at end of loops()", outer.ID)
+	}
+}
+
+func TestLowerOverwriteDropsOldValueAfterEval(t *testing.T) {
+	src := `
+fn transform(take s: String) -> String {
+	return s
+}
+fn rebuild(s: String) -> String {
+	return to_string(s)
+}
+fn overwrite_mut(mut dst: String, take src: String) {
+	dst = src
+}
+fn main() {
+	let mut a = to_string("one")
+	a = transform(a)
+	a = rebuild(a)
+	let mut xs = List<String>()
+	push(xs, to_string("old"))
+	xs[0] = to_string("new")
+}
+`
+	mod := lowerSource(t, src)
+	mainFn := findFunc(t, mod, "main")
+	a := findLocalByName(t, mainFn, "a")
+
+	// Find sequence for `a = transform(a)` and `a = rebuild(a)`.
+	var idxTransform, idxMarkDeadA, idxDropA1, idxMoveA1 int = -1, -1, -1, -1
+	var idxRebuild, idxDropA2, idxMoveA2 int = -1, -1, -1
+	var idxDropPlace, idxAssignPlace int = -1, -1
+	for i, stmt := range mainFn.Body.Stmts {
+		switch s := stmt.(type) {
+		case *ir.AssignStmt:
+			if s.Value.Op == ir.OpCall && s.Value.Callee == "transform" {
+				idxTransform = i
+			}
+			if s.Value.Op == ir.OpCall && s.Value.Callee == "rebuild" {
+				idxRebuild = i
+			}
+			if s.Target == a.ID && s.Value.Op == ir.OpMove {
+				if idxDropA1 != -1 && idxMoveA1 == -1 {
+					idxMoveA1 = i
+				} else if idxDropA2 != -1 && idxMoveA2 == -1 {
+					idxMoveA2 = i
+				}
+			}
+		case *ir.MarkDeadStmt:
+			if s.Target == a.ID && idxTransform != -1 && idxMarkDeadA == -1 {
+				idxMarkDeadA = i
+			}
+		case *ir.DropStmt:
+			if s.Target == a.ID {
+				if idxTransform != -1 && idxDropA1 == -1 {
+					idxDropA1 = i
+				} else if idxRebuild != -1 && idxDropA2 == -1 {
+					idxDropA2 = i
+				}
+			}
+		case *ir.DropPlaceStmt:
+			if idxDropPlace == -1 {
+				idxDropPlace = i
+			}
+		case *ir.AssignPlaceStmt:
+			if idxAssignPlace == -1 {
+				idxAssignPlace = i
+			}
+		}
+	}
+	if !(idxTransform >= 0 && idxTransform < idxMarkDeadA && idxMarkDeadA < idxDropA1 && idxDropA1 < idxMoveA1) {
+		t.Fatalf("bad `a = transform(a)` order: call=%d markDead=%d drop=%d move=%d",
+			idxTransform, idxMarkDeadA, idxDropA1, idxMoveA1)
+	}
+	if !(idxRebuild >= 0 && idxRebuild < idxDropA2 && idxDropA2 < idxMoveA2) {
+		t.Fatalf("bad `a = rebuild(a)` order: call=%d drop=%d move=%d",
+			idxRebuild, idxDropA2, idxMoveA2)
+	}
+	if !(idxDropPlace >= 0 && idxDropPlace < idxAssignPlace) {
+		t.Fatalf("expected DropPlaceStmt before AssignPlaceStmt for xs[0] overwrite: drop=%d assign=%d",
+			idxDropPlace, idxAssignPlace)
+	}
+
+	// Verify mut param reassignment drops old *dst before AssignPlaceStmt and marks src dead.
+	owFn := findFunc(t, mod, "overwrite_mut")
+	dstID := owFn.Params[0].ID
+	srcID := owFn.Params[1].ID
+	var owDrop, owAssign, owMarkDead int = -1, -1, -1
+	for i, stmt := range owFn.Body.Stmts {
+		switch s := stmt.(type) {
+		case *ir.DropPlaceStmt:
+			if s.Target.Root == dstID && len(s.Target.Steps) == 0 {
+				owDrop = i
+			}
+		case *ir.AssignPlaceStmt:
+			if s.Target.Root == dstID && s.Value == srcID {
+				owAssign = i
+			}
+		case *ir.MarkDeadStmt:
+			if s.Target == srcID {
+				owMarkDead = i
+			}
+		}
+	}
+	if !(owDrop >= 0 && owDrop < owAssign && owAssign < owMarkDead) {
+		t.Fatalf("bad `dst = src` mut param order: drop=%d assign=%d markDead=%d",
+			owDrop, owAssign, owMarkDead)
+	}
+
+	assertNoZeroTemp(t, "main", mainFn.Body)
+	assertNoZeroTemp(t, "overwrite_mut", owFn.Body)
+}
+
+func TestLowerOwningTempDroppedAtStmtEnd(t *testing.T) {
+	src := `
+fn main() {
+	println(to_string("hi"))
+	let mut xs = List<String>()
+	pop(xs)
+}
+`
+	mod := lowerSource(t, src)
+	mainFn := findFunc(t, mod, "main")
+
+	var strTemp ir.TempID
+	var idxFromStr, idxView, idxPrintln, idxDropStr int = -1, -1, -1, -1
+	var popTemp ir.TempID
+	var idxPop, idxDropPop int = -1, -1
+	for i, stmt := range mainFn.Body.Stmts {
+		switch s := stmt.(type) {
+		case *ir.AssignStmt:
+			if s.Value.Op == ir.OpStringFromStr {
+				idxFromStr = i
+				strTemp = s.Target
+			}
+			if s.Value.Op == ir.OpStringView && s.Value.Left == strTemp && strTemp != 0 {
+				idxView = i
+			}
+			if s.Value.Op == ir.OpListPop {
+				idxPop = i
+				popTemp = s.Target
+			}
+		case *ir.CallStmt:
+			if s.Value.Op == ir.OpPrintln {
+				idxPrintln = i
+			}
+		case *ir.DropStmt:
+			if strTemp != 0 && s.Target == strTemp {
+				idxDropStr = i
+			}
+			if popTemp != 0 && s.Target == popTemp {
+				idxDropPop = i
+			}
+		}
+	}
+	if !(idxFromStr >= 0 && idxFromStr < idxView && idxView < idxPrintln && idxPrintln < idxDropStr) {
+		t.Fatalf("expected from_str -> string_view -> println -> drop order; got %d, %d, %d, %d",
+			idxFromStr, idxView, idxPrintln, idxDropStr)
+	}
+	if !(idxPop >= 0 && idxPop < idxDropPop) {
+		t.Fatalf("expected discarded owning pop(xs) to be captured and dropped; pop=%d drop=%d",
+			idxPop, idxDropPop)
+	}
+
+	assertNoZeroTemp(t, "main", mainFn.Body)
+}
+
+func TestLowerListStringArenaOpsAndWatermark(t *testing.T) {
+	src := `
+fn early_arena(flag: bool) -> i64 {
+	let mut pool = Arena(1024)
+	arena pool {
+		let mut xs = List<i64>()
+		push(xs, 10)
+		let empty = String()
+		let msg = to_string("scoped")
+		if flag {
+			return msg.len
+		}
+		let s: []i64 = xs
+		let used = arena_used(pool)
+		let cap = arena_cap(pool)
+		clear(xs)
+	}
+	arena_reset(pool)
+	return 0
+}
+fn main() {
+	let mut pool = Arena(512)
+	let mut dst = String()
+	push_str(dst, "hello")
+	clear_str(dst)
+	let mut xs = List<i64>()
+	push(xs, 1)
+	let r = pop(xs)
+	let n = early_arena(true)
+}
+`
+	mod := lowerSource(t, src)
+	earlyFn := findFunc(t, mod, "early_arena")
+	pool := findLocalByName(t, earlyFn, "pool")
+
+	var scope *ir.ArenaScopeStmt
+	var hasReset bool
+	for _, stmt := range earlyFn.Body.Stmts {
+		if as, ok := stmt.(*ir.ArenaScopeStmt); ok {
+			scope = as
+		}
+		if cs, ok := stmt.(*ir.CallStmt); ok && cs.Value.Op == ir.OpArenaReset && cs.Value.HasPlace && cs.Value.SrcPlace.Root == pool.ID {
+			hasReset = true
+		}
+	}
+	if scope == nil {
+		t.Fatalf("expected ArenaScopeStmt in early_arena")
+	}
+	if scope.Pool.Root != pool.ID || scope.Watermark == 0 {
+		t.Fatalf("expected ArenaScopeStmt bound to pool (%d) with non-zero watermark, got %+v", pool.ID, scope)
+	}
+	if !hasReset {
+		t.Fatalf("expected OpArenaReset on pool after arena block")
+	}
+
+	var hasListNewArena, hasStrNewArena, hasStrFromArena, hasSliceFromList, hasUsed, hasCap, hasClear bool
+	for _, as := range collectAssigns(scope.Body) {
+		switch as.Value.Op {
+		case ir.OpListNew:
+			if as.Value.HasPlace && as.Value.SrcPlace.Root == pool.ID {
+				hasListNewArena = true
+			}
+		case ir.OpStringNew:
+			if as.Value.HasPlace && as.Value.SrcPlace.Root == pool.ID {
+				hasStrNewArena = true
+			}
+		case ir.OpStringFromStr:
+			if as.Value.HasPlace && as.Value.SrcPlace.Root == pool.ID {
+				hasStrFromArena = true
+			}
+		case ir.OpSliceFromList:
+			hasSliceFromList = true
+		case ir.OpArenaUsed:
+			hasUsed = true
+		case ir.OpArenaCap:
+			hasCap = true
+		}
+	}
+	for _, stmt := range scope.Body.Stmts {
+		if cs, ok := stmt.(*ir.CallStmt); ok && cs.Value.Op == ir.OpListClear {
+			hasClear = true
+		}
+	}
+	if !hasListNewArena || !hasStrNewArena || !hasStrFromArena || !hasSliceFromList || !hasUsed || !hasCap || !hasClear {
+		t.Fatalf("missing arena/list/string ops: listNew=%v strNew=%v strFrom=%v sliceFromList=%v used=%v cap=%v clear=%v",
+			hasListNewArena, hasStrNewArena, hasStrFromArena, hasSliceFromList, hasUsed, hasCap, hasClear)
+	}
+
+	// Early return inside arena block must drop arena locals AND emit ArenaRestoreStmt before ReturnStmt.
+	ifStmt := findFirstIf(scope.Body)
+	if ifStmt == nil {
+		t.Fatalf("expected IfStmt inside arena block")
+	}
+	var restoreIdx, retIdx int = -1, -1
+	for i, stmt := range ifStmt.Then.Stmts {
+		if ar, ok := stmt.(*ir.ArenaRestoreStmt); ok && ar.Pool.Root == pool.ID && ar.Watermark == scope.Watermark {
+			restoreIdx = i
+		}
+		if _, ok := stmt.(*ir.ReturnStmt); ok {
+			retIdx = i
+		}
+	}
+	if !(restoreIdx >= 0 && restoreIdx < retIdx) {
+		t.Fatalf("expected ArenaRestoreStmt before ReturnStmt in arena early exit; restore=%d ret=%d", restoreIdx, retIdx)
+	}
+
+	mainFn := findFunc(t, mod, "main")
+	var hasArenaNew, hasPushStr, hasClearStr, hasPush, hasPop bool
+	for _, stmt := range mainFn.Body.Stmts {
+		switch s := stmt.(type) {
+		case *ir.AssignStmt:
+			if s.Value.Op == ir.OpArenaNew {
+				hasArenaNew = true
+			}
+			if s.Value.Op == ir.OpListPop {
+				hasPop = true
+			}
+		case *ir.CallStmt:
+			switch s.Value.Op {
+			case ir.OpStringPush:
+				hasPushStr = true
+			case ir.OpStringClear:
+				hasClearStr = true
+			case ir.OpListPush:
+				hasPush = true
+			}
+		}
+	}
+	if !hasArenaNew || !hasPushStr || !hasClearStr || !hasPush || !hasPop {
+		t.Fatalf("missing main ops: arenaNew=%v pushStr=%v clearStr=%v push=%v pop=%v",
+			hasArenaNew, hasPushStr, hasClearStr, hasPush, hasPop)
+	}
+
+	assertNoZeroTemp(t, "early_arena", earlyFn.Body)
+	assertNoZeroTemp(t, "main", mainFn.Body)
+}
+
+func TestLowerTryAndMatchOwningPayloadMarkDead(t *testing.T) {
+	src := `
+fn fallible() -> Result<String, String> {
+	return Ok(to_string("ok"))
+}
+fn use_try() -> Result<String, String> {
+	let other = to_string("other")
+	let s = fallible()?
+	return Ok(s)
+}
+fn use_match(take r: Result<String, String>) -> i64 {
+	return match r {
+		Ok(s) => s.len,
+		Err(e) => e.len,
+	}
+}
+fn main() {}
+`
+	mod := lowerSource(t, src)
+
+	tryFn := findFunc(t, mod, "use_try")
+	other := findLocalByName(t, tryFn, "other")
+	ifStmt := findFirstIf(tryFn.Body)
+	if ifStmt == nil {
+		t.Fatalf("expected IfStmt from `?` in use_try")
+	}
+
+	var markDeadCount int
+	var errResTemp ir.TempID
+	var droppedOther bool
+	var droppedErrRes bool
+	for _, stmt := range ifStmt.Then.Stmts {
+		switch s := stmt.(type) {
+		case *ir.AssignStmt:
+			if s.Value.Op == ir.OpResultErr {
+				errResTemp = s.Target
+			}
+		case *ir.MarkDeadStmt:
+			markDeadCount++
+		case *ir.DropStmt:
+			if s.Target == other.ID {
+				droppedOther = true
+			}
+			if errResTemp != 0 && s.Target == errResTemp {
+				droppedErrRes = true
+			}
+		}
+	}
+	if markDeadCount < 2 {
+		t.Fatalf("expected at least 2 MarkDeadStmts in owning `?` Err branch (res + errPayload), got %d", markDeadCount)
+	}
+	if !droppedOther || droppedErrRes {
+		t.Fatalf("expected `?` Err branch to drop other (%v) and exclude errRes (%v)", droppedOther, droppedErrRes)
+	}
+
+	// Fallthrough after `?` must mark resT dead when extracting owning Ok payload.
+	var hasFallthroughMarkDead bool
+	for _, stmt := range tryFn.Body.Stmts {
+		if _, ok := stmt.(*ir.MarkDeadStmt); ok {
+			hasFallthroughMarkDead = true
+		}
+	}
+	if !hasFallthroughMarkDead {
+		t.Fatalf("expected fallthrough MarkDeadStmt after owning `?` Ok unwrap")
+	}
+
+	// Owning match must emit MarkDeadStmt in each payload-binding arm.
+	matchFn := findFunc(t, mod, "use_match")
+	mIf := findFirstIf(matchFn.Body)
+	if mIf == nil || mIf.Else == nil {
+		t.Fatalf("expected IfStmt with Else for owning Result match")
+	}
+	var okMarkDead, errMarkDead bool
+	for _, stmt := range mIf.Then.Stmts {
+		if _, ok := stmt.(*ir.MarkDeadStmt); ok {
+			okMarkDead = true
+		}
+	}
+	for _, stmt := range mIf.Else.Stmts {
+		if _, ok := stmt.(*ir.MarkDeadStmt); ok {
+			errMarkDead = true
+		}
+	}
+	if !okMarkDead || !errMarkDead {
+		t.Fatalf("expected MarkDeadStmt in both owning match arms: ok=%v err=%v", okMarkDead, errMarkDead)
+	}
+
+	assertNoZeroTemp(t, "use_try", tryFn.Body)
+	assertNoZeroTemp(t, "use_match", matchFn.Body)
+}
+
+func TestLowerProjectionsInCallAndStringPush(t *testing.T) {
+	src := `
+struct MotorCmd {
+	torque: f64,
+}
+struct State {
+	cmd: MotorCmd,
+}
+fn scale(mut cmd: MotorCmd, k: f64) {
+	cmd.torque = cmd.torque * k
+}
+fn main() {
+	let mut s = State { cmd: MotorCmd { torque: 2.0 } }
+	scale(s.cmd, 2.0)
+	let mut names = List<String>()
+	push(names, to_string("arm"))
+	push_str(names[0], "!")
+	println(names[0])
+}
+`
+	mod := lowerSource(t, src)
+	mainFn := findFunc(t, mod, "main")
+	sLocal := findLocalByName(t, mainFn, "s")
+	namesLocal := findLocalByName(t, mainFn, "names")
+
+	var hasScalePlace, hasPushStrPlace, hasViewPlace bool
+	for _, stmt := range mainFn.Body.Stmts {
+		switch st := stmt.(type) {
+		case *ir.CallStmt:
+			if st.Value.Op == ir.OpCall && st.Value.Callee == "scale" {
+				if len(st.Value.ArgHasPlace) > 0 && st.Value.ArgHasPlace[0] &&
+					st.Value.ArgPlaces[0].Root == sLocal.ID &&
+					len(st.Value.ArgPlaces[0].Steps) == 1 &&
+					st.Value.ArgPlaces[0].Steps[0].Kind == ir.StepField &&
+					st.Value.ArgPlaces[0].Steps[0].Field == "cmd" {
+					hasScalePlace = true
+				}
+			}
+			if st.Value.Op == ir.OpStringPush &&
+				st.Value.HasPlace &&
+				st.Value.SrcPlace.Root == namesLocal.ID &&
+				len(st.Value.SrcPlace.Steps) == 1 &&
+				st.Value.SrcPlace.Steps[0].Kind == ir.StepIndex {
+				hasPushStrPlace = true
+			}
+		case *ir.AssignStmt:
+			if st.Value.Op == ir.OpStringView &&
+				st.Value.HasPlace &&
+				st.Value.SrcPlace.Root == namesLocal.ID &&
+				len(st.Value.SrcPlace.Steps) == 1 &&
+				st.Value.SrcPlace.Steps[0].Kind == ir.StepIndex {
+				hasViewPlace = true
+			}
+		}
+	}
+	if !hasScalePlace || !hasPushStrPlace || !hasViewPlace {
+		t.Fatalf("missing expected projection borrows: scalePlace=%v pushStrPlace=%v viewPlace=%v",
+			hasScalePlace, hasPushStrPlace, hasViewPlace)
+	}
+
+	assertNoZeroTemp(t, "main", mainFn.Body)
 }

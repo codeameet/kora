@@ -10,7 +10,6 @@ import (
 )
 
 // PassMode specifies how a parameter is passed to a function.
-// In v0.2, `mut xs: []T` slice parameters use PassMut; all others use PassRead.
 type PassMode int
 
 const (
@@ -43,6 +42,7 @@ type Local struct {
 	Name    string
 	Type    *types.Type
 	Mutable bool
+	Owning  bool
 }
 
 // Param represents a function parameter with its ownership PassMode.
@@ -129,6 +129,22 @@ const (
 	OpResultErr
 	OpTag
 	OpPayload
+	OpListNew
+	OpListPush
+	OpListPop
+	OpListClear
+	OpStringNew
+	OpStringFromStr
+	OpStringPush
+	OpStringClear
+	OpStringView
+	OpArenaNew
+	OpArenaReset
+	OpArenaUsed
+	OpArenaCap
+	OpSliceFromList
+	OpMove
+	OpAddrOf
 )
 
 var opNames = [...]string{
@@ -169,6 +185,22 @@ var opNames = [...]string{
 	OpResultErr:      "result_err",
 	OpTag:            "tag",
 	OpPayload:        "payload",
+	OpListNew:        "list_new",
+	OpListPush:       "list_push",
+	OpListPop:        "list_pop",
+	OpListClear:      "list_clear",
+	OpStringNew:      "string_new",
+	OpStringFromStr:  "string_from_str",
+	OpStringPush:     "string_push",
+	OpStringClear:    "string_clear",
+	OpStringView:     "string_view",
+	OpArenaNew:       "arena_new",
+	OpArenaReset:     "arena_reset",
+	OpArenaUsed:      "arena_used",
+	OpArenaCap:       "arena_cap",
+	OpSliceFromList:  "slice_from_list",
+	OpMove:           "move",
+	OpAddrOf:         "addr_of",
 }
 
 // String returns a human-readable name for the IR op.
@@ -181,25 +213,28 @@ func (o Op) String() string {
 
 // Value represents a flat, typed IR value expression.
 type Value struct {
-	Op         Op
-	Type       *types.Type
-	Left       TempID
-	Right      TempID
-	IntVal     int64
-	UintVal    uint64
-	FloatVal   float64
-	BoolVal    bool
-	StrVal     string
-	Callee     string
-	Args       []TempID
-	SrcType    *types.Type
-	FieldName  string   // OpFieldGet
-	FieldNames []string // OpStructLit (matching Args order)
-	Tag        int32    // OpEnumLit, OpPayload
-	HasPayload bool     // OpEnumLit
-	HasBounds  bool     // OpSliceFromArr, OpSliceFromSlice (Args = [startT, endT])
-	HasPlace   bool     // OpSliceFromArr (true when SrcPlace holds addressable array storage)
-	SrcPlace   Place    // OpSliceFromArr source storage when HasPlace is true
+	Op          Op
+	Type        *types.Type
+	Left        TempID
+	Right       TempID
+	IntVal      int64
+	UintVal     uint64
+	FloatVal    float64
+	BoolVal     bool
+	StrVal      string
+	Callee      string
+	Args        []TempID
+	ArgModes    []PassMode // OpCall: per-argument pass mode matching Args
+	ArgPlaces   []Place    // OpCall: per-argument addressable place when ArgHasPlace[i] is true
+	ArgHasPlace []bool     // OpCall: true when argument i is passed as a direct place borrow
+	SrcType     *types.Type
+	FieldName   string   // OpFieldGet
+	FieldNames  []string // OpStructLit (matching Args order)
+	Tag         int32    // OpEnumLit, OpPayload
+	HasPayload  bool     // OpEnumLit
+	HasBounds   bool     // OpSliceFromArr, OpSliceFromSlice, OpSliceFromList (Args = [startT, endT])
+	HasPlace    bool     // true when SrcPlace holds addressable storage (slice, list, string, arena, len, field_get, addr_of)
+	SrcPlace    Place    // source storage when HasPlace is true
 }
 
 // Stmt is implemented by every IR statement node.
@@ -295,6 +330,61 @@ type CallStmt struct {
 func (s *CallStmt) stmtNode()           {}
 func (s *CallStmt) NodeSpan() diag.Span { return s.Span }
 
+// DropStmt drops an owning local or temporary if its alive flag is true,
+// and resets its alive flag to false.
+type DropStmt struct {
+	Target TempID
+	Type   *types.Type
+	Span   diag.Span
+}
+
+func (s *DropStmt) stmtNode()           {}
+func (s *DropStmt) NodeSpan() diag.Span { return s.Span }
+
+// DropPlaceStmt drops an owning value stored at an addressable Place
+// (for example before overwriting an element, field, or mut param target).
+type DropPlaceStmt struct {
+	Target Place
+	Type   *types.Type
+	Span   diag.Span
+}
+
+func (s *DropPlaceStmt) stmtNode()           {}
+func (s *DropPlaceStmt) NodeSpan() diag.Span { return s.Span }
+
+// MarkDeadStmt clears the alive flag of an owning local or temporary without
+// running its destructor (used after moving ownership out of a value).
+type MarkDeadStmt struct {
+	Target TempID
+	Span   diag.Span
+}
+
+func (s *MarkDeadStmt) stmtNode()           {}
+func (s *MarkDeadStmt) NodeSpan() diag.Span { return s.Span }
+
+// ArenaScopeStmt saves Pool's bump watermark into Watermark on entry,
+// executes Body, and restores Pool's watermark on normal exit.
+// Early exits (return, break, continue, ?) emit ArenaRestoreStmt first.
+type ArenaScopeStmt struct {
+	Pool      Place
+	Watermark TempID
+	Body      *Block
+	Span      diag.Span
+}
+
+func (s *ArenaScopeStmt) stmtNode()           {}
+func (s *ArenaScopeStmt) NodeSpan() diag.Span { return s.Span }
+
+// ArenaRestoreStmt restores Pool's bump watermark from Watermark.
+type ArenaRestoreStmt struct {
+	Pool      Place
+	Watermark TempID
+	Span      diag.Span
+}
+
+func (s *ArenaRestoreStmt) stmtNode()           {}
+func (s *ArenaRestoreStmt) NodeSpan() diag.Span { return s.Span }
+
 // Function is a lowered function definition with all locals registered flat.
 type Function struct {
 	Name   string
@@ -307,6 +397,7 @@ type Function struct {
 
 // Module is the top-level lowered IR program.
 type Module struct {
-	Registry *types.Registry
-	Funcs    []*Function
+	Registry  *types.Registry
+	Funcs     []*Function
+	UsesAlloc bool
 }
