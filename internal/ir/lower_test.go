@@ -1958,6 +1958,13 @@ fn test_rvalue_index_projection() {
 	let s: []int = [make_list()][0]
 	println(s.len)
 }
+fn make_arr_holder() -> ArrHolder {
+	return ArrHolder { arr: [to_string("a"), to_string("b")] }
+}
+fn test_rvalue_owning_arr_field_projection() {
+	let s: []String = make_arr_holder().arr
+	println(s.len)
+}
 fn test_owning_arr_len_uses_place() {
 	let h = ArrHolder { arr: [to_string("x"), to_string("y")] }
 	println(h.arr.len)
@@ -2010,6 +2017,17 @@ fn main() {}
 	assertDroppedAfterPrintln("test_rvalue_index_projection", func(as *ir.AssignStmt) bool {
 		return as.Value.Op == ir.OpArrayLit
 	})
+	assertDroppedAfterPrintln("test_rvalue_owning_arr_field_projection", func(as *ir.AssignStmt) bool {
+		return as.Value.Op == ir.OpCall && as.Value.Callee == "make_arr_holder"
+	})
+
+	// Ensure test_rvalue_owning_arr_field_projection borrows directly from holder.arr without a shallow OpFieldGet copy.
+	arrFieldFn := findFunc(t, mod, "test_rvalue_owning_arr_field_projection")
+	for _, as := range collectAssigns(arrFieldFn.Body) {
+		if as.Value.Op == ir.OpFieldGet {
+			t.Fatalf("test_rvalue_owning_arr_field_projection: unexpected OpFieldGet shallow copy of owning array field: %+v", as.Value)
+		}
+	}
 
 	// Ensure test_rvalue_field_projection borrows directly from holder.xs without a shallow OpFieldGet copy.
 	fieldFn := findFunc(t, mod, "test_rvalue_field_projection")

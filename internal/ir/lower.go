@@ -965,13 +965,6 @@ func (l *lowerer) lowerStringView(out *Block, expr ast.Expr) TempID {
 // root temporary is promoted from statement temps to the enclosing scope so
 // borrowed slices remain valid until scope exit.
 func (l *lowerer) lowerMaterializedPlace(out *Block, expr ast.Expr, promoteBacking bool) Place {
-	if _, isRvalue := l.info.RvalueSliceTemps[expr]; isRvalue {
-		tmpT := l.lowerExpr(out, expr)
-		if promoteBacking && l.isOwning(l.tempTypes[tmpT]) {
-			l.promoteStmtTempToScope(tmpT)
-		}
-		return Place{Root: tmpT}
-	}
 	if p, ok := l.tryLowerPlace(out, expr); ok {
 		return p
 	}
