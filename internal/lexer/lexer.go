@@ -11,15 +11,16 @@ import (
 const utf8BOM = "\xef\xbb\xbf"
 
 type lexer struct {
-	file       string
-	src        string
-	diags      *diag.Bag
-	pos        int
-	line       int
-	col        int
-	parenDepth int
-	insertSemi bool
-	tokens     []Token
+	file         string
+	src          string
+	diags        *diag.Bag
+	pos          int
+	line         int
+	col          int
+	parenDepth   int
+	bracketDepth int
+	insertSemi   bool
+	tokens       []Token
 }
 
 // Tokenize scans Kora source code into a slice of tokens ending with EOF.
@@ -30,8 +31,9 @@ type lexer struct {
 //
 // Go-style ASI inserts a synthetic Semi token on newline (or inside a
 // multi-line block comment) whenever the previous token can end a statement
-// and parenDepth == 0. A trailing synthetic Semi is also emitted before EOF
-// when insertSemi && parenDepth == 0 so parsers do not require a final newline.
+// and parenDepth == 0 && bracketDepth == 0. A trailing synthetic Semi is also
+// emitted before EOF when insertSemi && parenDepth == 0 && bracketDepth == 0
+// so parsers do not require a final newline.
 func Tokenize(file string, src string, diags *diag.Bag) []Token {
 	l := &lexer{
 		file:  file,
@@ -65,6 +67,11 @@ func (l *lexer) makeSpan(startLine, startCol, startOffset, endOffset int) diag.S
 
 func (l *lexer) emit(kind Kind, lexeme string, span diag.Span) {
 	l.tokens = append(l.tokens, Token{Kind: kind, Lexeme: lexeme, Span: span})
+	l.insertSemi = kind.triggersASI()
+}
+
+func (l *lexer) emitWithSuffix(kind Kind, lexeme, suffix string, span diag.Span) {
+	l.tokens = append(l.tokens, Token{Kind: kind, Lexeme: lexeme, Suffix: suffix, Span: span})
 	l.insertSemi = kind.triggersASI()
 }
 
@@ -114,7 +121,7 @@ func (l *lexer) scanAll() {
 		// Line endings (\r\n, \n, or lone \r) trigger ASI when eligible.
 		if ch == '\n' || ch == '\r' {
 			nlSpan := l.consumeNewline()
-			if l.insertSemi && l.parenDepth == 0 {
+			if l.insertSemi && l.parenDepth == 0 && l.bracketDepth == 0 {
 				l.emitSemi("\n", nlSpan)
 			}
 			continue
@@ -152,7 +159,7 @@ func (l *lexer) scanAll() {
 		l.scanPunct()
 	}
 
-	if l.insertSemi && l.parenDepth == 0 {
+	if l.insertSemi && l.parenDepth == 0 && l.bracketDepth == 0 {
 		eofSpan := l.makeSpan(l.line, l.col, l.pos, l.pos)
 		l.emitSemi("", eofSpan)
 	}
@@ -211,7 +218,7 @@ func (l *lexer) skipBlockComment() {
 		return
 	}
 
-	if sawNewline && l.insertSemi && l.parenDepth == 0 {
+	if sawNewline && l.insertSemi && l.parenDepth == 0 && l.bracketDepth == 0 {
 		l.emitSemi("\n", nlSpan)
 	}
 }
@@ -266,8 +273,38 @@ func (l *lexer) scanNumber() {
 	}
 
 	lexeme := l.src[startOffset:l.pos]
+	suffix := ""
+	if l.pos < len(l.src) && isIdentStart(l.src[l.pos]) {
+		sufLine, sufCol, sufOffset := l.line, l.col, l.pos
+		for l.pos < len(l.src) && isIdentPart(l.src[l.pos]) {
+			l.pos++
+			l.col++
+		}
+		cand := l.src[sufOffset:l.pos]
+		valid := isFloatSuffix(cand) || (kind == Int && isIntSuffix(cand))
+		if valid {
+			suffix = cand
+		} else {
+			sufSpan := l.makeSpan(sufLine, sufCol, sufOffset, l.pos)
+			if kind == Float && isIntSuffix(cand) {
+				l.addError(
+					sufSpan,
+					"E1005",
+					fmt.Sprintf("invalid numeric literal suffix %q on float literal", cand),
+					"float literals only support 'f32' or 'f64' suffixes",
+				)
+			} else {
+				l.addError(
+					sufSpan,
+					"E1005",
+					fmt.Sprintf("invalid numeric literal suffix %q", cand),
+					"supported suffixes are i8, i16, i32, i64, u8, u16, u32, u64, f32, and f64",
+				)
+			}
+		}
+	}
 	span := l.makeSpan(startLine, startCol, startOffset, l.pos)
-	l.emit(kind, lexeme, span)
+	l.emitWithSuffix(kind, lexeme, suffix, span)
 }
 
 func (l *lexer) scanString() {
@@ -371,6 +408,22 @@ func (l *lexer) scanPunct() {
 		l.pos++
 		l.col++
 		l.emit(RBrace, "}", l.makeSpan(startLine, startCol, startOffset, l.pos))
+	case '[':
+		l.pos++
+		l.col++
+		l.bracketDepth++
+		l.emit(LBracket, "[", l.makeSpan(startLine, startCol, startOffset, l.pos))
+	case ']':
+		l.pos++
+		l.col++
+		if l.bracketDepth > 0 {
+			l.bracketDepth--
+		}
+		l.emit(RBracket, "]", l.makeSpan(startLine, startCol, startOffset, l.pos))
+	case '?':
+		l.pos++
+		l.col++
+		l.emit(Question, "?", l.makeSpan(startLine, startCol, startOffset, l.pos))
 	case ',':
 		l.pos++
 		l.col++
@@ -414,6 +467,10 @@ func (l *lexer) scanPunct() {
 			l.pos += 2
 			l.col += 2
 			l.emit(EqEq, "==", l.makeSpan(startLine, startCol, startOffset, l.pos))
+		} else if l.peek(1) == '>' {
+			l.pos += 2
+			l.col += 2
+			l.emit(FatArrow, "=>", l.makeSpan(startLine, startCol, startOffset, l.pos))
 		} else {
 			l.pos++
 			l.col++
@@ -459,9 +516,7 @@ func (l *lexer) scanPunct() {
 		} else {
 			l.pos++
 			l.col++
-			span := l.makeSpan(startLine, startCol, startOffset, l.pos)
-			l.addError(span, "E1004", "unexpected character '.'", "use '..' for range expressions")
-			l.emit(Illegal, ".", span)
+			l.emit(Dot, ".", l.makeSpan(startLine, startCol, startOffset, l.pos))
 		}
 	default:
 		r, size := l.advanceRune()
@@ -482,4 +537,17 @@ func isIdentPart(ch byte) bool {
 
 func isDigit(ch byte) bool {
 	return ch >= '0' && ch <= '9'
+}
+
+func isIntSuffix(s string) bool {
+	switch s {
+	case "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64":
+		return true
+	default:
+		return false
+	}
+}
+
+func isFloatSuffix(s string) bool {
+	return s == "f32" || s == "f64"
 }

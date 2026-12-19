@@ -248,3 +248,168 @@ func TestLexerCRLFAndBOM(t *testing.T) {
 		t.Fatalf("expected b at line 2 col 1 after lone CR, got %+v", crTokens[2].Span)
 	}
 }
+
+func TestLexerV02KeywordsOperatorsAndUnderscore(t *testing.T) {
+	src := "struct enum match => ? [ ] . .. = == _ _foo __ cmd.torque a[1..3]"
+	var diags diag.Bag
+	tokens := Tokenize("v02.kora", src, &diags)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics: %+v", diags.All())
+	}
+
+	want := []Kind{
+		Struct, Enum, Match, FatArrow, Question, LBracket, RBracket, Dot, DotDot,
+		Assign, EqEq,
+		Underscore, Ident, Ident,
+		Ident, Dot, Ident,
+		Ident, LBracket, Int, DotDot, Int, RBracket,
+		Semi, EOF,
+	}
+	assertKinds(t, tokens, want)
+
+	if tokens[0].Kind.String() != "struct" || tokens[1].Kind.String() != "enum" || tokens[2].Kind.String() != "match" {
+		t.Fatalf("unexpected keyword String() values: %q %q %q", tokens[0].Kind, tokens[1].Kind, tokens[2].Kind)
+	}
+	if tokens[3].Lexeme != "=>" || tokens[3].Kind.String() != "=>" {
+		t.Fatalf("unexpected FatArrow: %+v", tokens[3])
+	}
+	if tokens[4].Lexeme != "?" || tokens[5].Lexeme != "[" || tokens[6].Lexeme != "]" || tokens[7].Lexeme != "." {
+		t.Fatalf("unexpected punctuation lexemes: %+v %+v %+v %+v", tokens[4], tokens[5], tokens[6], tokens[7])
+	}
+	if tokens[11].Lexeme != "_" || tokens[12].Lexeme != "_foo" || tokens[13].Lexeme != "__" {
+		t.Fatalf("unexpected underscore/ident lexemes: %+v %+v %+v", tokens[11], tokens[12], tokens[13])
+	}
+	if tokens[14].Lexeme != "cmd" || tokens[15].Lexeme != "." || tokens[16].Lexeme != "torque" {
+		t.Fatalf("unexpected field access tokens: %+v %+v %+v", tokens[14], tokens[15], tokens[16])
+	}
+}
+
+func TestLexerNumericSuffixes(t *testing.T) {
+	validSrc := "1i8 2i16 3i32 4i64 5u8 6u16 7u32 8u64 0f32 0f64 1.5f32 2.5f64 1.5e+2f32 1e5 1e-5 0..5"
+	var diags diag.Bag
+	tokens := Tokenize("suffix.kora", validSrc, &diags)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics: %+v", diags.All())
+	}
+
+	type wantTok struct {
+		kind   Kind
+		lexeme string
+		suffix string
+	}
+	wants := []wantTok{
+		{Int, "1", "i8"},
+		{Int, "2", "i16"},
+		{Int, "3", "i32"},
+		{Int, "4", "i64"},
+		{Int, "5", "u8"},
+		{Int, "6", "u16"},
+		{Int, "7", "u32"},
+		{Int, "8", "u64"},
+		{Int, "0", "f32"},
+		{Int, "0", "f64"},
+		{Float, "1.5", "f32"},
+		{Float, "2.5", "f64"},
+		{Float, "1.5e+2", "f32"},
+		{Float, "1e5", ""},
+		{Float, "1e-5", ""},
+		{Int, "0", ""},
+		{DotDot, "..", ""},
+		{Int, "5", ""},
+		{Semi, "", ""},
+		{EOF, "", ""},
+	}
+	if len(tokens) != len(wants) {
+		t.Fatalf("token count mismatch: got %d, want %d (%v)", len(tokens), len(wants), tokenKinds(tokens))
+	}
+	for i, w := range wants {
+		if tokens[i].Kind != w.kind || tokens[i].Lexeme != w.lexeme || tokens[i].Suffix != w.suffix {
+			t.Fatalf("token[%d]: got {Kind:%v Lexeme:%q Suffix:%q}, want {Kind:%v Lexeme:%q Suffix:%q}",
+				i, tokens[i].Kind, tokens[i].Lexeme, tokens[i].Suffix, w.kind, w.lexeme, w.suffix)
+		}
+	}
+
+	invalidCases := []struct {
+		name string
+		src  string
+	}{
+		{"unknown int suffix", "42foo"},
+		{"unknown float suffix", "1.5bar"},
+		{"int suffix on float", "1.5u8"},
+		{"bad exponent with suffix", "1ef32"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var badDiags diag.Bag
+			Tokenize("bad_suffix.kora", tc.src, &badDiags)
+			all := badDiags.All()
+			if len(all) == 0 || all[0].Code != "E1005" {
+				t.Fatalf("expected E1005 for %q, got %+v", tc.src, all)
+			}
+			if all[0].Suggestion == "" {
+				t.Fatalf("expected non-empty suggestion for E1005 on %q", tc.src)
+			}
+		})
+	}
+}
+
+func TestLexerV02ASIAndBrackets(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want []Kind
+	}{
+		{
+			name: "after rbracket",
+			src:  "a[0]\nb",
+			want: []Kind{Ident, LBracket, Int, RBracket, Semi, Ident, Semi, EOF},
+		},
+		{
+			name: "after question",
+			src:  "f()?\nb",
+			want: []Kind{Ident, LParen, RParen, Question, Semi, Ident, Semi, EOF},
+		},
+		{
+			name: "after underscore",
+			src:  "_\nb",
+			want: []Kind{Underscore, Semi, Ident, Semi, EOF},
+		},
+		{
+			name: "not after dot",
+			src:  "cmd.\ntorque",
+			want: []Kind{Ident, Dot, Ident, Semi, EOF},
+		},
+		{
+			name: "not after fat arrow",
+			src:  "Ok(x) =>\nx",
+			want: []Kind{Ident, LParen, Ident, RParen, FatArrow, Ident, Semi, EOF},
+		},
+		{
+			name: "multiline bracket literal suppresses ASI",
+			src:  "let xs = [\n1,\n2,\n3\n]\nlet y = 4",
+			want: []Kind{
+				Let, Ident, Assign, LBracket,
+				Int, Comma, Int, Comma, Int,
+				RBracket, Semi,
+				Let, Ident, Assign, Int, Semi,
+				EOF,
+			},
+		},
+		{
+			name: "multiline block comment inside brackets suppresses ASI",
+			src:  "[1 /* a\nb */ , 2]",
+			want: []Kind{LBracket, Int, Comma, Int, RBracket, Semi, EOF},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var diags diag.Bag
+			tokens := Tokenize("asi_v02.kora", tc.src, &diags)
+			if diags.HasErrors() {
+				t.Fatalf("unexpected diagnostics: %+v", diags.All())
+			}
+			assertKinds(t, tokens, tc.want)
+		})
+	}
+}

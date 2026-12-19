@@ -125,3 +125,43 @@ func TestEmptyBagAndEdgeCases(t *testing.T) {
 		t.Errorf("out-of-range line formatting failed:\n%s", got)
 	}
 }
+
+func TestFormatHumanStripsLeadingUTF8BOM(t *testing.T) {
+	// Line 1 has a leading UTF-8 BOM followed by a tab and statement.
+	// Col 2 points to 'l' in "let" (after the single tab, NOT shifted by BOM).
+	src := "\xef\xbb\xbf\tlet x = 1\nline2\n"
+	var bag Bag
+	bag.Add(
+		Span{File: "bom.kora", Line: 1, Col: 2, Offset: 4, EndOffset: 7},
+		"E2001",
+		"unexpected token",
+		"",
+	)
+
+	got := bag.FormatHuman(src)
+	if strings.Contains(got, "\xef\xbb\xbf") {
+		t.Errorf("FormatHuman should strip leading UTF-8 BOM from line 1 snippet:\n%q", got)
+	}
+	wantLines := []string{
+		"bom.kora:1:2: error [E2001]: unexpected token",
+		"\tlet x = 1",
+		"\t^",
+	}
+	for _, want := range wantLines {
+		if !strings.Contains(got, want) {
+			t.Errorf("FormatHuman output missing %q\nfull output:\n%q", want, got)
+		}
+	}
+
+	// Also verify caret aligns cleanly with no tab after BOM.
+	src2 := "\xef\xbb\xbflet x = @\n"
+	var bag2 Bag
+	bag2.Add(Span{File: "bom2.kora", Line: 1, Col: 9, Offset: 11, EndOffset: 12}, "E1004", "unexpected character '@'", "")
+	got2 := bag2.FormatHuman(src2)
+	if strings.Contains(got2, "\xef\xbb\xbf") {
+		t.Errorf("FormatHuman should strip leading UTF-8 BOM:\n%q", got2)
+	}
+	if !strings.Contains(got2, "\nlet x = @\n        ^\n") {
+		t.Errorf("unexpected line/caret alignment after BOM:\n%q", got2)
+	}
+}

@@ -22,11 +22,16 @@ const (
 	RParen
 	LBrace
 	RBrace
+	LBracket
+	RBracket
 
 	Comma
 	Colon
 	Arrow
+	FatArrow
+	Dot
 	DotDot
+	Question
 	Assign
 
 	Plus
@@ -60,6 +65,10 @@ const (
 	As
 	True
 	False
+	Struct
+	Enum
+	Match
+	Underscore
 )
 
 var kindNames = [...]string{
@@ -70,15 +79,20 @@ var kindNames = [...]string{
 	Float:    "float",
 	String:   "string",
 	Semi:     ";",
-	LParen:   "(",
-	RParen:   ")",
-	LBrace:   "{",
-	RBrace:   "}",
-	Comma:    ",",
-	Colon:    ":",
-	Arrow:    "->",
-	DotDot:   "..",
-	Assign:   "=",
+	LParen:     "(",
+	RParen:     ")",
+	LBrace:     "{",
+	RBrace:     "}",
+	LBracket:   "[",
+	RBracket:   "]",
+	Comma:      ",",
+	Colon:      ":",
+	Arrow:      "->",
+	FatArrow:   "=>",
+	Dot:        ".",
+	DotDot:     "..",
+	Question:   "?",
+	Assign:     "=",
 	Plus:     "+",
 	Minus:    "-",
 	Star:     "*",
@@ -104,9 +118,13 @@ var kindNames = [...]string{
 	And:      "and",
 	Or:       "or",
 	Not:      "not",
-	As:       "as",
-	True:     "true",
-	False:    "false",
+	As:         "as",
+	True:       "true",
+	False:      "false",
+	Struct:     "struct",
+	Enum:       "enum",
+	Match:      "match",
+	Underscore: "_",
 }
 
 // String returns a human-readable representation of the token kind.
@@ -124,11 +142,14 @@ func (k Kind) String() string {
 //     outer quotes, including literal '\x00' bytes for '\0' escapes.
 //   - For Int tokens, Lexeme holds the raw digit slice so values like
 //     9223372036854775808 are preserved for unary negation (-9223372036854775808).
+//     Optional numeric type suffixes (e.g., "u8", "i32", "f32", "f64") are stored
+//     separately in Suffix rather than inside Lexeme.
 //   - For Semi tokens, Lexeme is ";" for an explicit semicolon, "\n" for a
 //     newline-triggered ASI terminator, and "" for an EOF-triggered ASI terminator.
 type Token struct {
 	Kind   Kind
 	Lexeme string
+	Suffix string
 	Span   diag.Span
 }
 
@@ -150,9 +171,15 @@ var keywords = map[string]Kind{
 	"as":       As,
 	"true":     True,
 	"false":    False,
+	"struct":   Struct,
+	"enum":     Enum,
+	"match":    Match,
 }
 
 func lookupIdent(ident string) Kind {
+	if ident == "_" {
+		return Underscore
+	}
 	if kind, ok := keywords[ident]; ok {
 		return kind
 	}
@@ -161,7 +188,7 @@ func lookupIdent(ident string) Kind {
 
 func (k Kind) triggersASI() bool {
 	switch k {
-	case Ident, Int, Float, String, True, False, Return, Break, Continue, RParen, RBrace:
+	case Ident, Int, Float, String, True, False, Return, Break, Continue, RParen, RBrace, RBracket, Question, Underscore:
 		return true
 	default:
 		return false

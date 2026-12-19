@@ -89,6 +89,9 @@ func (b *Bag) FormatHuman(src string) string {
 		return ""
 	}
 	lines := splitLines(src)
+	if len(lines) > 0 {
+		lines[0] = strings.TrimPrefix(lines[0], "\xef\xbb\xbf")
+	}
 	var sb strings.Builder
 	for _, d := range b.items {
 		sev := d.Severity
