@@ -995,3 +995,134 @@ fn main() {
 			hasStructLit, hasFieldGet, hasUnitEnum, hasSliceFromSlice, hasLen, hasIndexGet)
 	}
 }
+
+func assertNoZeroTemp(t *testing.T, fnName string, block *ir.Block) {
+	t.Helper()
+	if block == nil {
+		return
+	}
+	for _, stmt := range block.Stmts {
+		switch s := stmt.(type) {
+		case *ir.Block:
+			assertNoZeroTemp(t, fnName, s)
+		case *ir.AssignStmt:
+			if s.Target == 0 {
+				t.Fatalf("%s: AssignStmt has Target TempID(0): %+v", fnName, s)
+			}
+			v := s.Value
+			switch v.Op {
+			case ir.OpCopy, ir.OpNeg, ir.OpNot, ir.OpCast, ir.OpFieldGet, ir.OpLen,
+				ir.OpArrayRepeat, ir.OpResultOk, ir.OpResultErr, ir.OpTag, ir.OpPayload,
+				ir.OpSliceFromSlice:
+				if v.Left == 0 {
+					t.Fatalf("%s: op %s has Left TempID(0)", fnName, v.Op)
+				}
+			case ir.OpAdd, ir.OpSub, ir.OpMul, ir.OpDiv, ir.OpMod, ir.OpEq, ir.OpNe,
+				ir.OpLt, ir.OpLe, ir.OpGt, ir.OpGe, ir.OpAnd, ir.OpOr, ir.OpIndexGet:
+				if v.Left == 0 || v.Right == 0 {
+					t.Fatalf("%s: op %s has zero operand (Left=%d, Right=%d)", fnName, v.Op, v.Left, v.Right)
+				}
+			case ir.OpEnumLit:
+				if v.HasPayload && v.Left == 0 {
+					t.Fatalf("%s: OpEnumLit with payload has Left TempID(0)", fnName)
+				}
+			case ir.OpSliceFromArr:
+				if v.HasPlace && v.SrcPlace.Root == 0 {
+					t.Fatalf("%s: OpSliceFromArr has SrcPlace.Root TempID(0)", fnName)
+				}
+			}
+			for _, arg := range v.Args {
+				if arg == 0 {
+					t.Fatalf("%s: op %s has zero Arg TempID", fnName, v.Op)
+				}
+			}
+			for _, step := range v.SrcPlace.Steps {
+				if step.Kind == ir.StepIndex && step.Index == 0 {
+					t.Fatalf("%s: op %s has zero SrcPlace StepIndex", fnName, v.Op)
+				}
+			}
+		case *ir.AssignPlaceStmt:
+			if s.Target.Root == 0 || s.Value == 0 {
+				t.Fatalf("%s: AssignPlaceStmt has zero Root (%d) or Value (%d)", fnName, s.Target.Root, s.Value)
+			}
+			for _, step := range s.Target.Steps {
+				if step.Kind == ir.StepIndex && step.Index == 0 {
+					t.Fatalf("%s: AssignPlaceStmt has zero StepIndex", fnName)
+				}
+			}
+		case *ir.IfStmt:
+			if s.Cond == 0 {
+				t.Fatalf("%s: IfStmt has zero Cond TempID", fnName)
+			}
+			assertNoZeroTemp(t, fnName, s.Then)
+			assertNoZeroTemp(t, fnName, s.Else)
+		case *ir.WhileStmt:
+			if s.Cond == 0 {
+				t.Fatalf("%s: WhileStmt has zero Cond TempID", fnName)
+			}
+			assertNoZeroTemp(t, fnName, s.CondBlock)
+			assertNoZeroTemp(t, fnName, s.Body)
+		case *ir.ReturnStmt:
+			if s.HasValue && s.Value == 0 {
+				t.Fatalf("%s: ReturnStmt has HasValue=true with TempID(0)", fnName)
+			}
+		case *ir.CallStmt:
+			for _, arg := range s.Value.Args {
+				if arg == 0 {
+					t.Fatalf("%s: CallStmt %s has zero Arg TempID", fnName, s.Value.Op)
+				}
+			}
+		}
+	}
+}
+
+func TestLowerAllDivergingMatchDoesNotEmitZeroTemp(t *testing.T) {
+	src := `
+fn test_let_annotated(r: Result<i32, str>) -> Result<i32, str> {
+	let x: i32 = match r {
+		Ok(v) => return Ok(v),
+		Err(e) => return Err(e),
+	}
+	return Ok(x)
+}
+fn test_let_inferred(r: Result<i32, str>) -> Result<i32, str> {
+	let x = match r {
+		Ok(v) => return Ok(v),
+		Err(e) => return Err(e),
+	}
+	return Ok(0)
+}
+fn test_assign(r: Result<i32, str>) -> Result<i32, str> {
+	let mut y: i32 = 0
+	y = match r {
+		Ok(v) => return Ok(v),
+		Err(e) => return Err(e),
+	}
+	return Ok(y)
+}
+fn test_assign_place(r: Result<i32, str>) -> Result<i32, str> {
+	let mut a: [i32; 2] = [0, 0]
+	a[0] = match r {
+		Ok(v) => return Ok(v),
+		Err(e) => return Err(e),
+	}
+	return Ok(a[0])
+}
+fn test_return(r: Result<i32, str>) -> Result<i32, str> {
+	return match r {
+		Ok(v) => return Ok(v),
+		Err(e) => return Err(e),
+	}
+}
+fn main() {}
+`
+	mod := lowerSource(t, src)
+	for _, fn := range mod.Funcs {
+		assertNoZeroTemp(t, fn.Name, fn.Body)
+		for _, l := range fn.Locals {
+			if l.Type != nil && l.Type.Kind == types.Never {
+				t.Fatalf("%s: unexpected Local with TypeNever: %+v", fn.Name, l)
+			}
+		}
+	}
+}

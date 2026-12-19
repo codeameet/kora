@@ -170,8 +170,16 @@ func (l *lowerer) lowerStmt(out *Block, stmt ast.Stmt) {
 	case *ast.LetStmt:
 		varType := l.info.VarTypes[s]
 		initT := l.lowerMaybeCoercedExpr(out, s.Init, varType)
+		if varType == nil || varType.Kind == types.Never || varType.Kind == types.Void || varType.Kind == types.Unknown {
+			return
+		}
 		localID := l.newLocal(s.Name, varType, s.Mutable)
 		l.bind(s.Name, localID)
+		if initT == 0 {
+			// Initializer diverged via return/break/continue; keep the local
+			// bound for any unreachable reference without emitting OpCopy{Left: 0}.
+			return
+		}
 		l.emit(out, &AssignStmt{
 			Target: localID,
 			Value: Value{
@@ -185,6 +193,9 @@ func (l *lowerer) lowerStmt(out *Block, stmt ast.Stmt) {
 	case *ast.AssignStmt:
 		place := l.lowerPlace(out, s.Target)
 		valT := l.lowerExpr(out, s.Value)
+		if valT == 0 {
+			return
+		}
 		if len(place.Steps) == 0 {
 			valType := l.info.ExprTypes[s.Value]
 			if valType == nil || valType.Kind == types.Unknown {
@@ -256,10 +267,13 @@ func (l *lowerer) lowerStmt(out *Block, stmt ast.Stmt) {
 			return
 		}
 		valT := l.lowerExpr(out, s.Value)
+		if valT == 0 {
+			return
+		}
 		l.emit(out, &ReturnStmt{HasValue: true, Value: valT, Span: s.Span})
 
 	case *ast.ExprStmt:
-		if call, ok := s.Value.(*ast.CallExpr); ok {
+		if call, ok := s.Value.(*ast.CallExpr); ok && call.Callee != "Ok" && call.Callee != "Err" {
 			val := l.lowerCallValue(out, call)
 			l.emit(out, &CallStmt{Value: val, Span: s.Span})
 			return
@@ -464,12 +478,12 @@ func (l *lowerer) lowerMaybeCoercedExpr(out *Block, expr ast.Expr, targetType *t
 				sliceType = types.NewSlice(arrType.Elem)
 			}
 		}
-		return l.lowerSliceFromArrayExpr(out, expr, sliceType, nil, nil)
+		return l.lowerSliceFromArrayExpr(out, expr, sliceType, nil, nil, expr.NodeSpan())
 	}
 	return l.lowerExpr(out, expr)
 }
 
-func (l *lowerer) lowerSliceFromArrayExpr(out *Block, arrExpr ast.Expr, sliceType *types.Type, startExpr, endExpr ast.Expr) TempID {
+func (l *lowerer) lowerSliceFromArrayExpr(out *Block, arrExpr ast.Expr, sliceType *types.Type, startExpr, endExpr ast.Expr, span diag.Span) TempID {
 	place := l.lowerArrayPlace(out, arrExpr)
 	val := Value{
 		Op:       OpSliceFromArr,
@@ -490,7 +504,7 @@ func (l *lowerer) lowerSliceFromArrayExpr(out *Block, arrExpr ast.Expr, sliceTyp
 	l.emit(out, &AssignStmt{
 		Target: t,
 		Value:  val,
-		Span:   arrExpr.NodeSpan(),
+		Span:   span,
 	})
 	return t
 }
@@ -928,7 +942,7 @@ func (l *lowerer) lowerIntLit(out *Block, e *ast.IntLit, typ *types.Type) TempID
 func (l *lowerer) lowerSliceExpr(out *Block, e *ast.SliceExpr, sliceType *types.Type) TempID {
 	objType := l.info.ExprTypes[e.Object]
 	if objType != nil && objType.Kind == types.Array {
-		return l.lowerSliceFromArrayExpr(out, e.Object, sliceType, e.Start, e.End)
+		return l.lowerSliceFromArrayExpr(out, e.Object, sliceType, e.Start, e.End, e.Span)
 	}
 	sliceT := l.lowerExpr(out, e.Object)
 	val := Value{
