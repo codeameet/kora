@@ -20,10 +20,13 @@ var RuntimeHeader string
 
 // Emit translates a lowered IR module into a complete standalone ISO C11
 // translation unit containing the embedded runtime, topological type
-// declarations, forward function declarations, function definitions, #line
-// directives, and a C main entry point.
+// declarations, recursive drop helpers, forward function declarations,
+// function definitions, #line directives, and a C main entry point.
 func Emit(mod *ir.Module, sourceFile string) string {
 	var b strings.Builder
+	if mod != nil && mod.UsesAlloc {
+		b.WriteString("#define KORA_USE_ALLOC 1\n")
+	}
 	// When embedding kora_rt.h directly into a standalone single-.c translation
 	// unit, drop `static inline` so unused runtime helpers never trigger
 	// -Wunused-function under -Wall -Wextra -Werror without GCC extensions.
@@ -40,14 +43,22 @@ func Emit(mod *ir.Module, sourceFile string) string {
 		sourceFile:   sourceFile,
 		registry:     mod.Registry,
 		emittedTypes: make(map[string]bool),
+		fwdDeclared:  make(map[string]bool),
 		visiting:     make(map[string]bool),
+		dropSeen:     make(map[string]bool),
 	}
 
-	// Emit composite type declarations in topological dependency order.
+	// Emit composite type declarations (forward-declaring named structs and
+	// payload enums so recursive types like `struct Node { kids: List<Node> }`
+	// compile cleanly in ISO C11).
 	e.emitModuleTypes(mod)
 	if len(e.emittedTypes) > 0 {
 		b.WriteByte('\n')
 	}
+
+	// Emit recursive drop helpers for owning composite types used by the module.
+	e.collectModuleDrops(mod)
+	e.emitModuleDrops()
 
 	// Forward declarations for all Kora functions.
 	for _, fn := range mod.Funcs {
@@ -80,19 +91,61 @@ func Emit(mod *ir.Module, sourceFile string) string {
 }
 
 type emitter struct {
-	b            *strings.Builder
-	sourceFile   string
-	registry     *types.Registry
-	emittedTypes map[string]bool
-	visiting     map[string]bool
-	tempTypes    map[ir.TempID]*types.Type
+	b             *strings.Builder
+	sourceFile    string
+	registry      *types.Registry
+	emittedTypes  map[string]bool
+	fwdDeclared   map[string]bool
+	visiting      map[string]bool
+	deferredTypes []*types.Type
+	dropSeen      map[string]bool
+	dropOrder     []*types.Type
+	tempTypes     map[ir.TempID]*types.Type
+	paramIsPtr    map[ir.TempID]bool
+	hasAlive      map[ir.TempID]bool
+}
+
+func (e *emitter) isOwning(t *types.Type) bool {
+	if e.registry != nil {
+		return e.registry.IsOwning(t)
+	}
+	var reg *types.Registry
+	return reg.IsOwning(t)
+}
+
+func (e *emitter) tempExpr(id ir.TempID) string {
+	if e.paramIsPtr[id] {
+		return fmt.Sprintf("(*kora_v%d)", id)
+	}
+	return fmt.Sprintf("kora_v%d", id)
+}
+
+func (e *emitter) tempAddrExpr(id ir.TempID) string {
+	if e.paramIsPtr[id] {
+		return fmt.Sprintf("kora_v%d", id)
+	}
+	return fmt.Sprintf("&kora_v%d", id)
 }
 
 func (e *emitter) emitModuleTypes(mod *ir.Module) {
+	var decls []types.TypeDecl
 	if mod.Registry != nil {
-		decls, ok := mod.Registry.TopoOrder()
+		var ok bool
+		decls, ok = mod.Registry.TopoOrder()
 		if !ok {
 			panic("c11: cannot emit cyclic by-value type definitions")
+		}
+		// Forward-declare all named structs and payload enums so List<T>/Slice<T>
+		// can reference them by pointer before their full definitions appear.
+		for _, d := range decls {
+			switch d.Kind {
+			case types.Struct:
+				e.ensureForwardDecl(types.NewStruct(d.Struct.Name))
+			case types.Enum:
+				if !d.Enum.IsUnitOnly() {
+					e.ensureForwardDecl(types.NewEnum(d.Enum.Name))
+				}
+			}
 		}
 		for _, d := range decls {
 			switch d.Kind {
@@ -116,6 +169,48 @@ func (e *emitter) emitModuleTypes(mod *ir.Module) {
 		}
 		e.collectBlockTypes(fn.Body)
 	}
+	for len(e.deferredTypes) > 0 {
+		t := e.deferredTypes[0]
+		e.deferredTypes = e.deferredTypes[1:]
+		e.emitTypeDecl(t)
+	}
+}
+
+func (e *emitter) ensureForwardDecl(t *types.Type) {
+	if t == nil {
+		return
+	}
+	switch t.Kind {
+	case types.Struct:
+		key := t.Key()
+		if !e.fwdDeclared[key] && !e.emittedTypes[key] {
+			ct := cType(t)
+			fmt.Fprintf(e.b, "typedef struct %s %s;\n", ct, ct)
+			e.fwdDeclared[key] = true
+		}
+	case types.Enum:
+		def, ok := e.registry.LookupEnum(t.Name)
+		if !ok {
+			panic(fmt.Sprintf("c11: unknown enum type %q", t.Name))
+		}
+		if def.IsUnitOnly() {
+			e.emitTypeDecl(t)
+			return
+		}
+		key := t.Key()
+		if !e.fwdDeclared[key] && !e.emittedTypes[key] {
+			ct := cType(t)
+			fmt.Fprintf(e.b, "typedef struct %s %s;\n", ct, ct)
+			e.fwdDeclared[key] = true
+		}
+	case types.Array, types.Slice, types.List, types.Result:
+		key := t.Key()
+		if !e.fwdDeclared[key] && !e.emittedTypes[key] {
+			ct := cType(t)
+			fmt.Fprintf(e.b, "typedef struct %s %s;\n", ct, ct)
+			e.fwdDeclared[key] = true
+		}
+	}
 }
 
 func (e *emitter) collectBlockTypes(blk *ir.Block) {
@@ -138,6 +233,12 @@ func (e *emitter) collectBlockTypes(blk *ir.Block) {
 		case *ir.CallStmt:
 			e.emitTypeDecl(s.Value.Type)
 			e.emitTypeDecl(s.Value.SrcType)
+		case *ir.DropStmt:
+			e.emitTypeDecl(s.Type)
+		case *ir.DropPlaceStmt:
+			e.emitTypeDecl(s.Type)
+		case *ir.ArenaScopeStmt:
+			e.collectBlockTypes(s.Body)
 		}
 	}
 }
@@ -147,7 +248,7 @@ func (e *emitter) emitTypeDecl(t *types.Type) {
 		return
 	}
 	switch t.Kind {
-	case types.Struct, types.Enum, types.Array, types.Slice, types.Result:
+	case types.Struct, types.Enum, types.Array, types.Slice, types.List, types.Result:
 	default:
 		return
 	}
@@ -162,6 +263,7 @@ func (e *emitter) emitTypeDecl(t *types.Type) {
 	e.visiting[key] = true
 	defer delete(e.visiting, key)
 
+	ct := cType(t)
 	switch t.Kind {
 	case types.Struct:
 		def, ok := e.registry.LookupStruct(t.Name)
@@ -174,11 +276,15 @@ func (e *emitter) emitTypeDecl(t *types.Type) {
 		for _, f := range def.Fields {
 			e.emitTypeDecl(f.Type)
 		}
-		e.b.WriteString("typedef struct {\n")
+		if e.fwdDeclared[key] {
+			fmt.Fprintf(e.b, "typedef struct %s {\n", ct)
+		} else {
+			e.b.WriteString("typedef struct {\n")
+		}
 		for _, f := range def.Fields {
 			fmt.Fprintf(e.b, "    %s f_%s;\n", cType(f.Type), f.Name)
 		}
-		fmt.Fprintf(e.b, "} %s;\n", cType(t))
+		fmt.Fprintf(e.b, "} %s;\n", ct)
 
 	case types.Enum:
 		def, ok := e.registry.LookupEnum(t.Name)
@@ -186,14 +292,18 @@ func (e *emitter) emitTypeDecl(t *types.Type) {
 			panic(fmt.Sprintf("c11: unknown enum type %q", t.Name))
 		}
 		if def.IsUnitOnly() {
-			fmt.Fprintf(e.b, "typedef struct { int32_t tag; } %s;\n", cType(t))
+			fmt.Fprintf(e.b, "typedef struct { int32_t tag; } %s;\n", ct)
 		} else {
 			for _, v := range def.Variants {
 				if v.Payload != nil {
 					e.emitTypeDecl(v.Payload)
 				}
 			}
-			e.b.WriteString("typedef struct {\n")
+			if e.fwdDeclared[key] {
+				fmt.Fprintf(e.b, "typedef struct %s {\n", ct)
+			} else {
+				e.b.WriteString("typedef struct {\n")
+			}
 			e.b.WriteString("    int32_t tag;\n")
 			e.b.WriteString("    union {\n")
 			for _, v := range def.Variants {
@@ -202,30 +312,309 @@ func (e *emitter) emitTypeDecl(t *types.Type) {
 				}
 			}
 			e.b.WriteString("    } data;\n")
-			fmt.Fprintf(e.b, "} %s;\n", cType(t))
+			fmt.Fprintf(e.b, "} %s;\n", ct)
 		}
 
 	case types.Array:
 		e.emitTypeDecl(t.Elem)
-		fmt.Fprintf(e.b, "typedef struct { %s data[%d]; } %s;\n", cType(t.Elem), t.Len, cType(t))
+		if e.fwdDeclared[key] {
+			fmt.Fprintf(e.b, "typedef struct %s { %s data[%d]; } %s;\n", ct, cType(t.Elem), t.Len, ct)
+		} else {
+			fmt.Fprintf(e.b, "typedef struct { %s data[%d]; } %s;\n", cType(t.Elem), t.Len, ct)
+		}
 
 	case types.Slice:
-		e.emitTypeDecl(t.Elem)
-		fmt.Fprintf(e.b, "typedef struct { %s *data; size_t len; } %s;\n", cType(t.Elem), cType(t))
+		e.ensureForwardDecl(t.Elem)
+		e.deferredTypes = append(e.deferredTypes, t.Elem)
+		if e.fwdDeclared[key] {
+			fmt.Fprintf(e.b, "typedef struct %s { %s *data; size_t len; } %s;\n", ct, cType(t.Elem), ct)
+		} else {
+			fmt.Fprintf(e.b, "typedef struct { %s *data; size_t len; } %s;\n", cType(t.Elem), ct)
+		}
+
+	case types.List:
+		e.ensureForwardDecl(t.Elem)
+		e.deferredTypes = append(e.deferredTypes, t.Elem)
+		if e.fwdDeclared[key] {
+			fmt.Fprintf(e.b, "typedef struct %s { %s *data; size_t len; size_t cap; kora_arena *arena; } %s;\n", ct, cType(t.Elem), ct)
+		} else {
+			fmt.Fprintf(e.b, "typedef struct { %s *data; size_t len; size_t cap; kora_arena *arena; } %s;\n", cType(t.Elem), ct)
+		}
 
 	case types.Result:
 		e.emitTypeDecl(t.Ok)
 		e.emitTypeDecl(t.Err)
-		e.b.WriteString("typedef struct {\n")
+		if e.fwdDeclared[key] {
+			fmt.Fprintf(e.b, "typedef struct %s {\n", ct)
+		} else {
+			e.b.WriteString("typedef struct {\n")
+		}
 		e.b.WriteString("    int32_t tag;\n")
 		e.b.WriteString("    union {\n")
 		fmt.Fprintf(e.b, "        %s ok;\n", cType(t.Ok))
 		fmt.Fprintf(e.b, "        %s err;\n", cType(t.Err))
 		e.b.WriteString("    } data;\n")
-		fmt.Fprintf(e.b, "} %s;\n", cType(t))
+		fmt.Fprintf(e.b, "} %s;\n", ct)
 	}
 
 	e.emittedTypes[key] = true
+}
+
+func dropFuncName(t *types.Type) string {
+	switch t.Kind {
+	case types.String:
+		return "kora_drop_String"
+	case types.Arena:
+		return "kora_drop_Arena"
+	default:
+		return "kora_drop_" + t.Key()
+	}
+}
+
+func (e *emitter) collectModuleDrops(mod *ir.Module) {
+	for _, fn := range mod.Funcs {
+		if fn == nil {
+			continue
+		}
+		e.tempTypes = make(map[ir.TempID]*types.Type, len(fn.Params)+len(fn.Locals))
+		for _, p := range fn.Params {
+			e.tempTypes[p.ID] = p.Type
+		}
+		for _, loc := range fn.Locals {
+			e.tempTypes[loc.ID] = loc.Type
+		}
+		e.collectBlockDrops(fn.Body)
+	}
+}
+
+func (e *emitter) collectBlockDrops(blk *ir.Block) {
+	if blk == nil {
+		return
+	}
+	for _, stmt := range blk.Stmts {
+		switch s := stmt.(type) {
+		case *ir.Block:
+			e.collectBlockDrops(s)
+		case *ir.IfStmt:
+			e.collectBlockDrops(s.Then)
+			e.collectBlockDrops(s.Else)
+		case *ir.WhileStmt:
+			e.collectBlockDrops(s.CondBlock)
+			e.collectBlockDrops(s.Body)
+		case *ir.ArenaScopeStmt:
+			e.collectBlockDrops(s.Body)
+		case *ir.DropStmt:
+			e.registerDropType(s.Type)
+		case *ir.DropPlaceStmt:
+			e.registerDropType(s.Type)
+		case *ir.CallStmt:
+			if s.Value.Op == ir.OpListClear || s.Value.Op == ir.OpListPop {
+				if s.Value.HasPlace {
+					pt := e.resolvePlaceType(s.Value.SrcPlace)
+					if pt != nil && pt.Kind == types.List && e.isOwning(pt.Elem) {
+						e.registerDropType(pt.Elem)
+					}
+				}
+			}
+		case *ir.AssignStmt:
+			if s.Value.Op == ir.OpListClear {
+				if s.Value.HasPlace {
+					pt := e.resolvePlaceType(s.Value.SrcPlace)
+					if pt != nil && pt.Kind == types.List && e.isOwning(pt.Elem) {
+						e.registerDropType(pt.Elem)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (e *emitter) resolvePlaceType(p ir.Place) *types.Type {
+	curType := e.tempTypes[p.Root]
+	if curType == nil {
+		return nil
+	}
+	for _, step := range p.Steps {
+		switch step.Kind {
+		case ir.StepField:
+			if curType.Kind != types.Struct {
+				return nil
+			}
+			def, ok := e.registry.LookupStruct(curType.Name)
+			if !ok {
+				return nil
+			}
+			f, ok := def.Field(step.Field)
+			if !ok {
+				return nil
+			}
+			curType = f.Type
+		case ir.StepIndex:
+			if curType.Kind == types.Array || curType.Kind == types.Slice || curType.Kind == types.List {
+				curType = curType.Elem
+			} else {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	return curType
+}
+
+func (e *emitter) registerDropType(t *types.Type) {
+	if t == nil || !e.isOwning(t) {
+		return
+	}
+	// kora_drop_String and kora_drop_Arena are already defined in kora_rt.h.
+	if t.Kind == types.String || t.Kind == types.Arena {
+		return
+	}
+	key := t.Key()
+	if e.dropSeen[key] {
+		return
+	}
+	e.dropSeen[key] = true
+	e.dropOrder = append(e.dropOrder, t)
+
+	switch t.Kind {
+	case types.List:
+		if e.isOwning(t.Elem) {
+			e.registerDropType(t.Elem)
+		}
+	case types.Array:
+		if e.isOwning(t.Elem) {
+			e.registerDropType(t.Elem)
+		}
+	case types.Struct:
+		def, ok := e.registry.LookupStruct(t.Name)
+		if !ok {
+			panic(fmt.Sprintf("c11: unknown struct %q for drop", t.Name))
+		}
+		for _, f := range def.Fields {
+			if e.isOwning(f.Type) {
+				e.registerDropType(f.Type)
+			}
+		}
+	case types.Enum:
+		def, ok := e.registry.LookupEnum(t.Name)
+		if !ok {
+			panic(fmt.Sprintf("c11: unknown enum %q for drop", t.Name))
+		}
+		for _, v := range def.Variants {
+			if v.Payload != nil && e.isOwning(v.Payload) {
+				e.registerDropType(v.Payload)
+			}
+		}
+	case types.Result:
+		if e.isOwning(t.Ok) {
+			e.registerDropType(t.Ok)
+		}
+		if e.isOwning(t.Err) {
+			e.registerDropType(t.Err)
+		}
+	}
+}
+
+func (e *emitter) emitModuleDrops() {
+	if len(e.dropOrder) == 0 {
+		return
+	}
+	for _, t := range e.dropOrder {
+		fmt.Fprintf(e.b, "static void %s(%s *p);\n", dropFuncName(t), cType(t))
+	}
+	e.b.WriteByte('\n')
+	for _, t := range e.dropOrder {
+		e.emitDropFunc(t)
+		e.b.WriteByte('\n')
+	}
+}
+
+func (e *emitter) emitDropFunc(t *types.Type) {
+	fmt.Fprintf(e.b, "static void %s(%s *p) {\n", dropFuncName(t), cType(t))
+	switch t.Kind {
+	case types.List:
+		e.b.WriteString("    if (p->data != NULL) {\n")
+		if e.isOwning(t.Elem) {
+			e.b.WriteString("        for (size_t i = 0; i < p->len; i++) {\n")
+			fmt.Fprintf(e.b, "            %s(&p->data[i]);\n", dropFuncName(t.Elem))
+			e.b.WriteString("        }\n")
+		}
+		e.b.WriteString("        if (p->arena == NULL) {\n")
+		e.b.WriteString("            kora_free(p->data);\n")
+		e.b.WriteString("        }\n")
+		e.b.WriteString("    }\n")
+		e.b.WriteString("    p->data = NULL;\n")
+		e.b.WriteString("    p->len = 0;\n")
+		e.b.WriteString("    p->cap = 0;\n")
+		e.b.WriteString("    p->arena = NULL;\n")
+
+	case types.Array:
+		e.b.WriteString("    for (size_t i = 0; i < (size_t)")
+		e.b.WriteString(strconv.Itoa(t.Len))
+		e.b.WriteString("; i++) {\n")
+		fmt.Fprintf(e.b, "        %s(&p->data[i]);\n", dropFuncName(t.Elem))
+		e.b.WriteString("    }\n")
+
+	case types.Struct:
+		def, _ := e.registry.LookupStruct(t.Name)
+		for _, f := range def.Fields {
+			if e.isOwning(f.Type) {
+				fmt.Fprintf(e.b, "    %s(&p->f_%s);\n", dropFuncName(f.Type), f.Name)
+			}
+		}
+
+	case types.Enum:
+		def, _ := e.registry.LookupEnum(t.Name)
+		e.b.WriteString("    switch (p->tag) {\n")
+		for _, v := range def.Variants {
+			if v.Payload != nil && e.isOwning(v.Payload) {
+				fmt.Fprintf(e.b, "    case %d:\n", v.Tag)
+				fmt.Fprintf(e.b, "        %s(&p->data.v_%d);\n", dropFuncName(v.Payload), v.Tag)
+				e.b.WriteString("        break;\n")
+			}
+		}
+		e.b.WriteString("    default:\n")
+		e.b.WriteString("        break;\n")
+		e.b.WriteString("    }\n")
+
+	case types.Result:
+		e.b.WriteString("    switch (p->tag) {\n")
+		if e.isOwning(t.Ok) {
+			e.b.WriteString("    case 0:\n")
+			fmt.Fprintf(e.b, "        %s(&p->data.ok);\n", dropFuncName(t.Ok))
+			e.b.WriteString("        break;\n")
+		}
+		if e.isOwning(t.Err) {
+			e.b.WriteString("    case 1:\n")
+			fmt.Fprintf(e.b, "        %s(&p->data.err);\n", dropFuncName(t.Err))
+			e.b.WriteString("        break;\n")
+		}
+		e.b.WriteString("    default:\n")
+		e.b.WriteString("        break;\n")
+		e.b.WriteString("    }\n")
+	}
+	e.b.WriteString("}\n")
+}
+
+func (e *emitter) emitParamDecl(p ir.Param) (string, bool) {
+	ct := cType(p.Type)
+	switch p.Mode {
+	case ir.PassRead:
+		if e.isOwning(p.Type) {
+			return fmt.Sprintf("const %s *kora_v%d", ct, p.ID), true
+		}
+		return fmt.Sprintf("%s kora_v%d", ct, p.ID), false
+	case ir.PassMut:
+		if p.Type != nil && p.Type.Kind == types.Slice {
+			return fmt.Sprintf("%s kora_v%d", ct, p.ID), false
+		}
+		return fmt.Sprintf("%s *kora_v%d", ct, p.ID), true
+	case ir.PassTake:
+		return fmt.Sprintf("%s kora_v%d", ct, p.ID), false
+	default:
+		panic(fmt.Sprintf("c11: unsupported pass mode %v", p.Mode))
+	}
 }
 
 func (e *emitter) emitSignature(fn *ir.Function) {
@@ -240,7 +629,8 @@ func (e *emitter) emitSignature(fn *ir.Function) {
 			if i > 0 {
 				e.b.WriteString(", ")
 			}
-			fmt.Fprintf(e.b, "%s kora_v%d", cType(p.Type), p.ID)
+			decl, _ := e.emitParamDecl(p)
+			e.b.WriteString(decl)
 		}
 	}
 	e.b.WriteByte(')')
@@ -248,27 +638,55 @@ func (e *emitter) emitSignature(fn *ir.Function) {
 
 func (e *emitter) emitFunc(fn *ir.Function) {
 	e.tempTypes = make(map[ir.TempID]*types.Type, len(fn.Params)+len(fn.Locals))
+	e.paramIsPtr = make(map[ir.TempID]bool, len(fn.Params))
+	e.hasAlive = make(map[ir.TempID]bool, len(fn.Params)+len(fn.Locals))
 	for _, p := range fn.Params {
 		e.tempTypes[p.ID] = p.Type
+		_, isPtr := e.emitParamDecl(p)
+		if isPtr {
+			e.paramIsPtr[p.ID] = true
+		}
+		if p.Mode == ir.PassTake && e.isOwning(p.Type) {
+			e.hasAlive[p.ID] = true
+		}
 	}
 	for _, loc := range fn.Locals {
 		e.tempTypes[loc.ID] = loc.Type
+		if loc.Owning {
+			e.hasAlive[loc.ID] = true
+		}
 	}
 
 	e.emitSignature(fn)
 	e.b.WriteString(" {\n")
 
-	// Zero-initialize all locals at function top.
+	// Alive flags for PassTake owning params start true.
+	for _, p := range fn.Params {
+		if e.hasAlive[p.ID] {
+			fmt.Fprintf(e.b, "    bool kora_alive_%d = true;\n", p.ID)
+		}
+	}
+
+	// Zero-initialize all locals (and owning alive flags starting false) at function top.
 	for _, loc := range fn.Locals {
 		fmt.Fprintf(e.b, "    %s kora_v%d = %s;\n", cType(loc.Type), loc.ID, cZero(loc.Type))
+		if e.hasAlive[loc.ID] {
+			fmt.Fprintf(e.b, "    bool kora_alive_%d = false;\n", loc.ID)
+		}
 	}
 
 	// Suppress unused-parameter / unused-variable warnings under -Wall -Wextra -Werror.
 	for _, p := range fn.Params {
 		fmt.Fprintf(e.b, "    (void)kora_v%d;\n", p.ID)
+		if e.hasAlive[p.ID] {
+			fmt.Fprintf(e.b, "    (void)kora_alive_%d;\n", p.ID)
+		}
 	}
 	for _, loc := range fn.Locals {
 		fmt.Fprintf(e.b, "    (void)kora_v%d;\n", loc.ID)
+		if e.hasAlive[loc.ID] {
+			fmt.Fprintf(e.b, "    (void)kora_alive_%d;\n", loc.ID)
+		}
 	}
 
 	if fn.Body != nil {
@@ -323,11 +741,11 @@ func (e *emitter) emitStmt(stmt ir.Stmt, indent int) {
 	case *ir.AssignPlaceStmt:
 		placeExpr, _ := e.formatPlace(s.Target)
 		e.emitIndent(indent)
-		fmt.Fprintf(e.b, "%s = kora_v%d;\n", placeExpr, s.Value)
+		fmt.Fprintf(e.b, "%s = %s;\n", placeExpr, e.tempExpr(s.Value))
 
 	case *ir.IfStmt:
 		e.emitIndent(indent)
-		fmt.Fprintf(e.b, "if (kora_v%d) {\n", s.Cond)
+		fmt.Fprintf(e.b, "if (%s) {\n", e.tempExpr(s.Cond))
 		e.emitBlockStmts(s.Then, indent+1)
 		if s.Else != nil {
 			e.emitIndent(indent)
@@ -342,7 +760,7 @@ func (e *emitter) emitStmt(stmt ir.Stmt, indent int) {
 		e.b.WriteString("while (1) {\n")
 		e.emitBlockStmts(s.CondBlock, indent+1)
 		e.emitIndent(indent + 1)
-		fmt.Fprintf(e.b, "if (!kora_v%d) { break; }\n", s.Cond)
+		fmt.Fprintf(e.b, "if (!%s) { break; }\n", e.tempExpr(s.Cond))
 		e.emitBlockStmts(s.Body, indent+1)
 		e.emitIndent(indent)
 		e.b.WriteString("}\n")
@@ -358,33 +776,214 @@ func (e *emitter) emitStmt(stmt ir.Stmt, indent int) {
 	case *ir.ReturnStmt:
 		e.emitIndent(indent)
 		if s.HasValue {
-			fmt.Fprintf(e.b, "return kora_v%d;\n", s.Value)
+			fmt.Fprintf(e.b, "return %s;\n", e.tempExpr(s.Value))
 		} else {
 			e.b.WriteString("return;\n")
 		}
 
 	case *ir.CallStmt:
+		e.emitCallStmt(s, indent)
+
+	case *ir.DropStmt:
 		e.emitIndent(indent)
-		if s.Value.Op == ir.OpCall && s.Value.Type != nil && s.Value.Type.Kind != types.Void {
-			e.b.WriteString("(void)")
+		if e.hasAlive[s.Target] {
+			fmt.Fprintf(e.b, "if (kora_alive_%d) { %s(&kora_v%d); kora_alive_%d = false; }\n",
+				s.Target, dropFuncName(s.Type), s.Target, s.Target)
+		} else {
+			fmt.Fprintf(e.b, "%s(%s);\n", dropFuncName(s.Type), e.tempAddrExpr(s.Target))
 		}
-		e.emitValue(s.Value)
-		e.b.WriteString(";\n")
+
+	case *ir.DropPlaceStmt:
+		placeExpr, _ := e.formatPlace(s.Target)
+		e.emitIndent(indent)
+		fmt.Fprintf(e.b, "%s(&%s);\n", dropFuncName(s.Type), placeExpr)
+
+	case *ir.MarkDeadStmt:
+		if e.hasAlive[s.Target] {
+			e.emitIndent(indent)
+			fmt.Fprintf(e.b, "kora_alive_%d = false;\n", s.Target)
+		}
+
+	case *ir.ArenaScopeStmt:
+		poolExpr, _ := e.formatPlace(s.Pool)
+		e.emitIndent(indent)
+		fmt.Fprintf(e.b, "kora_v%d = (uint64_t)((%s).used);\n", s.Watermark, poolExpr)
+		e.emitBlockStmts(s.Body, indent)
+		e.emitIndent(indent)
+		fmt.Fprintf(e.b, "(%s).used = (size_t)kora_v%d;\n", poolExpr, s.Watermark)
+
+	case *ir.ArenaRestoreStmt:
+		poolExpr, _ := e.formatPlace(s.Pool)
+		e.emitIndent(indent)
+		fmt.Fprintf(e.b, "(%s).used = (size_t)kora_v%d;\n", poolExpr, s.Watermark)
 
 	default:
 		panic(fmt.Sprintf("c11: unsupported IR stmt %T", stmt))
 	}
 }
 
+func (e *emitter) emitCallStmt(s *ir.CallStmt, indent int) {
+	switch s.Value.Op {
+	case ir.OpListPush:
+		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
+		listCType := cType(placeType)
+		elemCType := cType(placeType.Elem)
+		e.emitIndent(indent)
+		e.b.WriteString("{\n")
+		e.emitIndent(indent + 1)
+		fmt.Fprintf(e.b, "%s *kora_lp = &%s;\n", listCType, placeExpr)
+		e.emitIndent(indent + 1)
+		e.b.WriteString("if (kora_lp->len >= kora_lp->cap) {\n")
+		e.emitIndent(indent + 2)
+		e.b.WriteString("size_t kora_new_cap = (kora_lp->cap == 0) ? 4 : kora_checked_mul_size(kora_lp->cap, 2);\n")
+		e.emitIndent(indent + 2)
+		fmt.Fprintf(e.b, "size_t kora_bytes = kora_checked_mul_size(kora_new_cap, sizeof(%s));\n", elemCType)
+		e.emitIndent(indent + 2)
+		e.b.WriteString("if (kora_lp->arena != NULL) {\n")
+		e.emitIndent(indent + 3)
+		fmt.Fprintf(e.b, "%s *kora_nd = (%s *)kora_arena_alloc_bytes(kora_lp->arena, kora_bytes);\n", elemCType, elemCType)
+		e.emitIndent(indent + 3)
+		e.b.WriteString("if (kora_lp->data != NULL && kora_lp->len > 0) {\n")
+		e.emitIndent(indent + 4)
+		fmt.Fprintf(e.b, "memcpy(kora_nd, kora_lp->data, kora_checked_mul_size(kora_lp->len, sizeof(%s)));\n", elemCType)
+		e.emitIndent(indent + 3)
+		e.b.WriteString("}\n")
+		e.emitIndent(indent + 3)
+		e.b.WriteString("kora_lp->data = kora_nd;\n")
+		e.emitIndent(indent + 2)
+		e.b.WriteString("} else {\n")
+		e.emitIndent(indent + 3)
+		fmt.Fprintf(e.b, "kora_lp->data = (%s *)kora_realloc(kora_lp->data, kora_bytes);\n", elemCType)
+		e.emitIndent(indent + 2)
+		e.b.WriteString("}\n")
+		e.emitIndent(indent + 2)
+		e.b.WriteString("kora_lp->cap = kora_new_cap;\n")
+		e.emitIndent(indent + 1)
+		e.b.WriteString("}\n")
+		e.emitIndent(indent + 1)
+		fmt.Fprintf(e.b, "kora_lp->data[kora_lp->len] = %s;\n", e.tempExpr(s.Value.Left))
+		e.emitIndent(indent + 1)
+		e.b.WriteString("kora_lp->len += 1;\n")
+		e.emitIndent(indent)
+		e.b.WriteString("}\n")
+
+	case ir.OpListClear:
+		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
+		listCType := cType(placeType)
+		e.emitIndent(indent)
+		e.b.WriteString("{\n")
+		e.emitIndent(indent + 1)
+		fmt.Fprintf(e.b, "%s *kora_lp = &%s;\n", listCType, placeExpr)
+		if e.isOwning(placeType.Elem) {
+			e.emitIndent(indent + 1)
+			e.b.WriteString("for (size_t kora_ci = 0; kora_ci < kora_lp->len; kora_ci++) {\n")
+			e.emitIndent(indent + 2)
+			fmt.Fprintf(e.b, "%s(&kora_lp->data[kora_ci]);\n", dropFuncName(placeType.Elem))
+			e.emitIndent(indent + 1)
+			e.b.WriteString("}\n")
+		}
+		e.emitIndent(indent + 1)
+		e.b.WriteString("kora_lp->len = 0;\n")
+		e.emitIndent(indent)
+		e.b.WriteString("}\n")
+
+	case ir.OpListPop:
+		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
+		listCType := cType(placeType)
+		e.emitIndent(indent)
+		e.b.WriteString("{\n")
+		e.emitIndent(indent + 1)
+		fmt.Fprintf(e.b, "%s *kora_lp = &%s;\n", listCType, placeExpr)
+		e.emitIndent(indent + 1)
+		e.b.WriteString("if (kora_lp->len > 0) {\n")
+		e.emitIndent(indent + 2)
+		e.b.WriteString("kora_lp->len -= 1;\n")
+		if e.isOwning(placeType.Elem) {
+			e.emitIndent(indent + 2)
+			fmt.Fprintf(e.b, "%s(&kora_lp->data[kora_lp->len]);\n", dropFuncName(placeType.Elem))
+		}
+		e.emitIndent(indent + 1)
+		e.b.WriteString("}\n")
+		e.emitIndent(indent)
+		e.b.WriteString("}\n")
+
+	case ir.OpStringPush:
+		placeExpr, _ := e.formatPlace(s.Value.SrcPlace)
+		e.emitIndent(indent)
+		fmt.Fprintf(e.b, "kora_string_push_str(&%s, %s);\n", placeExpr, e.tempExpr(s.Value.Left))
+
+	case ir.OpStringClear:
+		placeExpr, _ := e.formatPlace(s.Value.SrcPlace)
+		e.emitIndent(indent)
+		fmt.Fprintf(e.b, "kora_string_clear(&%s);\n", placeExpr)
+
+	case ir.OpArenaReset:
+		placeExpr, _ := e.formatPlace(s.Value.SrcPlace)
+		e.emitIndent(indent)
+		fmt.Fprintf(e.b, "kora_arena_reset(&%s);\n", placeExpr)
+
+	default:
+		e.emitIndent(indent)
+		if s.Value.Op == ir.OpCall && s.Value.Type != nil && s.Value.Type.Kind != types.Void {
+			e.b.WriteString("(void)")
+		}
+		e.emitValue(s.Value)
+		e.b.WriteString(";\n")
+	}
+}
+
 func (e *emitter) emitAssign(s *ir.AssignStmt, indent int) {
 	switch s.Value.Op {
+	case ir.OpMove:
+		if e.hasAlive[s.Value.Left] && s.Value.Left != s.Target {
+			e.emitIndent(indent)
+			fmt.Fprintf(e.b, "kora_alive_%d = false;\n", s.Value.Left)
+		}
+		e.emitIndent(indent)
+		fmt.Fprintf(e.b, "kora_v%d = %s;\n", s.Target, e.tempExpr(s.Value.Left))
+		if e.hasAlive[s.Target] {
+			e.emitIndent(indent)
+			fmt.Fprintf(e.b, "kora_alive_%d = true;\n", s.Target)
+		}
+
+	case ir.OpListPop:
+		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
+		listCType := cType(placeType)
+		resCType := cType(s.Value.Type)
+		e.emitIndent(indent)
+		e.b.WriteString("{\n")
+		e.emitIndent(indent + 1)
+		fmt.Fprintf(e.b, "%s *kora_lp = &%s;\n", listCType, placeExpr)
+		e.emitIndent(indent + 1)
+		e.b.WriteString("if (kora_lp->len == 0) {\n")
+		e.emitIndent(indent + 2)
+		fmt.Fprintf(e.b, "kora_v%d = (%s){ .tag = 1, .data = { .err = (kora_str){ \"list is empty\", (size_t)13 } } };\n", s.Target, resCType)
+		e.emitIndent(indent + 1)
+		e.b.WriteString("} else {\n")
+		e.emitIndent(indent + 2)
+		e.b.WriteString("kora_lp->len -= 1;\n")
+		e.emitIndent(indent + 2)
+		fmt.Fprintf(e.b, "kora_v%d = (%s){ .tag = 0, .data = { .ok = kora_lp->data[kora_lp->len] } };\n", s.Target, resCType)
+		e.emitIndent(indent + 1)
+		e.b.WriteString("}\n")
+		e.emitIndent(indent)
+		e.b.WriteString("}\n")
+		if e.hasAlive[s.Target] {
+			e.emitIndent(indent)
+			fmt.Fprintf(e.b, "kora_alive_%d = true;\n", s.Target)
+		}
+
 	case ir.OpArrayRepeat:
 		e.emitIndent(indent)
 		fmt.Fprintf(e.b, "for (size_t kora_ri = 0; kora_ri < (size_t)%d; kora_ri++) {\n", s.Value.IntVal)
 		e.emitIndent(indent + 1)
-		fmt.Fprintf(e.b, "kora_v%d.data[kora_ri] = kora_v%d;\n", s.Target, s.Value.Left)
+		fmt.Fprintf(e.b, "kora_v%d.data[kora_ri] = %s;\n", s.Target, e.tempExpr(s.Value.Left))
 		e.emitIndent(indent)
 		e.b.WriteString("}\n")
+		if e.hasAlive[s.Target] {
+			e.emitIndent(indent)
+			fmt.Fprintf(e.b, "kora_alive_%d = true;\n", s.Target)
+		}
 
 	case ir.OpSliceFromArr:
 		var placeExpr string
@@ -392,7 +991,7 @@ func (e *emitter) emitAssign(s *ir.AssignStmt, indent int) {
 		if s.Value.HasPlace {
 			placeExpr, placeType = e.formatPlace(s.Value.SrcPlace)
 		} else {
-			placeExpr = fmt.Sprintf("kora_v%d", s.Value.Left)
+			placeExpr = e.tempExpr(s.Value.Left)
 			placeType = e.tempTypes[s.Value.Left]
 		}
 		arrCType := cType(placeType)
@@ -406,10 +1005,10 @@ func (e *emitter) emitAssign(s *ir.AssignStmt, indent int) {
 			startT := s.Value.Args[0]
 			endT := s.Value.Args[1]
 			e.emitIndent(indent + 1)
-			fmt.Fprintf(e.b, "kora_check_slice(kora_v%d, kora_v%d, (size_t)%d);\n", startT, endT, arrLen)
+			fmt.Fprintf(e.b, "kora_check_slice(%s, %s, (size_t)%d);\n", e.tempExpr(startT), e.tempExpr(endT), arrLen)
 			e.emitIndent(indent + 1)
-			fmt.Fprintf(e.b, "kora_v%d = (%s){ .data = kora_sp->data + (size_t)kora_v%d, .len = (size_t)kora_v%d - (size_t)kora_v%d };\n",
-				s.Target, sliceCType, startT, endT, startT)
+			fmt.Fprintf(e.b, "kora_v%d = (%s){ .data = kora_sp->data + (size_t)%s, .len = (size_t)%s - (size_t)%s };\n",
+				s.Target, sliceCType, e.tempExpr(startT), e.tempExpr(endT), e.tempExpr(startT))
 		} else {
 			e.emitIndent(indent + 1)
 			fmt.Fprintf(e.b, "kora_v%d = (%s){ .data = kora_sp->data, .len = (size_t)%d };\n",
@@ -418,19 +1017,93 @@ func (e *emitter) emitAssign(s *ir.AssignStmt, indent int) {
 		e.emitIndent(indent)
 		e.b.WriteString("}\n")
 
+	case ir.OpSliceFromList:
+		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
+		listCType := cType(placeType)
+		sliceCType := cType(s.Value.Type)
+		e.emitIndent(indent)
+		e.b.WriteString("{\n")
+		e.emitIndent(indent + 1)
+		fmt.Fprintf(e.b, "%s *kora_sp = &%s;\n", listCType, placeExpr)
+		if s.Value.HasBounds {
+			startE := e.tempExpr(s.Value.Args[0])
+			endE := e.tempExpr(s.Value.Args[1])
+			e.emitIndent(indent + 1)
+			fmt.Fprintf(e.b, "kora_check_slice(%s, %s, kora_sp->len);\n", startE, endE)
+			e.emitIndent(indent + 1)
+			e.b.WriteString("if (kora_sp->data == NULL || kora_sp->len == 0) {\n")
+			e.emitIndent(indent + 2)
+			fmt.Fprintf(e.b, "kora_v%d = (%s){ .data = NULL, .len = 0 };\n", s.Target, sliceCType)
+			e.emitIndent(indent + 1)
+			e.b.WriteString("} else {\n")
+			e.emitIndent(indent + 2)
+			fmt.Fprintf(e.b, "size_t kora_ss = (size_t)%s;\n", startE)
+			e.emitIndent(indent + 2)
+			fmt.Fprintf(e.b, "size_t kora_se = (size_t)%s;\n", endE)
+			e.emitIndent(indent + 2)
+			e.b.WriteString("if (kora_ss == kora_se) {\n")
+			e.emitIndent(indent + 3)
+			fmt.Fprintf(e.b, "kora_v%d = (%s){ .data = NULL, .len = 0 };\n", s.Target, sliceCType)
+			e.emitIndent(indent + 2)
+			e.b.WriteString("} else {\n")
+			e.emitIndent(indent + 3)
+			fmt.Fprintf(e.b, "kora_v%d = (%s){ .data = kora_sp->data + kora_ss, .len = kora_se - kora_ss };\n", s.Target, sliceCType)
+			e.emitIndent(indent + 2)
+			e.b.WriteString("}\n")
+			e.emitIndent(indent + 1)
+			e.b.WriteString("}\n")
+		} else {
+			e.emitIndent(indent + 1)
+			e.b.WriteString("if (kora_sp->data == NULL || kora_sp->len == 0) {\n")
+			e.emitIndent(indent + 2)
+			fmt.Fprintf(e.b, "kora_v%d = (%s){ .data = NULL, .len = 0 };\n", s.Target, sliceCType)
+			e.emitIndent(indent + 1)
+			e.b.WriteString("} else {\n")
+			e.emitIndent(indent + 2)
+			fmt.Fprintf(e.b, "kora_v%d = (%s){ .data = kora_sp->data, .len = kora_sp->len };\n", s.Target, sliceCType)
+			e.emitIndent(indent + 1)
+			e.b.WriteString("}\n")
+		}
+		e.emitIndent(indent)
+		e.b.WriteString("}\n")
+
 	case ir.OpSliceFromSlice:
 		sliceCType := cType(s.Value.Type)
+		srcE := e.tempExpr(s.Value.Left)
 		if s.Value.HasBounds {
-			startT := s.Value.Args[0]
-			endT := s.Value.Args[1]
+			startE := e.tempExpr(s.Value.Args[0])
+			endE := e.tempExpr(s.Value.Args[1])
 			e.emitIndent(indent)
-			fmt.Fprintf(e.b, "kora_check_slice(kora_v%d, kora_v%d, kora_v%d.len);\n", startT, endT, s.Value.Left)
+			e.b.WriteString("{\n")
+			e.emitIndent(indent + 1)
+			fmt.Fprintf(e.b, "kora_check_slice(%s, %s, %s.len);\n", startE, endE, srcE)
+			e.emitIndent(indent + 1)
+			fmt.Fprintf(e.b, "if (%s.data == NULL || %s.len == 0) {\n", srcE, srcE)
+			e.emitIndent(indent + 2)
+			fmt.Fprintf(e.b, "kora_v%d = (%s){ .data = NULL, .len = 0 };\n", s.Target, sliceCType)
+			e.emitIndent(indent + 1)
+			e.b.WriteString("} else {\n")
+			e.emitIndent(indent + 2)
+			fmt.Fprintf(e.b, "size_t kora_ss = (size_t)%s;\n", startE)
+			e.emitIndent(indent + 2)
+			fmt.Fprintf(e.b, "size_t kora_se = (size_t)%s;\n", endE)
+			e.emitIndent(indent + 2)
+			e.b.WriteString("if (kora_ss == kora_se) {\n")
+			e.emitIndent(indent + 3)
+			fmt.Fprintf(e.b, "kora_v%d = (%s){ .data = NULL, .len = 0 };\n", s.Target, sliceCType)
+			e.emitIndent(indent + 2)
+			e.b.WriteString("} else {\n")
+			e.emitIndent(indent + 3)
+			fmt.Fprintf(e.b, "kora_v%d = (%s){ .data = %s.data + kora_ss, .len = kora_se - kora_ss };\n", s.Target, sliceCType, srcE)
+			e.emitIndent(indent + 2)
+			e.b.WriteString("}\n")
+			e.emitIndent(indent + 1)
+			e.b.WriteString("}\n")
 			e.emitIndent(indent)
-			fmt.Fprintf(e.b, "kora_v%d = (%s){ .data = kora_v%d.data + (size_t)kora_v%d, .len = (size_t)kora_v%d - (size_t)kora_v%d };\n",
-				s.Target, sliceCType, s.Value.Left, startT, endT, startT)
+			e.b.WriteString("}\n")
 		} else {
 			e.emitIndent(indent)
-			fmt.Fprintf(e.b, "kora_v%d = kora_v%d;\n", s.Target, s.Value.Left)
+			fmt.Fprintf(e.b, "kora_v%d = %s;\n", s.Target, srcE)
 		}
 
 	default:
@@ -438,11 +1111,15 @@ func (e *emitter) emitAssign(s *ir.AssignStmt, indent int) {
 		fmt.Fprintf(e.b, "kora_v%d = ", s.Target)
 		e.emitValue(s.Value)
 		e.b.WriteString(";\n")
+		if e.hasAlive[s.Target] {
+			e.emitIndent(indent)
+			fmt.Fprintf(e.b, "kora_alive_%d = true;\n", s.Target)
+		}
 	}
 }
 
 func (e *emitter) formatPlace(p ir.Place) (string, *types.Type) {
-	cur := fmt.Sprintf("kora_v%d", p.Root)
+	cur := e.tempExpr(p.Root)
 	curType := e.tempTypes[p.Root]
 	if curType == nil {
 		panic(fmt.Sprintf("c11: unknown temp type for place root %d", p.Root))
@@ -467,13 +1144,13 @@ func (e *emitter) formatPlace(p ir.Place) (string, *types.Type) {
 		case ir.StepIndex:
 			switch curType.Kind {
 			case types.Array:
-				cur = fmt.Sprintf("%s.data[kora_check_index(kora_v%d, (size_t)%d)]", cur, step.Index, curType.Len)
+				cur = fmt.Sprintf("%s.data[kora_check_index(%s, (size_t)%d)]", cur, e.tempExpr(step.Index), curType.Len)
 				curType = curType.Elem
-			case types.Slice:
-				cur = fmt.Sprintf("%s.data[kora_check_index(kora_v%d, %s.len)]", cur, step.Index, cur)
+			case types.Slice, types.List:
+				cur = fmt.Sprintf("%s.data[kora_check_index(%s, %s.len)]", cur, e.tempExpr(step.Index), cur)
 				curType = curType.Elem
 			default:
-				panic(fmt.Sprintf("c11: index projection on non-array/slice type %s", curType))
+				panic(fmt.Sprintf("c11: index projection on non-array/slice/list type %s", curType))
 			}
 
 		default:
@@ -505,93 +1182,105 @@ func (e *emitter) emitValue(v ir.Value) {
 	case ir.OpConstStr:
 		fmt.Fprintf(e.b, "(kora_str){ %s, (size_t)%d }", formatCString(v.StrVal), len(v.StrVal))
 
-	case ir.OpCopy:
-		fmt.Fprintf(e.b, "kora_v%d", v.Left)
+	case ir.OpCopy, ir.OpMove:
+		e.b.WriteString(e.tempExpr(v.Left))
+
+	case ir.OpAddrOf:
+		if v.HasPlace {
+			placeExpr, _ := e.formatPlace(v.SrcPlace)
+			fmt.Fprintf(e.b, "&%s", placeExpr)
+		} else {
+			e.b.WriteString(e.tempAddrExpr(v.Left))
+		}
 
 	case ir.OpAdd:
 		if v.Type.IsInt() {
-			fmt.Fprintf(e.b, "kora_%s_add(kora_v%d, kora_v%d)", v.Type.Kind.String(), v.Left, v.Right)
+			fmt.Fprintf(e.b, "kora_%s_add(%s, %s)", v.Type.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
 		} else {
-			fmt.Fprintf(e.b, "(kora_v%d + kora_v%d)", v.Left, v.Right)
+			fmt.Fprintf(e.b, "(%s + %s)", e.tempExpr(v.Left), e.tempExpr(v.Right))
 		}
 
 	case ir.OpSub:
 		if v.Type.IsInt() {
-			fmt.Fprintf(e.b, "kora_%s_sub(kora_v%d, kora_v%d)", v.Type.Kind.String(), v.Left, v.Right)
+			fmt.Fprintf(e.b, "kora_%s_sub(%s, %s)", v.Type.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
 		} else {
-			fmt.Fprintf(e.b, "(kora_v%d - kora_v%d)", v.Left, v.Right)
+			fmt.Fprintf(e.b, "(%s - %s)", e.tempExpr(v.Left), e.tempExpr(v.Right))
 		}
 
 	case ir.OpMul:
 		if v.Type.IsInt() {
-			fmt.Fprintf(e.b, "kora_%s_mul(kora_v%d, kora_v%d)", v.Type.Kind.String(), v.Left, v.Right)
+			fmt.Fprintf(e.b, "kora_%s_mul(%s, %s)", v.Type.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
 		} else {
-			fmt.Fprintf(e.b, "(kora_v%d * kora_v%d)", v.Left, v.Right)
+			fmt.Fprintf(e.b, "(%s * %s)", e.tempExpr(v.Left), e.tempExpr(v.Right))
 		}
 
 	case ir.OpDiv:
 		if v.Type.IsInt() {
-			fmt.Fprintf(e.b, "kora_%s_div(kora_v%d, kora_v%d)", v.Type.Kind.String(), v.Left, v.Right)
+			fmt.Fprintf(e.b, "kora_%s_div(%s, %s)", v.Type.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
 		} else {
-			fmt.Fprintf(e.b, "(kora_v%d / kora_v%d)", v.Left, v.Right)
+			fmt.Fprintf(e.b, "(%s / %s)", e.tempExpr(v.Left), e.tempExpr(v.Right))
 		}
 
 	case ir.OpMod:
 		if v.Type.IsInt() {
-			fmt.Fprintf(e.b, "kora_%s_mod(kora_v%d, kora_v%d)", v.Type.Kind.String(), v.Left, v.Right)
+			fmt.Fprintf(e.b, "kora_%s_mod(%s, %s)", v.Type.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
 		} else {
 			panic(fmt.Sprintf("c11: modulo unsupported for type %s", v.Type))
 		}
 
 	case ir.OpNeg:
 		if v.Type.IsSignedInt() {
-			fmt.Fprintf(e.b, "kora_%s_neg(kora_v%d)", v.Type.Kind.String(), v.Left)
+			fmt.Fprintf(e.b, "kora_%s_neg(%s)", v.Type.Kind.String(), e.tempExpr(v.Left))
 		} else if v.Type.IsFloat() {
-			fmt.Fprintf(e.b, "(-kora_v%d)", v.Left)
+			fmt.Fprintf(e.b, "(-%s)", e.tempExpr(v.Left))
 		} else {
 			panic(fmt.Sprintf("c11: negation unsupported for type %s", v.Type))
 		}
 
 	case ir.OpNot:
-		fmt.Fprintf(e.b, "(!kora_v%d)", v.Left)
+		fmt.Fprintf(e.b, "(!%s)", e.tempExpr(v.Left))
 
 	case ir.OpEq:
 		lt := e.tempTypes[v.Left]
 		if lt != nil && lt.Kind == types.Str {
-			fmt.Fprintf(e.b, "kora_str_eq(kora_v%d, kora_v%d)", v.Left, v.Right)
+			fmt.Fprintf(e.b, "kora_str_eq(%s, %s)", e.tempExpr(v.Left), e.tempExpr(v.Right))
+		} else if lt != nil && lt.Kind == types.String {
+			fmt.Fprintf(e.b, "kora_string_eq(%s, %s)", e.tempExpr(v.Left), e.tempExpr(v.Right))
 		} else if lt != nil && lt.Kind == types.Enum {
-			fmt.Fprintf(e.b, "(kora_v%d.tag == kora_v%d.tag)", v.Left, v.Right)
+			fmt.Fprintf(e.b, "(%s.tag == %s.tag)", e.tempExpr(v.Left), e.tempExpr(v.Right))
 		} else {
-			fmt.Fprintf(e.b, "(kora_v%d == kora_v%d)", v.Left, v.Right)
+			fmt.Fprintf(e.b, "(%s == %s)", e.tempExpr(v.Left), e.tempExpr(v.Right))
 		}
 
 	case ir.OpNe:
 		lt := e.tempTypes[v.Left]
 		if lt != nil && lt.Kind == types.Str {
-			fmt.Fprintf(e.b, "!kora_str_eq(kora_v%d, kora_v%d)", v.Left, v.Right)
+			fmt.Fprintf(e.b, "!kora_str_eq(%s, %s)", e.tempExpr(v.Left), e.tempExpr(v.Right))
+		} else if lt != nil && lt.Kind == types.String {
+			fmt.Fprintf(e.b, "!kora_string_eq(%s, %s)", e.tempExpr(v.Left), e.tempExpr(v.Right))
 		} else if lt != nil && lt.Kind == types.Enum {
-			fmt.Fprintf(e.b, "(kora_v%d.tag != kora_v%d.tag)", v.Left, v.Right)
+			fmt.Fprintf(e.b, "(%s.tag != %s.tag)", e.tempExpr(v.Left), e.tempExpr(v.Right))
 		} else {
-			fmt.Fprintf(e.b, "(kora_v%d != kora_v%d)", v.Left, v.Right)
+			fmt.Fprintf(e.b, "(%s != %s)", e.tempExpr(v.Left), e.tempExpr(v.Right))
 		}
 
 	case ir.OpLt:
-		fmt.Fprintf(e.b, "(kora_v%d < kora_v%d)", v.Left, v.Right)
+		fmt.Fprintf(e.b, "(%s < %s)", e.tempExpr(v.Left), e.tempExpr(v.Right))
 
 	case ir.OpLe:
-		fmt.Fprintf(e.b, "(kora_v%d <= kora_v%d)", v.Left, v.Right)
+		fmt.Fprintf(e.b, "(%s <= %s)", e.tempExpr(v.Left), e.tempExpr(v.Right))
 
 	case ir.OpGt:
-		fmt.Fprintf(e.b, "(kora_v%d > kora_v%d)", v.Left, v.Right)
+		fmt.Fprintf(e.b, "(%s > %s)", e.tempExpr(v.Left), e.tempExpr(v.Right))
 
 	case ir.OpGe:
-		fmt.Fprintf(e.b, "(kora_v%d >= kora_v%d)", v.Left, v.Right)
+		fmt.Fprintf(e.b, "(%s >= %s)", e.tempExpr(v.Left), e.tempExpr(v.Right))
 
 	case ir.OpAnd:
-		fmt.Fprintf(e.b, "(kora_v%d && kora_v%d)", v.Left, v.Right)
+		fmt.Fprintf(e.b, "(%s && %s)", e.tempExpr(v.Left), e.tempExpr(v.Right))
 
 	case ir.OpOr:
-		fmt.Fprintf(e.b, "(kora_v%d || kora_v%d)", v.Left, v.Right)
+		fmt.Fprintf(e.b, "(%s || %s)", e.tempExpr(v.Left), e.tempExpr(v.Right))
 
 	case ir.OpCast:
 		e.emitCast(v)
@@ -602,7 +1291,7 @@ func (e *emitter) emitValue(v ir.Value) {
 			if i > 0 {
 				e.b.WriteString(", ")
 			}
-			fmt.Fprintf(e.b, ".f_%s = kora_v%d", name, v.Args[i])
+			fmt.Fprintf(e.b, ".f_%s = %s", name, e.tempExpr(v.Args[i]))
 		}
 		e.b.WriteString(" }")
 
@@ -612,39 +1301,103 @@ func (e *emitter) emitValue(v ir.Value) {
 			if i > 0 {
 				e.b.WriteString(", ")
 			}
-			fmt.Fprintf(e.b, "kora_v%d", arg)
+			e.b.WriteString(e.tempExpr(arg))
 		}
 		e.b.WriteString(" } }")
 
 	case ir.OpFieldGet:
-		fmt.Fprintf(e.b, "kora_v%d.f_%s", v.Left, v.FieldName)
+		if v.HasPlace {
+			placeExpr, _ := e.formatPlace(v.SrcPlace)
+			fmt.Fprintf(e.b, "%s.f_%s", placeExpr, v.FieldName)
+		} else {
+			fmt.Fprintf(e.b, "%s.f_%s", e.tempExpr(v.Left), v.FieldName)
+		}
 
 	case ir.OpIndexGet:
 		lt := e.tempTypes[v.Left]
 		if lt == nil {
 			panic(fmt.Sprintf("c11: unknown temp type for index target %d", v.Left))
 		}
+		target := e.tempExpr(v.Left)
 		switch lt.Kind {
 		case types.Array:
-			fmt.Fprintf(e.b, "kora_v%d.data[kora_check_index(kora_v%d, (size_t)%d)]", v.Left, v.Right, lt.Len)
-		case types.Slice:
-			fmt.Fprintf(e.b, "kora_v%d.data[kora_check_index(kora_v%d, kora_v%d.len)]", v.Left, v.Right, v.Left)
+			fmt.Fprintf(e.b, "%s.data[kora_check_index(%s, (size_t)%d)]", target, e.tempExpr(v.Right), lt.Len)
+		case types.Slice, types.List:
+			fmt.Fprintf(e.b, "%s.data[kora_check_index(%s, %s.len)]", target, e.tempExpr(v.Right), target)
 		default:
-			panic(fmt.Sprintf("c11: OpIndexGet on non-array/slice type %s", lt))
+			panic(fmt.Sprintf("c11: OpIndexGet on non-array/slice/list type %s", lt))
 		}
 
 	case ir.OpLen:
-		lt := e.tempTypes[v.Left]
+		var target string
+		var lt *types.Type
+		if v.HasPlace {
+			target, lt = e.formatPlace(v.SrcPlace)
+		} else {
+			lt = e.tempTypes[v.Left]
+			target = e.tempExpr(v.Left)
+		}
 		if lt == nil {
 			panic(fmt.Sprintf("c11: unknown temp type for len target %d", v.Left))
 		}
 		switch lt.Kind {
 		case types.Array:
 			fmt.Fprintf(e.b, "((int64_t)%d)", lt.Len)
-		case types.Slice:
-			fmt.Fprintf(e.b, "((int64_t)(kora_v%d.len))", v.Left)
+		case types.Slice, types.List, types.String:
+			fmt.Fprintf(e.b, "((int64_t)(%s.len))", target)
 		default:
-			panic(fmt.Sprintf("c11: OpLen on non-array/slice type %s", lt))
+			panic(fmt.Sprintf("c11: OpLen on non-array/slice/list/string type %s", lt))
+		}
+
+	case ir.OpListNew:
+		arenaPtr := "NULL"
+		if v.HasPlace {
+			poolExpr, _ := e.formatPlace(v.SrcPlace)
+			arenaPtr = "&" + poolExpr
+		}
+		fmt.Fprintf(e.b, "(%s){ NULL, 0, 0, %s }", cType(v.Type), arenaPtr)
+
+	case ir.OpStringNew:
+		arenaPtr := "NULL"
+		if v.HasPlace {
+			poolExpr, _ := e.formatPlace(v.SrcPlace)
+			arenaPtr = "&" + poolExpr
+		}
+		fmt.Fprintf(e.b, "kora_string_new(%s)", arenaPtr)
+
+	case ir.OpStringFromStr:
+		arenaPtr := "NULL"
+		if v.HasPlace {
+			poolExpr, _ := e.formatPlace(v.SrcPlace)
+			arenaPtr = "&" + poolExpr
+		}
+		fmt.Fprintf(e.b, "kora_string_from_str(%s, %s)", e.tempExpr(v.Left), arenaPtr)
+
+	case ir.OpStringView:
+		if v.HasPlace {
+			placeExpr, _ := e.formatPlace(v.SrcPlace)
+			fmt.Fprintf(e.b, "kora_string_view(&%s)", placeExpr)
+		} else {
+			fmt.Fprintf(e.b, "kora_string_view(%s)", e.tempAddrExpr(v.Left))
+		}
+
+	case ir.OpArenaNew:
+		fmt.Fprintf(e.b, "kora_arena_new(%s)", e.tempExpr(v.Left))
+
+	case ir.OpArenaUsed:
+		if v.HasPlace {
+			placeExpr, _ := e.formatPlace(v.SrcPlace)
+			fmt.Fprintf(e.b, "kora_arena_used(&%s)", placeExpr)
+		} else {
+			fmt.Fprintf(e.b, "kora_arena_used(%s)", e.tempAddrExpr(v.Left))
+		}
+
+	case ir.OpArenaCap:
+		if v.HasPlace {
+			placeExpr, _ := e.formatPlace(v.SrcPlace)
+			fmt.Fprintf(e.b, "kora_arena_cap(&%s)", placeExpr)
+		} else {
+			fmt.Fprintf(e.b, "kora_arena_cap(%s)", e.tempAddrExpr(v.Left))
 		}
 
 	case ir.OpEnumLit:
@@ -655,32 +1408,33 @@ func (e *emitter) emitValue(v ir.Value) {
 		if def.IsUnitOnly() || !v.HasPayload {
 			fmt.Fprintf(e.b, "(%s){ .tag = %d }", cType(v.Type), v.Tag)
 		} else {
-			fmt.Fprintf(e.b, "(%s){ .tag = %d, .data = { .v_%d = kora_v%d } }", cType(v.Type), v.Tag, v.Tag, v.Left)
+			fmt.Fprintf(e.b, "(%s){ .tag = %d, .data = { .v_%d = %s } }", cType(v.Type), v.Tag, v.Tag, e.tempExpr(v.Left))
 		}
 
 	case ir.OpResultOk:
-		fmt.Fprintf(e.b, "(%s){ .tag = 0, .data = { .ok = kora_v%d } }", cType(v.Type), v.Left)
+		fmt.Fprintf(e.b, "(%s){ .tag = 0, .data = { .ok = %s } }", cType(v.Type), e.tempExpr(v.Left))
 
 	case ir.OpResultErr:
-		fmt.Fprintf(e.b, "(%s){ .tag = 1, .data = { .err = kora_v%d } }", cType(v.Type), v.Left)
+		fmt.Fprintf(e.b, "(%s){ .tag = 1, .data = { .err = %s } }", cType(v.Type), e.tempExpr(v.Left))
 
 	case ir.OpTag:
-		fmt.Fprintf(e.b, "kora_v%d.tag", v.Left)
+		fmt.Fprintf(e.b, "%s.tag", e.tempExpr(v.Left))
 
 	case ir.OpPayload:
 		lt := e.tempTypes[v.Left]
 		if lt == nil {
 			panic(fmt.Sprintf("c11: unknown temp type for payload target %d", v.Left))
 		}
+		target := e.tempExpr(v.Left)
 		switch lt.Kind {
 		case types.Result:
 			if v.Tag == 0 {
-				fmt.Fprintf(e.b, "kora_v%d.data.ok", v.Left)
+				fmt.Fprintf(e.b, "%s.data.ok", target)
 			} else {
-				fmt.Fprintf(e.b, "kora_v%d.data.err", v.Left)
+				fmt.Fprintf(e.b, "%s.data.err", target)
 			}
 		case types.Enum:
-			fmt.Fprintf(e.b, "kora_v%d.data.v_%d", v.Left, v.Tag)
+			fmt.Fprintf(e.b, "%s.data.v_%d", target, v.Tag)
 		default:
 			panic(fmt.Sprintf("c11: OpPayload on non-enum/Result type %s", lt))
 		}
@@ -693,7 +1447,23 @@ func (e *emitter) emitValue(v ir.Value) {
 			if i > 0 {
 				e.b.WriteString(", ")
 			}
-			fmt.Fprintf(e.b, "kora_v%d", arg)
+			if i < len(v.ArgHasPlace) && v.ArgHasPlace[i] {
+				placeExpr, _ := e.formatPlace(v.ArgPlaces[i])
+				fmt.Fprintf(e.b, "&%s", placeExpr)
+				continue
+			}
+			mode := ir.PassRead
+			if i < len(v.ArgModes) {
+				mode = v.ArgModes[i]
+			}
+			argType := e.tempTypes[arg]
+			if mode == ir.PassRead && e.isOwning(argType) {
+				e.b.WriteString(e.tempAddrExpr(arg))
+			} else if mode == ir.PassMut && (argType == nil || argType.Kind != types.Slice) {
+				e.b.WriteString(e.tempAddrExpr(arg))
+			} else {
+				e.b.WriteString(e.tempExpr(arg))
+			}
 		}
 		e.b.WriteByte(')')
 
@@ -709,8 +1479,9 @@ func (e *emitter) emitValue(v ir.Value) {
 }
 
 func (e *emitter) emitCast(v ir.Value) {
+	srcE := e.tempExpr(v.Left)
 	if v.SrcType.Equal(v.Type) {
-		fmt.Fprintf(e.b, "kora_v%d", v.Left)
+		e.b.WriteString(srcE)
 		return
 	}
 	src := v.SrcType
@@ -718,18 +1489,18 @@ func (e *emitter) emitCast(v ir.Value) {
 	switch {
 	case src.IsInt() && dst.IsInt():
 		if src.IsSignedInt() == dst.IsSignedInt() && dst.IntBitWidth() >= src.IntBitWidth() {
-			fmt.Fprintf(e.b, "(%s)(kora_v%d)", cType(dst), v.Left)
+			fmt.Fprintf(e.b, "(%s)(%s)", cType(dst), srcE)
 		} else if src.IsSignedInt() {
-			fmt.Fprintf(e.b, "kora_i64_to_%s((int64_t)(kora_v%d))", dst.Kind.String(), v.Left)
+			fmt.Fprintf(e.b, "kora_i64_to_%s((int64_t)(%s))", dst.Kind.String(), srcE)
 		} else {
-			fmt.Fprintf(e.b, "kora_u64_to_%s((uint64_t)(kora_v%d))", dst.Kind.String(), v.Left)
+			fmt.Fprintf(e.b, "kora_u64_to_%s((uint64_t)(%s))", dst.Kind.String(), srcE)
 		}
 	case src.IsFloat() && dst.IsInt():
-		fmt.Fprintf(e.b, "kora_f64_to_%s((double)(kora_v%d))", dst.Kind.String(), v.Left)
+		fmt.Fprintf(e.b, "kora_f64_to_%s((double)(%s))", dst.Kind.String(), srcE)
 	case src.IsInt() && dst.IsFloat():
-		fmt.Fprintf(e.b, "(%s)(kora_v%d)", cType(dst), v.Left)
+		fmt.Fprintf(e.b, "(%s)(%s)", cType(dst), srcE)
 	case src.IsFloat() && dst.IsFloat():
-		fmt.Fprintf(e.b, "(%s)(kora_v%d)", cType(dst), v.Left)
+		fmt.Fprintf(e.b, "(%s)(%s)", cType(dst), srcE)
 	default:
 		panic(fmt.Sprintf("c11: unsupported cast from %s to %s", src, dst))
 	}
@@ -746,21 +1517,23 @@ func (e *emitter) emitPrint(prefix string, args []ir.TempID) {
 	}
 	switch typ.Kind {
 	case types.I8, types.I16, types.I32:
-		fmt.Fprintf(e.b, "%si64((int64_t)kora_v%d)", prefix, arg)
+		fmt.Fprintf(e.b, "%si64((int64_t)%s)", prefix, e.tempExpr(arg))
 	case types.I64:
-		fmt.Fprintf(e.b, "%si64(kora_v%d)", prefix, arg)
+		fmt.Fprintf(e.b, "%si64(%s)", prefix, e.tempExpr(arg))
 	case types.U8, types.U16, types.U32:
-		fmt.Fprintf(e.b, "%su64((uint64_t)kora_v%d)", prefix, arg)
+		fmt.Fprintf(e.b, "%su64((uint64_t)%s)", prefix, e.tempExpr(arg))
 	case types.U64:
-		fmt.Fprintf(e.b, "%su64(kora_v%d)", prefix, arg)
+		fmt.Fprintf(e.b, "%su64(%s)", prefix, e.tempExpr(arg))
 	case types.F32:
-		fmt.Fprintf(e.b, "%sf32(kora_v%d)", prefix, arg)
+		fmt.Fprintf(e.b, "%sf32(%s)", prefix, e.tempExpr(arg))
 	case types.F64:
-		fmt.Fprintf(e.b, "%sf64(kora_v%d)", prefix, arg)
+		fmt.Fprintf(e.b, "%sf64(%s)", prefix, e.tempExpr(arg))
 	case types.Bool:
-		fmt.Fprintf(e.b, "%sbool(kora_v%d)", prefix, arg)
+		fmt.Fprintf(e.b, "%sbool(%s)", prefix, e.tempExpr(arg))
 	case types.Str:
-		fmt.Fprintf(e.b, "%sstr(kora_v%d)", prefix, arg)
+		fmt.Fprintf(e.b, "%sstr(%s)", prefix, e.tempExpr(arg))
+	case types.String:
+		fmt.Fprintf(e.b, "%sstr(kora_string_view(%s))", prefix, e.tempAddrExpr(arg))
 	default:
 		panic(fmt.Sprintf("c11: unsupported %s argument type %s", prefix, typ))
 	}
@@ -797,7 +1570,11 @@ func cType(t *types.Type) string {
 		return "bool"
 	case types.Str:
 		return "kora_str"
-	case types.Struct, types.Enum, types.Array, types.Slice:
+	case types.String:
+		return "kora_string"
+	case types.Arena:
+		return "kora_arena"
+	case types.Struct, types.Enum, types.Array, types.Slice, types.List:
 		return "kora_" + t.Key()
 	case types.Result:
 		okKey := t.Ok.Key()
@@ -824,6 +1601,10 @@ func cZero(t *types.Type) string {
 		return "false"
 	case types.Str:
 		return `{ "", 0 }`
+	case types.String, types.List:
+		return "{ NULL, 0, 0, NULL }"
+	case types.Arena:
+		return "{ NULL, 0, 0 }"
 	case types.Struct, types.Array, types.Slice, types.Enum, types.Result:
 		return "{0}"
 	default:

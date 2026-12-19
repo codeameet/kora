@@ -2,8 +2,9 @@
 #define KORA_RT_H
 
 /* =========================================================================
- * Kora v0.2 Freestanding Core Runtime (Pure Portable ISO C11)
+ * Kora v0.3 Freestanding Core Runtime (Pure Portable ISO C11)
  * Zero GCC/Clang extensions, zero signed overflow or conversion UB.
+ * Dynamic allocation (List, String, Arena) is gated behind KORA_USE_ALLOC.
  * ========================================================================= */
 
 #include <math.h>
@@ -618,6 +619,195 @@ static inline bool kora_str_eq(kora_str a, kora_str b) {
 }
 
 /* =========================================================================
+ * Dynamic Allocation Runtime (gated behind KORA_USE_ALLOC)
+ * ========================================================================= */
+#ifdef KORA_USE_ALLOC
+
+/* Allocator hooks: implemented by the hosted shim below, or by the embedder
+ * when compiling with -DKORA_FREESTANDING -DKORA_USE_ALLOC.
+ * Contract:
+ *   - kora_alloc(0) returns NULL.
+ *   - kora_realloc(NULL, n) behaves like kora_alloc(n).
+ *   - kora_free(NULL) is a safe no-op. */
+void *kora_alloc(size_t size);
+void *kora_realloc(void *ptr, size_t size);
+void kora_free(void *ptr);
+
+static inline size_t kora_checked_mul_size(size_t count, size_t elem_size) {
+    if (count != 0 && elem_size > SIZE_MAX / count) {
+        kora_trap("allocation size overflow");
+    }
+    return count * elem_size;
+}
+
+/* --- Arena --- */
+
+typedef struct {
+    uint8_t *data;
+    size_t used;
+    size_t cap;
+} kora_arena;
+
+static inline kora_arena kora_arena_new(int64_t cap_bytes) {
+    if (cap_bytes < 0) {
+        kora_trap("arena capacity cannot be negative");
+    }
+    if (cap_bytes == 0) {
+        return (kora_arena){ NULL, 0, 0 };
+    }
+    if ((uint64_t)cap_bytes > (uint64_t)SIZE_MAX) {
+        kora_trap("arena capacity overflow");
+    }
+    size_t cap = (size_t)cap_bytes;
+    uint8_t *data = (uint8_t *)kora_alloc(cap);
+    return (kora_arena){ data, 0, cap };
+}
+
+static inline void kora_arena_reset(kora_arena *a) {
+    a->used = 0;
+}
+
+static inline int64_t kora_arena_used(const kora_arena *a) {
+    return (int64_t)a->used;
+}
+
+static inline int64_t kora_arena_cap(const kora_arena *a) {
+    return (int64_t)a->cap;
+}
+
+static inline void kora_drop_Arena(kora_arena *a) {
+    if (a->data != NULL) {
+        kora_free(a->data);
+    }
+    a->data = NULL;
+    a->used = 0;
+    a->cap = 0;
+}
+
+static inline void *kora_arena_alloc_bytes(kora_arena *a, size_t size) {
+    if (size == 0) {
+        return NULL;
+    }
+    size_t align = _Alignof(max_align_t);
+    size_t rem = a->used % align;
+    size_t pad = (rem == 0) ? 0 : (align - rem);
+    if (pad > SIZE_MAX - a->used) {
+        kora_trap("arena out of memory");
+    }
+    size_t aligned = a->used + pad;
+    if (size > SIZE_MAX - aligned || aligned + size > a->cap) {
+        kora_trap("arena out of memory");
+    }
+    void *ptr = a->data + aligned;
+    a->used = aligned + size;
+    return ptr;
+}
+
+/* --- Owned Growable String --- */
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+    kora_arena *arena;
+} kora_string;
+
+static inline kora_string kora_string_new(kora_arena *arena) {
+    return (kora_string){ NULL, 0, 0, arena };
+}
+
+static inline void kora_string_reserve(kora_string *s, size_t needed) {
+    if (needed == SIZE_MAX) {
+        kora_trap("string capacity overflow");
+    }
+    size_t req = needed + 1; /* +1 for trailing '\0' */
+    if (req <= s->cap) {
+        return;
+    }
+    size_t new_cap = (s->cap == 0) ? 16 : s->cap;
+    while (new_cap < req) {
+        if (new_cap > SIZE_MAX / 2) {
+            new_cap = req;
+            break;
+        }
+        new_cap *= 2;
+    }
+    if (s->arena != NULL) {
+        char *new_data = (char *)kora_arena_alloc_bytes(s->arena, new_cap);
+        if (s->data != NULL && s->len > 0) {
+            memcpy(new_data, s->data, s->len);
+        }
+        s->data = new_data;
+        s->cap = new_cap;
+    } else {
+        s->data = (char *)kora_realloc(s->data, new_cap);
+        s->cap = new_cap;
+    }
+}
+
+static inline kora_string kora_string_from_str(kora_str view, kora_arena *arena) {
+    kora_string s = { NULL, 0, 0, arena };
+    if (view.len == 0) {
+        return s;
+    }
+    kora_string_reserve(&s, view.len);
+    memcpy(s.data, view.data, view.len);
+    s.data[view.len] = '\0';
+    s.len = view.len;
+    return s;
+}
+
+static inline void kora_string_push_str(kora_string *dst, kora_str part) {
+    if (part.len == 0) {
+        return;
+    }
+    if (dst->len > SIZE_MAX - part.len) {
+        kora_trap("string length overflow");
+    }
+    size_t new_len = dst->len + part.len;
+    kora_string_reserve(dst, new_len);
+    memcpy(dst->data + dst->len, part.data, part.len);
+    dst->len = new_len;
+    dst->data[new_len] = '\0';
+}
+
+static inline void kora_string_clear(kora_string *dst) {
+    dst->len = 0;
+    if (dst->data != NULL) {
+        dst->data[0] = '\0';
+    }
+}
+
+static inline kora_str kora_string_view(const kora_string *s) {
+    if (s->len == 0 || s->data == NULL) {
+        return (kora_str){ "", 0 };
+    }
+    return (kora_str){ s->data, s->len };
+}
+
+static inline bool kora_string_eq(kora_string a, kora_string b) {
+    if (a.len != b.len) {
+        return false;
+    }
+    if (a.len == 0) {
+        return true;
+    }
+    return memcmp(a.data, b.data, a.len) == 0;
+}
+
+static inline void kora_drop_String(kora_string *s) {
+    if (s->arena == NULL && s->data != NULL) {
+        kora_free(s->data);
+    }
+    s->data = NULL;
+    s->len = 0;
+    s->cap = 0;
+    s->arena = NULL;
+}
+
+#endif /* KORA_USE_ALLOC */
+
+/* =========================================================================
  * Hosted OS Shim (omitted when KORA_FREESTANDING is defined)
  * ========================================================================= */
 #ifndef KORA_FREESTANDING
@@ -636,6 +826,40 @@ void kora_write_bytes(const char *ptr, size_t len) {
         (void)fwrite(ptr, 1, len, stdout);
     }
 }
+
+#ifdef KORA_USE_ALLOC
+void *kora_alloc(size_t size) {
+    if (size == 0) {
+        return NULL;
+    }
+    void *p = malloc(size);
+    if (p == NULL) {
+        kora_trap("out of memory");
+    }
+    return p;
+}
+
+void *kora_realloc(void *ptr, size_t size) {
+    if (ptr == NULL) {
+        return kora_alloc(size);
+    }
+    if (size == 0) {
+        free(ptr);
+        return NULL;
+    }
+    void *p = realloc(ptr, size);
+    if (p == NULL) {
+        kora_trap("out of memory");
+    }
+    return p;
+}
+
+void kora_free(void *ptr) {
+    if (ptr != NULL) {
+        free(ptr);
+    }
+}
+#endif /* KORA_USE_ALLOC */
 
 static inline void kora_print_i64(int64_t x) {
     char buf[64];

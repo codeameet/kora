@@ -10,8 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"kora/internal/checker"
 	"kora/internal/diag"
 	"kora/internal/ir"
+	"kora/internal/parser"
 	"kora/internal/types"
 )
 
@@ -1166,4 +1168,613 @@ func TestCodegenV02BoundsTraps(t *testing.T) {
 		},
 	}
 	zigCompileAndExpectExit(t, "slice_trap", Emit(sliceMod, "slice.kora"), 1, "slice bounds out of range")
+}
+
+func compileKoraToC(t *testing.T, name, src string) (*ir.Module, string) {
+	t.Helper()
+	var diags diag.Bag
+	prog := parser.Parse(name, src, &diags)
+	info := checker.Check(prog, &diags)
+	if diags.HasErrors() {
+		t.Fatalf("Kora frontend failed for %s:\n%s", name, diags.FormatHuman(src))
+	}
+	mod := ir.Lower(prog, info)
+	return mod, Emit(mod, name)
+}
+
+func TestV03V02ProgramHasNoUseAlloc(t *testing.T) {
+	p := filepath.Join("..", "..", "..", "testdata", "v02_freestanding.kora")
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read %s: %v", p, err)
+	}
+	mod, cSrc := compileKoraToC(t, p, string(data))
+	if mod.UsesAlloc {
+		t.Fatalf("expected v02_freestanding.kora to have UsesAlloc == false")
+	}
+	if strings.Contains(cSrc, "#define KORA_USE_ALLOC") {
+		t.Fatalf("v02_freestanding.kora must not emit #define KORA_USE_ALLOC")
+	}
+	// Verify freestanding link succeeds with ZERO allocator hooks (only kora_trap + kora_write_bytes).
+	mainIdx := strings.LastIndex(cSrc, "int main(void) {")
+	if mainIdx < 0 {
+		t.Fatalf("could not locate generated int main(void)")
+	}
+	fsHarness := `#define KORA_FREESTANDING 1
+#include <stdlib.h>
+` + cSrc[:mainIdx] + `
+_Noreturn void kora_trap(const char *msg) { (void)msg; exit(1); }
+void kora_write_bytes(const char *ptr, size_t len) { (void)ptr; (void)len; }
+int main(void) {
+    kora_fn_main();
+    return 0;
+}
+`
+	zigCompileAndRun(t, "v02_fs_no_alloc", map[string]string{"out.c": fsHarness})
+}
+
+func TestV03ArenaOOMAndSizeOverflowTraps(t *testing.T) {
+	harness := `#define KORA_FREESTANDING 1
+#define KORA_USE_ALLOC 1
+#include "kora_rt.h"
+#include <assert.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static jmp_buf trap_env;
+static const char *last_msg = NULL;
+static size_t g_alloc_count = 0;
+static size_t g_free_count = 0;
+
+_Noreturn void kora_trap(const char *msg) {
+    last_msg = msg;
+    longjmp(trap_env, 1);
+}
+
+void kora_write_bytes(const char *ptr, size_t len) {
+    (void)ptr;
+    (void)len;
+}
+
+void *kora_alloc(size_t size) {
+    if (size == 0) {
+        return NULL;
+    }
+    void *p = malloc(size);
+    assert(p != NULL);
+    g_alloc_count++;
+    return p;
+}
+
+void *kora_realloc(void *ptr, size_t size) {
+    if (ptr == NULL) {
+        return kora_alloc(size);
+    }
+    if (size == 0) {
+        kora_free(ptr);
+        return NULL;
+    }
+    void *p = realloc(ptr, size);
+    assert(p != NULL);
+    return p;
+}
+
+void kora_free(void *ptr) {
+    if (ptr != NULL) {
+        g_free_count++;
+        free(ptr);
+    }
+}
+
+#define EXPECT_TRAP(label, stmt, want) do { \
+    last_msg = NULL; \
+    if (setjmp(trap_env) == 0) { \
+        stmt; \
+        fprintf(stderr, "EXPECTED TRAP FAILED: %s\n", label); \
+        return 1; \
+    } \
+    assert(last_msg != NULL && strstr(last_msg, want) != NULL); \
+} while (0)
+
+int main(void) {
+    /* Negative arena capacity traps. */
+    EXPECT_TRAP("arena neg cap", {
+        kora_arena a = kora_arena_new(-1);
+        (void)a;
+    }, "negative");
+
+    /* Zero-capacity arena: zero alloc, OOM on any non-zero bump, safe drop. */
+    kora_arena empty_arena = kora_arena_new(0);
+    assert(g_alloc_count == 0);
+    assert(kora_arena_used(&empty_arena) == 0);
+    assert(kora_arena_cap(&empty_arena) == 0);
+    EXPECT_TRAP("empty arena bump", {
+        void *p = kora_arena_alloc_bytes(&empty_arena, 1);
+        (void)p;
+    }, "arena out of memory");
+    kora_drop_Arena(&empty_arena);
+    kora_drop_Arena(&empty_arena); /* double drop is safe no-op */
+    assert(g_alloc_count == 0 && g_free_count == 0);
+
+    /* Non-empty arena alignment and OOM trap. */
+    kora_arena a = kora_arena_new(64);
+    assert(kora_arena_cap(&a) == 64);
+    void *p1 = kora_arena_alloc_bytes(&a, 1);
+    assert(p1 != NULL);
+    assert(kora_arena_used(&a) == 1);
+    void *p2 = kora_arena_alloc_bytes(&a, 1);
+    assert(p2 != NULL);
+    assert(((uintptr_t)p2 % _Alignof(max_align_t)) == 0);
+    assert(kora_arena_alloc_bytes(&a, 0) == NULL);
+    EXPECT_TRAP("arena OOM", {
+        void *p3 = kora_arena_alloc_bytes(&a, 64);
+        (void)p3;
+    }, "arena out of memory");
+    kora_arena_reset(&a);
+    assert(kora_arena_used(&a) == 0);
+    kora_drop_Arena(&a);
+    kora_drop_Arena(&a);
+
+    /* Checked size multiply overflow. */
+    assert(kora_checked_mul_size(0, SIZE_MAX) == 0);
+    assert(kora_checked_mul_size(SIZE_MAX, 0) == 0);
+    assert(kora_checked_mul_size(4, 8) == 32);
+    EXPECT_TRAP("size mul overflow", {
+        volatile size_t x = kora_checked_mul_size(SIZE_MAX / 2 + 1, 2);
+        (void)x;
+    }, "overflow");
+
+    /* kora_string safety: clear on NULL, zero-alloc empty, embedded NUL, overflow, double-drop. */
+    size_t before_alloc = g_alloc_count;
+    kora_string s_empty = kora_string_new(NULL);
+    kora_string_clear(&s_empty);
+    assert(s_empty.data == NULL && s_empty.len == 0);
+    kora_string s_empty2 = kora_string_from_str((kora_str){ "", 0 }, NULL);
+    assert(s_empty2.data == NULL && s_empty2.len == 0);
+    assert(g_alloc_count == before_alloc);
+    kora_string_push_str(&s_empty, (kora_str){ "", 0 });
+    assert(g_alloc_count == before_alloc);
+    assert(kora_string_eq(s_empty, s_empty2));
+    kora_str v = kora_string_view(&s_empty);
+    assert(v.data != NULL && v.len == 0);
+
+    kora_string s1 = kora_string_from_str((kora_str){ "a\000b", 3 }, NULL);
+    kora_string s2 = kora_string_from_str((kora_str){ "a\000c", 3 }, NULL);
+    kora_string s3 = kora_string_from_str((kora_str){ "a\000b", 3 }, NULL);
+    assert(s1.len == 3 && s1.data[3] == '\0');
+    assert(!kora_string_eq(s1, s2));
+    assert(kora_string_eq(s1, s3));
+    kora_string_clear(&s1);
+    assert(s1.len == 0 && s1.data[0] == '\0');
+    EXPECT_TRAP("string reserve SIZE_MAX", {
+        kora_string_reserve(&s1, SIZE_MAX);
+    }, "overflow");
+    kora_drop_String(&s1);
+    kora_drop_String(&s1);
+    kora_drop_String(&s2);
+    kora_drop_String(&s3);
+    kora_drop_String(&s_empty);
+    kora_drop_String(&s_empty2);
+
+    assert(g_alloc_count == g_free_count);
+    puts("ok");
+    return 0;
+}
+`
+	stdout, _ := zigCompileAndRun(t, "v03_oom_traps", map[string]string{
+		"kora_rt.h": RuntimeHeader,
+		"test.c":    harness,
+	})
+	if strings.TrimSpace(stdout) != "ok" {
+		t.Fatalf("unexpected output: %q", stdout)
+	}
+}
+
+func TestV03LeakFreeFreestandingHarness(t *testing.T) {
+	koraSrc := `struct Node {
+    label: String
+    kids: List<Node>
+}
+
+enum Msg {
+    Empty
+    Text(String)
+}
+
+fn read_str_len(s: String) -> int {
+    return s.len
+}
+
+fn append_bang(mut s: String) {
+    push_str(s, "!")
+}
+
+fn take_and_transform(take s: String) -> String {
+    let mut out = s
+    push_str(out, "_tx")
+    return out
+}
+
+fn make_from_ref(s: String) -> String {
+    let mut out = to_string("ref:")
+    push_str(out, s)
+    return out
+}
+
+fn consume_str(take s: String) -> int {
+    return s.len
+}
+
+fn make_node(label: str) -> Node {
+    let kids = List<Node>()
+    return Node { label: to_string(label), kids: kids }
+}
+
+fn add_child(mut parent: Node, take child: Node) {
+    push(parent.kids, child)
+}
+
+fn count_nodes(n: Node) -> int {
+    let mut total = 1
+    let mut i = 0
+    while i < n.kids.len {
+        total = total + count_nodes(n.kids[i])
+        i = i + 1
+    }
+    return total
+}
+
+fn may_fail(flag: bool) -> Result<String, str> {
+    let mut tmp = to_string("temp_ok")
+    if flag {
+        return Err("boom")
+    }
+    push_str(tmp, "!")
+    return Ok(tmp)
+}
+
+fn caller_try(flag: bool) -> Result<String, str> {
+    let mut guard = to_string("guard")
+    let val = may_fail(flag)?
+    push_str(guard, ":")
+    push_str(guard, val)
+    return Ok(guard)
+}
+
+fn fail_list(flag: bool) -> Result<List<String>, str> {
+    let mut xs = List<String>()
+    push(xs, to_string("one"))
+    push(xs, to_string("two"))
+    if flag {
+        return Err("list_err")
+    }
+    return Ok(xs)
+}
+
+fn caller_try_list(flag: bool) -> Result<int, str> {
+    let kept = to_string("kept")
+    let xs = fail_list(flag)?
+    let n = xs.len + kept.len
+    return Ok(n)
+}
+
+fn test_list_and_slices() -> int {
+    let mut empty = List<String>()
+    let es: []String = empty[..]
+    let mut acc = es.len
+
+    let mut xs = List<String>()
+    push(xs, to_string("a"))
+    push(xs, to_string("b"))
+    push(xs, to_string("c"))
+    push(xs, to_string("d"))
+    push_str(xs[1], "!")
+    xs[0] = to_string("replaced")
+    let sub: []String = xs[1..3]
+    acc = acc + sub.len
+
+    let popped = pop(xs)
+    match popped {
+        Ok(s) => {
+            acc = acc + s.len
+        }
+        Err(_e) => {
+            acc = acc + 100
+        }
+    }
+
+    // Discarded owning pop temporary
+    pop(xs)
+
+    clear(xs)
+    let after_clear = pop(xs)
+    match after_clear {
+        Ok(_s) => {
+            acc = acc + 1000
+        }
+        Err(_e) => {
+            acc = acc + 1
+        }
+    }
+    return acc
+}
+
+fn test_nested_lists() -> int {
+    let mut grid = List<List<int>>()
+    let mut i = 0
+    while i < 3 {
+        let mut row = List<int>()
+        push(row, i)
+        push(row, i + 10)
+        push(grid, row)
+        i = i + 1
+    }
+    push(grid[1], 99)
+    let mut sum = 0
+    let mut r = 0
+    while r < grid.len {
+        let mut c = 0
+        while c < grid[r].len {
+            sum = sum + grid[r][c]
+            c = c + 1
+        }
+        r = r + 1
+    }
+    clear(grid)
+    return sum
+}
+
+fn test_loops_and_exits() -> int {
+    let mut total = 0
+    let mut i = 0
+    while i < 10 {
+        let mut s = to_string("iter")
+        push_str(s, "_item")
+        i = i + 1
+        if i == 2 {
+            continue
+        }
+        if i == 5 {
+            total = total + s.len
+            break
+        }
+        total = total + read_str_len(s)
+    }
+    return total
+}
+
+fn test_conditional_move(flag: bool) -> int {
+    let s = to_string("cond_val")
+    if flag {
+        return consume_str(s)
+    }
+    return read_str_len(s)
+}
+
+fn test_arenas() -> int {
+    let mut outer_list = List<String>()
+    push(outer_list, to_string("outer"))
+    let outer_extra = to_string("outer_2")
+    let mut outer_str = to_string("heap")
+    let mut outer_ints = List<int>()
+    push(outer_ints, 1)
+
+    let mut a = Arena(4096)
+    let mut b = Arena(2048)
+    let mut res = 0
+
+    arena a {
+        let mut al = List<String>()
+        push(al, to_string("in_a_1"))
+        push(al, to_string("in_a_2"))
+        // Mutating outer heap containers inside arena block must still use heap!
+        push(outer_list, outer_extra)
+        push(outer_ints, 2)
+        push(outer_ints, 3)
+        push(outer_ints, 4)
+        push(outer_ints, 5)
+        push_str(outer_str, "_ext_growing_past_initial_cap")
+        arena b {
+            let mut bs = to_string("in_b")
+            push_str(bs, "_more")
+            res = res + bs.len
+        }
+        res = res + al.len
+    }
+    let used_after = arena_used(a)
+    let cap_a = arena_cap(a)
+    arena_reset(a)
+    if used_after == 0 and cap_a == 4096 {
+        res = res + outer_list.len + outer_str.len + outer_ints.len
+    }
+    return res
+}
+
+fn test_enum_move(flag: bool) -> int {
+    let m = if_msg(flag)
+    return match m {
+        Msg.Empty => 0
+        Msg.Text(s) => s.len
+    }
+}
+
+fn if_msg(flag: bool) -> Msg {
+    if flag {
+        return Msg.Text(to_string("hello_enum"))
+    }
+    return Msg.Empty
+}
+
+fn main() {
+    // String ops, empty zero-alloc, embedded NUL, overwrite safety, pass modes.
+    let mut s = String()
+    let e = to_string("")
+    clear_str(s)
+    if s != e {
+        return
+    }
+    let mut n = to_string("a\0b")
+    push_str(n, "c")
+    let _nl = n.len
+
+    let mut w = to_string("start")
+    append_bang(w)
+    w = take_and_transform(w)
+    w = make_from_ref(w)
+
+    // Discarded owning temporary
+    to_string("discard_me")
+
+    // Recursive struct Node
+    let mut root = make_node("root")
+    let mut c1 = make_node("child1")
+    add_child(c1, make_node("grandchild"))
+    add_child(root, c1)
+    add_child(root, make_node("child2"))
+    let _nodes = count_nodes(root)
+
+    // List, nested lists, loops, conditional moves, arenas, enums, ?
+    let _a = test_list_and_slices()
+    let _b = test_nested_lists()
+    let _c = test_loops_and_exits()
+    let _d = test_conditional_move(true) + test_conditional_move(false)
+    let _f = test_arenas()
+    let _g = test_enum_move(true) + test_enum_move(false)
+
+    let _r1 = caller_try(true)
+    let _r2 = caller_try(false)
+    let _r3 = caller_try_list(true)
+    let _r4 = caller_try_list(false)
+}
+`
+	mod, cSrc := compileKoraToC(t, "v03_leak_check.kora", koraSrc)
+	if !mod.UsesAlloc {
+		t.Fatalf("expected UsesAlloc == true")
+	}
+	if !strings.Contains(cSrc, "#define KORA_USE_ALLOC 1") {
+		t.Fatalf("expected #define KORA_USE_ALLOC 1 in emitted C")
+	}
+	// Strip generated `int main(void) { ... }` so our freestanding tracking harness owns main().
+	mainIdx := strings.LastIndex(cSrc, "int main(void) {")
+	if mainIdx < 0 {
+		t.Fatalf("could not locate generated int main(void)")
+	}
+	cBody := cSrc[:mainIdx]
+
+	harness := `#define KORA_FREESTANDING 1
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct {
+    void *ptr;
+    size_t size;
+} track_entry;
+
+#define MAX_TRACK 4096
+static track_entry g_live[MAX_TRACK];
+static size_t g_live_count = 0;
+static size_t g_live_bytes = 0;
+static size_t g_alloc_count = 0;
+static size_t g_free_count = 0;
+
+static int track_find(void *ptr) {
+    for (size_t i = 0; i < g_live_count; i++) {
+        if (g_live[i].ptr == ptr) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+_Noreturn void kora_trap(const char *msg) {
+    fprintf(stderr, "kora trap: %s\n", msg);
+    exit(2);
+}
+
+void kora_write_bytes(const char *ptr, size_t len) {
+    (void)ptr;
+    (void)len;
+}
+
+void *kora_alloc(size_t size) {
+    if (size == 0) {
+        return NULL;
+    }
+    void *p = malloc(size);
+    assert(p != NULL);
+    assert(g_live_count < MAX_TRACK);
+    g_live[g_live_count].ptr = p;
+    g_live[g_live_count].size = size;
+    g_live_count++;
+    g_live_bytes += size;
+    g_alloc_count++;
+    return p;
+}
+
+void *kora_realloc(void *ptr, size_t size) {
+    if (ptr == NULL) {
+        return kora_alloc(size);
+    }
+    int idx = track_find(ptr);
+    if (idx < 0) {
+        fprintf(stderr, "INVALID REALLOC: pointer %p not live\n", ptr);
+        exit(3);
+    }
+    if (size == 0) {
+        size_t old_size = g_live[idx].size;
+        g_live[idx] = g_live[g_live_count - 1];
+        g_live_count--;
+        g_live_bytes -= old_size;
+        g_free_count++;
+        free(ptr);
+        return NULL;
+    }
+    size_t old_size = g_live[idx].size;
+    void *p = realloc(ptr, size);
+    assert(p != NULL);
+    g_live[idx].ptr = p;
+    g_live[idx].size = size;
+    g_live_bytes = g_live_bytes - old_size + size;
+    return p;
+}
+
+void kora_free(void *ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+    int idx = track_find(ptr);
+    if (idx < 0) {
+        fprintf(stderr, "DOUBLE FREE OR INVALID FREE: pointer %p\n", ptr);
+        exit(4);
+    }
+    size_t old_size = g_live[idx].size;
+    g_live[idx] = g_live[g_live_count - 1];
+    g_live_count--;
+    g_live_bytes -= old_size;
+    g_free_count++;
+    free(ptr);
+}
+
+` + cBody + `
+int main(void) {
+    kora_fn_main();
+    if (g_alloc_count == 0) {
+        fprintf(stderr, "expected dynamic allocations to occur\n");
+        return 5;
+    }
+    if (g_alloc_count != g_free_count || g_live_bytes != 0 || g_live_count != 0) {
+        fprintf(stderr, "MEMORY LEAK: alloc=%zu free=%zu live_count=%zu live_bytes=%zu\n",
+                g_alloc_count, g_free_count, g_live_count, g_live_bytes);
+        return 6;
+    }
+    puts("leak-free");
+    return 0;
+}
+`
+	stdout, _ := zigCompileAndRun(t, "v03_leak_free", map[string]string{"out.c": harness})
+	if strings.TrimSpace(stdout) != "leak-free" {
+		t.Fatalf("unexpected output: %q", stdout)
+	}
 }
