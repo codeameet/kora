@@ -1923,3 +1923,112 @@ fn main() {
 
 	assertNoZeroTemp(t, "main", mainFn.Body)
 }
+
+func TestLowerSlicePromoteBackingEdgeCases(t *testing.T) {
+	src := `
+struct Holder {
+	xs: List<int>,
+}
+struct ArrHolder {
+	arr: [String; 2],
+}
+fn make_list() -> List<int> {
+	let mut xs = List<int>()
+	push(xs, 1)
+	push(xs, 2)
+	push(xs, 3)
+	return xs
+}
+fn make_holder() -> Holder {
+	return Holder { xs: make_list() }
+}
+fn test_nested_slice() {
+	let s: []int = make_list()[0..2][0..1]
+	println(s.len)
+}
+fn test_owning_array() {
+	let s: []String = [to_string("a"), to_string("b")]
+	println(s.len)
+}
+fn test_rvalue_field_projection() {
+	let s: []int = make_holder().xs
+	println(s.len)
+}
+fn test_rvalue_index_projection() {
+	let s: []int = [make_list()][0]
+	println(s.len)
+}
+fn test_owning_arr_len_uses_place() {
+	let h = ArrHolder { arr: [to_string("x"), to_string("y")] }
+	println(h.arr.len)
+}
+fn main() {}
+`
+	mod := lowerSource(t, src)
+
+	assertDroppedAfterPrintln := func(fnName string, matchBacking func(as *ir.AssignStmt) bool) {
+		t.Helper()
+		fn := findFunc(t, mod, fnName)
+		assertNoZeroTemp(t, fnName, fn.Body)
+		var backingID ir.TempID
+		var printlnIdx = -1
+		var dropIdx = -1
+		for i, stmt := range fn.Body.Stmts {
+			switch s := stmt.(type) {
+			case *ir.AssignStmt:
+				if backingID == 0 && matchBacking(s) {
+					backingID = s.Target
+				}
+			case *ir.CallStmt:
+				if s.Value.Op == ir.OpPrintln {
+					printlnIdx = i
+				}
+			case *ir.DropStmt:
+				if backingID != 0 && s.Target == backingID {
+					dropIdx = i
+				}
+			}
+		}
+		if backingID == 0 {
+			t.Fatalf("%s: did not find expected backing temp", fnName)
+		}
+		if printlnIdx < 0 || dropIdx <= printlnIdx {
+			t.Fatalf("%s: expected backing temp (%d) to be dropped AFTER println (println=%d, drop=%d)",
+				fnName, backingID, printlnIdx, dropIdx)
+		}
+	}
+
+	assertDroppedAfterPrintln("test_nested_slice", func(as *ir.AssignStmt) bool {
+		return as.Value.Op == ir.OpCall && as.Value.Callee == "make_list"
+	})
+	assertDroppedAfterPrintln("test_owning_array", func(as *ir.AssignStmt) bool {
+		return as.Value.Op == ir.OpArrayLit
+	})
+	assertDroppedAfterPrintln("test_rvalue_field_projection", func(as *ir.AssignStmt) bool {
+		return as.Value.Op == ir.OpCall && as.Value.Callee == "make_holder"
+	})
+	assertDroppedAfterPrintln("test_rvalue_index_projection", func(as *ir.AssignStmt) bool {
+		return as.Value.Op == ir.OpArrayLit
+	})
+
+	// Ensure test_rvalue_field_projection borrows directly from holder.xs without a shallow OpFieldGet copy.
+	fieldFn := findFunc(t, mod, "test_rvalue_field_projection")
+	for _, as := range collectAssigns(fieldFn.Body) {
+		if as.Value.Op == ir.OpFieldGet {
+			t.Fatalf("test_rvalue_field_projection: unexpected OpFieldGet shallow copy of owning field: %+v", as.Value)
+		}
+	}
+
+	// Ensure test_owning_arr_len_uses_place uses HasPlace=true on OpLen (no shallow copy of [String; 2]).
+	lenFn := findFunc(t, mod, "test_owning_arr_len_uses_place")
+	assertNoZeroTemp(t, "test_owning_arr_len_uses_place", lenFn.Body)
+	var sawPlaceLen bool
+	for _, as := range collectAssigns(lenFn.Body) {
+		if as.Value.Op == ir.OpLen && as.Value.HasPlace {
+			sawPlaceLen = true
+		}
+	}
+	if !sawPlaceLen {
+		t.Fatalf("test_owning_arr_len_uses_place: expected OpLen with HasPlace=true for h.arr.len")
+	}
+}

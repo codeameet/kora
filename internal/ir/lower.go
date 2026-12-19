@@ -875,7 +875,7 @@ func (l *lowerer) lowerMaybeCoercedExpr(out *Block, expr ast.Expr, targetType *t
 				sliceType = types.NewSlice(srcType.Elem)
 			}
 		}
-		return l.lowerSliceFromArrayExpr(out, expr, sliceType, nil, nil, expr.NodeSpan())
+		return l.lowerSliceFromArrayExpr(out, expr, sliceType, nil, nil, expr.NodeSpan(), promoteBacking)
 	}
 	if promoteBacking {
 		if se, ok := expr.(*ast.SliceExpr); ok {
@@ -885,8 +885,8 @@ func (l *lowerer) lowerMaybeCoercedExpr(out *Block, expr ast.Expr, targetType *t
 	return l.lowerExpr(out, expr)
 }
 
-func (l *lowerer) lowerSliceFromArrayExpr(out *Block, arrExpr ast.Expr, sliceType *types.Type, startExpr, endExpr ast.Expr, span diag.Span) TempID {
-	place := l.lowerArrayPlace(out, arrExpr)
+func (l *lowerer) lowerSliceFromArrayExpr(out *Block, arrExpr ast.Expr, sliceType *types.Type, startExpr, endExpr ast.Expr, span diag.Span, promoteBacking bool) TempID {
+	place := l.lowerMaterializedPlace(out, arrExpr, promoteBacking)
 	val := Value{
 		Op:       OpSliceFromArr,
 		Type:     sliceType,
@@ -912,16 +912,7 @@ func (l *lowerer) lowerSliceFromArrayExpr(out *Block, arrExpr ast.Expr, sliceTyp
 }
 
 func (l *lowerer) lowerSliceFromListExpr(out *Block, listExpr ast.Expr, sliceType *types.Type, startExpr, endExpr ast.Expr, span diag.Span, promoteBacking bool) TempID {
-	var place Place
-	if p, ok := l.tryLowerPlace(out, listExpr); ok {
-		place = p
-	} else {
-		tmpT := l.lowerExpr(out, listExpr)
-		if promoteBacking {
-			l.promoteStmtTempToScope(tmpT)
-		}
-		place = Place{Root: tmpT}
-	}
+	place := l.lowerMaterializedPlace(out, listExpr, promoteBacking)
 	val := Value{
 		Op:       OpSliceFromList,
 		Type:     sliceType,
@@ -967,15 +958,49 @@ func (l *lowerer) lowerStringView(out *Block, expr ast.Expr) TempID {
 	return t
 }
 
-func (l *lowerer) lowerArrayPlace(out *Block, expr ast.Expr) Place {
+// lowerMaterializedPlace lowers an expression to a Place, materializing any
+// non-addressable rvalue root (such as make_holder() in make_holder().xs or
+// [make_list()] in [make_list()][0]) into a temporary without shallow-copying
+// owning fields/elements. When promoteBacking is true, an owning materialized
+// root temporary is promoted from statement temps to the enclosing scope so
+// borrowed slices remain valid until scope exit.
+func (l *lowerer) lowerMaterializedPlace(out *Block, expr ast.Expr, promoteBacking bool) Place {
 	if _, isRvalue := l.info.RvalueSliceTemps[expr]; isRvalue {
 		tmpT := l.lowerExpr(out, expr)
+		if promoteBacking && l.isOwning(l.tempTypes[tmpT]) {
+			l.promoteStmtTempToScope(tmpT)
+		}
 		return Place{Root: tmpT}
 	}
 	if p, ok := l.tryLowerPlace(out, expr); ok {
 		return p
 	}
+	switch e := expr.(type) {
+	case *ast.FieldExpr:
+		if _, isEnum := l.isEnumRef(e.Object); !isEnum {
+			objType := l.info.ExprTypes[e.Object]
+			if objType != nil && objType.Kind == types.Struct {
+				base := l.lowerMaterializedPlace(out, e.Object, promoteBacking)
+				base.Steps = append(base.Steps, PlaceStep{
+					Kind:  StepField,
+					Field: e.Field,
+				})
+				return base
+			}
+		}
+	case *ast.IndexExpr:
+		base := l.lowerMaterializedPlace(out, e.Object, promoteBacking)
+		idxT := l.lowerExpr(out, e.Index)
+		base.Steps = append(base.Steps, PlaceStep{
+			Kind:  StepIndex,
+			Index: idxT,
+		})
+		return base
+	}
 	tmpT := l.lowerExpr(out, expr)
+	if promoteBacking && l.isOwning(l.tempTypes[tmpT]) {
+		l.promoteStmtTempToScope(tmpT)
+	}
 	return Place{Root: tmpT}
 }
 
@@ -1252,7 +1277,7 @@ func (l *lowerer) lowerExpr(out *Block, expr ast.Expr) TempID {
 				Op:   OpLen,
 				Type: types.TypeI64,
 			}
-			if (objType.Kind == types.List || objType.Kind == types.String) {
+			if objType.Kind == types.List || objType.Kind == types.String || objType.Kind == types.Array {
 				if p, ok := l.tryLowerPlace(out, e.Object); ok {
 					val.HasPlace = true
 					val.SrcPlace = p
@@ -1481,12 +1506,21 @@ func (l *lowerer) lowerIntLit(out *Block, e *ast.IntLit, typ *types.Type) TempID
 func (l *lowerer) lowerSliceExpr(out *Block, e *ast.SliceExpr, sliceType *types.Type, promoteBacking bool) TempID {
 	objType := l.info.ExprTypes[e.Object]
 	if objType != nil && objType.Kind == types.Array {
-		return l.lowerSliceFromArrayExpr(out, e.Object, sliceType, e.Start, e.End, e.Span)
+		return l.lowerSliceFromArrayExpr(out, e.Object, sliceType, e.Start, e.End, e.Span, promoteBacking)
 	}
 	if objType != nil && objType.Kind == types.List {
 		return l.lowerSliceFromListExpr(out, e.Object, sliceType, e.Start, e.End, e.Span, promoteBacking)
 	}
-	sliceT := l.lowerExpr(out, e.Object)
+	var sliceT TempID
+	if promoteBacking {
+		if inner, ok := e.Object.(*ast.SliceExpr); ok {
+			sliceT = l.lowerSliceExpr(out, inner, objType, true)
+		} else {
+			sliceT = l.lowerMaybeCoercedExpr(out, e.Object, objType, true)
+		}
+	} else {
+		sliceT = l.lowerExpr(out, e.Object)
+	}
 	val := Value{
 		Op:   OpSliceFromSlice,
 		Type: sliceType,
