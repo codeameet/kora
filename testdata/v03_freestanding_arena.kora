@@ -1,0 +1,13 @@
+fn main() {
+    let mut pool = Arena(1024)
+    let mut total: int = 0
+    arena pool {
+        let mut xs = List<int>()
+        push(xs, 10)
+        push(xs, 20)
+        let mut s = to_string("kora")
+        push_str(s, "-rt")
+        total = xs[0] + xs[1] + s.len
+    }
+    let _out = total
+}

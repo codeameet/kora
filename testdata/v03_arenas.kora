@@ -1,0 +1,73 @@
+fn main() {
+    // Arena(0) valid empty buffer
+    let mut empty_pool = Arena(0)
+    println(arena_cap(empty_pool))
+    println(arena_used(empty_pool))
+
+    // Arena(4096) with explicit arena_reset
+    let mut pool = Arena(4096)
+    println(arena_cap(pool))
+    println(arena_used(pool))
+
+    // Outer heap containers mutated inside arena blocks must survive reset!
+    let mut outer_list = List<int>()
+    push(outer_list, 10)
+    let mut outer_str = to_string("start")
+
+    // O(1) 1000-tick loop confirming arena_used == 0 after every tick
+    let mut zero_ticks = 0
+    for i in 0..1000 {
+        arena pool {
+            let mut scratch = List<int>()
+            push(scratch, i)
+            push(scratch, i + 1)
+            let mut tmp = to_string("tick")
+            push_str(tmp, "-ok")
+            if i == 0 {
+                push(outer_list, 20)
+                push_str(outer_str, "-mid")
+            }
+        }
+        if arena_used(pool) == 0 {
+            zero_ticks = zero_ticks + 1
+        }
+    }
+    println(zero_ticks)
+    println(arena_used(pool))
+
+    // Nested arena a { arena b { ... } }
+    let mut pool_b = Arena(1024)
+    let mut nested_ok = false
+    arena pool {
+        let mut outer_tmp = List<int>()
+        push(outer_tmp, 1)
+        let after_outer_tmp = arena_used(pool)
+        arena pool_b {
+            let mut inner_tmp = List<int>()
+            push(inner_tmp, 2)
+            push(inner_tmp, 3)
+            if arena_used(pool_b) > 0 {
+                nested_ok = true
+            }
+        }
+        if arena_used(pool_b) != 0 {
+            nested_ok = false
+        }
+        if arena_used(pool) != after_outer_tmp {
+            nested_ok = false
+        }
+    }
+    println(nested_ok)
+    println(arena_used(pool))
+    println(arena_used(pool_b))
+
+    // Explicit arena_reset
+    arena_reset(pool)
+    println(arena_used(pool))
+
+    // Outer heap values intact after all arena exits & resets
+    println(outer_list.len)
+    println(outer_list[0])
+    println(outer_list[1])
+    println(outer_str)
+}

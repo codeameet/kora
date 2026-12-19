@@ -1,0 +1,70 @@
+fn decorate(take s: String) -> String {
+    let mut out = s
+    push_str(out, "!")
+    return out
+}
+
+fn consume(take s: String) -> int {
+    return s.len
+}
+
+fn maybe_fail(flag: bool) -> Result<String, str> {
+    let mut s = to_string("live")
+    push_str(s, "-local")
+    if flag {
+        return Err("boom")
+    }
+    return Ok(s)
+}
+
+fn propagate(flag: bool) -> Result<int, str> {
+    let mut kept = to_string("outer")
+    push_str(kept, "-kept")
+    let val = maybe_fail(flag)?
+    let combined = val.len + kept.len
+    return Ok(combined)
+}
+
+fn main() {
+    // Use/re-init after move
+    let mut a = to_string("first")
+    let n1 = consume(a)
+    println(n1)
+    a = to_string("reborn")
+    println(a)
+
+    // Overwrite self via take transform: s = decorate(s)
+    a = decorate(a)
+    println(a)
+
+    // Conditional move across if
+    let mut b = to_string("cond")
+    let move_it = true
+    if move_it {
+        println(consume(b))
+    }
+    b = to_string("after-if")
+    println(b)
+
+    // Conditional move across match + owning match on Result<String, str>
+    let r_ok = propagate(false)
+    match r_ok {
+        Ok(n) => println(n)
+        Err(e) => println(e)
+    }
+    let r_err = propagate(true)
+    match r_err {
+        Ok(n) => println(n)
+        Err(e) => println(e)
+    }
+
+    let own_res = maybe_fail(false)
+    match own_res {
+        Ok(s) => {
+            println(s)
+        }
+        Err(e) => {
+            println(e)
+        }
+    }
+}

@@ -1,0 +1,44 @@
+fn str_non_empty(s: str) -> bool {
+    return s != ""
+}
+
+fn str_is_eq(a: str, b: str) -> bool {
+    return a == b
+}
+
+fn main() {
+    // Empty String() and to_string("")
+    let mut empty1 = String()
+    let empty2 = to_string("")
+    println(empty1.len)
+    println(empty2.len)
+    println(empty1 == empty2)
+
+    // to_string, push_str, clear_str, println(String)
+    let mut s = to_string("hi")
+    println(s)
+    push_str(s, " there")
+    println(s)
+    println(s.len)
+
+    // Zero-copy auto-borrow String -> str at call sites
+    println(str_non_empty(s))
+    println(str_is_eq(s, "hi there"))
+
+    clear_str(s)
+    println(s.len)
+    println(s == empty1)
+
+    // Embedded \0 equality and .len
+    let a = to_string("a\0b")
+    let b = to_string("a\0b")
+    let c = to_string("a\0c")
+    println(a.len)
+    println(a == b)
+    println(a == c)
+    println(a != c)
+
+    // Reusing cleared empty1
+    push_str(empty1, "ok")
+    println(empty1)
+}

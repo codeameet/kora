@@ -1,0 +1,130 @@
+struct MotorCmd {
+    torque: f32
+    enabled: bool
+}
+
+fn clamp_f32(value: f32, lo: f32, hi: f32) -> f32 {
+    if value < lo {
+        return lo
+    }
+    if value > hi {
+        return hi
+    }
+    return value
+}
+
+// `mut` on a Copy struct modifies the caller's value in place.
+fn scale_cmd(mut cmd: MotorCmd, gain: f32) {
+    if cmd.enabled {
+        cmd.torque = clamp_f32(cmd.torque * gain, -2.0, 2.0)
+    }
+}
+
+// `read` (default) slice borrow over a List<MotorCmd> with zero copy.
+fn total_torque(cmds: []MotorCmd) -> f32 {
+    let mut sum: f32 = 0.0
+    for i in 0..cmds.len {
+        if cmds[i].enabled {
+            sum = sum + cmds[i].torque
+        }
+    }
+    return sum
+}
+
+// `read` on `str` accepts owned `String` via zero-copy call-site auto-borrow.
+fn log_valid(line: str) -> bool {
+    return line == "tick|ok"
+}
+
+// `mut` on owning String/List mutates the caller's container directly.
+fn append_telemetry(mut log: String, tag: str) {
+    if log.len > 0 {
+        push_str(log, "|")
+    }
+    push_str(log, tag)
+}
+
+// `take` transfers ownership into the callee; caller drops nothing after move.
+fn finalize_log(take log: String) -> int {
+    return log.len
+}
+
+// Demonstrates `?` error propagation alongside `pop` and `mut` / `read` / `take`.
+fn run_tick(tick: int, mut cmds: List<MotorCmd>, limit: f32, mode: byte) -> Result<f32, str> {
+    let mut c0 = MotorCmd { torque: ((tick % 5) as f32) * 0.25, enabled: true }
+    let mut c1 = MotorCmd { torque: 0.5, enabled: (mode != (0 as byte)) }
+    scale_cmd(c0, 1.5)
+    scale_cmd(c1, 0.5)
+    push(cmds, c0)
+    push(cmds, c1)
+
+    let last = pop(cmds)?
+    let mut base = total_torque(cmds)
+    if last.enabled {
+        base = base + last.torque
+    }
+    return Ok(clamp_f32(base, -limit, limit))
+}
+
+fn main() {
+    let mut pool = Arena(4096)
+    let ticks: int = 1000
+    let mut ok_ticks: int = 0
+    let mut zero_used_ticks: int = 0
+    let mut last_torque: float = 0.0
+    let mut last_log_bytes: int = 0
+    let mut peak_len: int = 0
+
+    for t in 0..ticks {
+        arena pool {
+            let mut cmds = List<MotorCmd>()
+            let r = run_tick(t, cmds, 2.0, 1 as byte)
+            match r {
+                Ok(val) => {
+                    ok_ticks = ok_ticks + 1
+                    last_torque = val as float
+                }
+                Err(msg) => {
+                    println(msg)
+                }
+            }
+            if cmds.len > peak_len {
+                peak_len = cmds.len
+            }
+
+            let mut log = String()
+            append_telemetry(log, "tick")
+            append_telemetry(log, "ok")
+            if log_valid(log) {
+                last_log_bytes = finalize_log(log)
+            }
+        }
+        if arena_used(pool) == 0 {
+            zero_used_ticks = zero_used_ticks + 1
+        }
+    }
+
+    // Standalone `take` ownership transfer outside the loop.
+    let mut summary = to_string("motor")
+    push_str(summary, ":ok")
+    let summary_bytes = finalize_log(summary)
+
+    println("ticks:")
+    println(ticks)
+    println("ok_ticks:")
+    println(ok_ticks)
+    println("zero_used_ticks:")
+    println(zero_used_ticks)
+    println("arena_cap:")
+    println(arena_cap(pool))
+    println("arena_used:")
+    println(arena_used(pool))
+    println("peak_cmds_len:")
+    println(peak_len)
+    println("last_torque:")
+    println(last_torque)
+    println("last_log_bytes:")
+    println(last_log_bytes)
+    println("summary_bytes:")
+    println(summary_bytes)
+}

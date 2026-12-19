@@ -1,0 +1,16 @@
+fn id(take s: String) -> String {
+    return s
+}
+
+fn bad_escape() -> String {
+    let mut pool = Arena(64)
+    arena pool {
+        let arena_s = to_string("dangling")
+        return id(arena_s)
+    }
+    return String()
+}
+
+fn main() {
+    let _s = bad_escape()
+}

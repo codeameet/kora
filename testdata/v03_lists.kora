@@ -1,0 +1,74 @@
+struct Node {
+    id: int
+    kids: List<Node>
+}
+
+fn sum_slice(s: []int) -> int {
+    let mut total = 0
+    for i in 0..s.len {
+        total = total + s[i]
+    }
+    return total
+}
+
+fn main() {
+    // List<int>: push, len, indexing, slices, pop Ok & Err
+    let mut xs = List<int>()
+    println(xs.len)
+    let empty_slice: []int = xs[..]
+    println(empty_slice.len)
+
+    match pop(xs) {
+        Ok(v) => println(v)
+        Err(msg) => println(msg)
+    }
+
+    push(xs, 10)
+    push(xs, 20)
+    push(xs, 30)
+    push(xs, 40)
+    println(xs.len)
+    println(xs[2])
+    println(sum_slice(xs[..]))
+    println(sum_slice(xs[1..3]))
+
+    match pop(xs) {
+        Ok(v) => println(v)
+        Err(msg) => println(msg)
+    }
+    println(xs.len)
+
+    // clear retains capacity and allows reuse
+    clear(xs)
+    println(xs.len)
+    push(xs, 77)
+    println(xs[0])
+
+    // List<String>: direct borrowing at read/mut call sites
+    let mut names = List<String>()
+    push(names, to_string("alpha"))
+    push(names, to_string("beta"))
+    push_str(names[0], "-1")
+    println(names[0])
+    println(names[1].len)
+    names[1] = to_string("gamma")
+    println(names[1])
+
+    // List<List<int>>
+    let mut matrix = List<List<int>>()
+    let mut row = List<int>()
+    push(row, 1)
+    push(row, 2)
+    push(matrix, row)
+    push(matrix[0], 3)
+    println(matrix[0].len)
+    println(matrix[0][2])
+
+    // Recursive struct Node { id: int, kids: List<Node> }
+    let mut root = Node { id: 1, kids: List<Node>() }
+    let child = Node { id: 2, kids: List<Node>() }
+    push(root.kids, child)
+    println(root.id)
+    println(root.kids.len)
+    println(root.kids[0].id)
+}

@@ -1,0 +1,84 @@
+struct MotorCmd {
+    torque: f32
+    enabled: bool
+}
+
+struct Servo {
+    id: int
+    cmd: MotorCmd
+}
+
+fn inc(mut x: int) {
+    x = x + 1
+}
+
+fn scale(mut cmd: MotorCmd, k: f32) {
+    cmd.torque = cmd.torque * k
+}
+
+fn read_sum(xs: List<int>) -> int {
+    let mut total = 0
+    for i in 0..xs.len {
+        total = total + xs[i]
+    }
+    return total
+}
+
+fn read_both(a: List<int>, b: List<int>) -> int {
+    return a.len + b.len
+}
+
+fn append_twice(mut xs: List<int>, v: int) {
+    push(xs, v)
+    push(xs, v * 2)
+}
+
+fn replace_list(mut xs: List<int>) {
+    let mut fresh = List<int>()
+    push(fresh, 100)
+    push(fresh, 200)
+    xs = fresh
+}
+
+fn tag(mut s: String, suffix: str) {
+    push_str(s, suffix)
+}
+
+fn consume_list(take xs: List<int>) -> int {
+    return xs.len
+}
+
+fn consume_str(take s: String) -> int {
+    return s.len
+}
+
+fn main() {
+    // mut on Copy int
+    let mut n = 41
+    inc(n)
+    println(n)
+
+    // mut projection on Copy struct field
+    let mut s = Servo { id: 7, cmd: MotorCmd { torque: 1.5, enabled: true } }
+    scale(s.cmd, 2.0)
+    println(s.cmd.torque)
+
+    // read owning zero-copy + multiple reads of same root allowed
+    let mut xs = List<int>()
+    append_twice(xs, 5)
+    println(read_sum(xs))
+    println(read_both(xs, xs))
+
+    // mut reassignment drops old value in caller
+    replace_list(xs)
+    println(read_sum(xs))
+
+    // mut on owning String
+    let mut msg = to_string("kora")
+    tag(msg, "-v03")
+    println(msg)
+
+    // take ownership transfer
+    println(consume_list(xs))
+    println(consume_str(msg))
+}
