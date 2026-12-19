@@ -1,10 +1,12 @@
-// Package checker performs semantic analysis and strict type checking for Kora v0.1.
+// Package checker performs semantic analysis, bidirectional type checking,
+// slice safety validation, and match exhaustiveness checking for Kora v0.2.
 package checker
 
 import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 
 	"kora/internal/ast"
 	"kora/internal/diag"
@@ -12,25 +14,39 @@ import (
 	"kora/internal/types"
 )
 
+// ParamInfo describes a single parameter in a function signature.
+type ParamInfo struct {
+	Type    *types.Type
+	Mutable bool
+}
+
 // FuncSig describes a resolved top-level function signature.
+// Params and ParamModes have identical lengths; ParamModes[i] is true when
+// parameter i is declared with `mut`.
 type FuncSig struct {
-	Name   string
-	Params []types.Kind
-	Return types.Kind
-	Span   diag.Span
+	Name       string
+	Params     []*types.Type
+	ParamModes []bool
+	Return     *types.Type
+	Span       diag.Span
 }
 
 // Info holds resolved type information produced by Check.
-// VarTypes maps *ast.Param, *ast.LetStmt, and *ast.ForStmt nodes to their types.
+// VarTypes maps *ast.Param, *ast.LetStmt, *ast.ForStmt, and *ast.MatchArm
+// pointers to their resolved types.
 type Info struct {
-	ExprTypes map[ast.Expr]types.Kind
-	VarTypes  map[ast.Node]types.Kind
-	Funcs     map[string]*FuncSig
+	Registry         *types.Registry
+	ExprTypes        map[ast.Expr]*types.Type
+	VarTypes         map[ast.Node]*types.Type
+	Funcs            map[string]*FuncSig
+	SliceAutoCoerce  map[ast.Expr]bool
+	RvalueSliceTemps map[ast.Expr]*types.Type
+	MatchArmValues   map[*ast.MatchExpr]bool
 }
 
 type binding struct {
 	name    string
-	typ     types.Kind
+	typ     *types.Type
 	mutable bool
 	node    ast.Node
 	span    diag.Span
@@ -62,6 +78,11 @@ type funcEntry struct {
 	sig  *FuncSig
 }
 
+type flowResult struct {
+	returns  bool
+	diverges bool
+}
+
 type checker struct {
 	diags     *diag.Bag
 	info      *Info
@@ -70,12 +91,17 @@ type checker struct {
 	loopDepth int
 }
 
-// Check type-checks prog using a two-pass semantic check and records diagnostics in diags.
+// Check type-checks prog using a three-pass semantic check (type declarations,
+// function signatures, function bodies) and records diagnostics in diags.
 func Check(prog *ast.Program, diags *diag.Bag) *Info {
 	info := &Info{
-		ExprTypes: make(map[ast.Expr]types.Kind),
-		VarTypes:  make(map[ast.Node]types.Kind),
-		Funcs:     make(map[string]*FuncSig),
+		Registry:         types.NewRegistry(),
+		ExprTypes:        make(map[ast.Expr]*types.Type),
+		VarTypes:         make(map[ast.Node]*types.Type),
+		Funcs:            make(map[string]*FuncSig),
+		SliceAutoCoerce:  make(map[ast.Expr]bool),
+		RvalueSliceTemps: make(map[ast.Expr]*types.Type),
+		MatchArmValues:   make(map[*ast.MatchExpr]bool),
 	}
 	if prog == nil {
 		return info
@@ -85,11 +111,14 @@ func Check(prog *ast.Program, diags *diag.Bag) *Info {
 		info:  info,
 	}
 
-	// Pass 1: collect top-level function signatures and validate main.
+	// Pass 1: collect and validate struct/enum declarations and check cycles.
+	c.collectTypes(prog)
+
+	// Pass 2: collect top-level function signatures and validate main.
 	entries := c.collectFuncs(prog)
 	c.checkMain(prog)
 
-	// Pass 2: check function bodies.
+	// Pass 3: check function bodies.
 	for _, entry := range entries {
 		c.checkFunc(entry.decl, entry.sig)
 	}
@@ -103,9 +132,334 @@ func (c *checker) error(span diag.Span, code, msg, suggestion string) {
 	}
 }
 
-func isBuiltin(name string) bool {
+func isReservedTypeName(name string) bool {
+	switch name {
+	case "i8", "i16", "i32", "i64",
+		"u8", "u16", "u32", "u64",
+		"f32", "f64",
+		"bool", "str", "void", "never",
+		"Result", "Ok", "Err":
+		return true
+	default:
+		return false
+	}
+}
+
+func isReservedFuncName(name string) bool {
+	switch name {
+	case "print", "println", "Ok", "Err", "Result":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPrintBuiltin(name string) bool {
 	return name == "print" || name == "println"
 }
+
+// --- Pass 1: Type declarations ---
+
+func (c *checker) collectTypes(prog *ast.Program) {
+	var validStructs []*ast.StructDecl
+	var validEnums []*ast.EnumDecl
+
+	// Pass 1a: register names first so forward references resolve cleanly.
+	for _, sd := range prog.Structs {
+		if sd == nil {
+			continue
+		}
+		if isReservedTypeName(sd.Name) {
+			c.error(
+				sd.Span,
+				"E2002",
+				fmt.Sprintf("cannot declare struct with reserved name '%s'", sd.Name),
+				fmt.Sprintf("rename struct '%s' to a non-reserved identifier", sd.Name),
+			)
+			continue
+		}
+		if !c.info.Registry.DefineStruct(&types.StructDef{Name: sd.Name}) {
+			c.error(
+				sd.Span,
+				"E2002",
+				fmt.Sprintf("duplicate type declaration '%s'", sd.Name),
+				fmt.Sprintf("rename or remove the duplicate definition of '%s'", sd.Name),
+			)
+			continue
+		}
+		validStructs = append(validStructs, sd)
+	}
+
+	for _, ed := range prog.Enums {
+		if ed == nil {
+			continue
+		}
+		if isReservedTypeName(ed.Name) {
+			c.error(
+				ed.Span,
+				"E2002",
+				fmt.Sprintf("cannot declare enum with reserved name '%s'", ed.Name),
+				fmt.Sprintf("rename enum '%s' to a non-reserved identifier", ed.Name),
+			)
+			continue
+		}
+		if !c.info.Registry.DefineEnum(&types.EnumDef{Name: ed.Name}) {
+			c.error(
+				ed.Span,
+				"E2002",
+				fmt.Sprintf("duplicate type declaration '%s'", ed.Name),
+				fmt.Sprintf("rename or remove the duplicate definition of '%s'", ed.Name),
+			)
+			continue
+		}
+		validEnums = append(validEnums, ed)
+	}
+
+	// Pass 1b: resolve struct fields and enum variant payloads.
+	for _, sd := range validStructs {
+		def, _ := c.info.Registry.LookupStruct(sd.Name)
+		if len(sd.Fields) == 0 {
+			c.error(
+				sd.Span,
+				"E2003",
+				fmt.Sprintf("empty struct '%s' is not allowed in v0.2", sd.Name),
+				"add at least one field to the struct",
+			)
+			continue
+		}
+		seen := make(map[string]bool, len(sd.Fields))
+		for _, f := range sd.Fields {
+			if seen[f.Name] {
+				c.error(
+					f.Span,
+					"E2002",
+					fmt.Sprintf("duplicate field '%s' in struct '%s'", f.Name, sd.Name),
+					fmt.Sprintf("rename the duplicate field '%s'", f.Name),
+				)
+				continue
+			}
+			seen[f.Name] = true
+			ft := c.resolveType(f.Type, f.Span)
+			if ft.Kind == types.Void {
+				c.error(
+					f.Span,
+					"E2003",
+					fmt.Sprintf("struct field '%s.%s' cannot have type 'void'", sd.Name, f.Name),
+					"use a concrete value type",
+				)
+				ft = types.TypeUnknown
+			} else if ft.Kind != types.Unknown && c.info.Registry.TypeContainsSlice(ft) {
+				c.error(
+					f.Span,
+					"E2013",
+					fmt.Sprintf("struct field '%s.%s' cannot contain slice type '%s' in v0.2", sd.Name, f.Name, ft.String()),
+					"use a fixed-size array '[T; N]' instead of a slice inside structs",
+				)
+				ft = types.TypeUnknown
+			}
+			def.Fields = append(def.Fields, types.StructField{Name: f.Name, Type: ft})
+		}
+	}
+
+	for _, ed := range validEnums {
+		def, _ := c.info.Registry.LookupEnum(ed.Name)
+		if len(ed.Variants) == 0 {
+			c.error(
+				ed.Span,
+				"E2003",
+				fmt.Sprintf("empty enum '%s' is not allowed in v0.2", ed.Name),
+				"add at least one variant to the enum",
+			)
+			continue
+		}
+		seen := make(map[string]bool, len(ed.Variants))
+		for i, v := range ed.Variants {
+			if seen[v.Name] {
+				c.error(
+					v.Span,
+					"E2002",
+					fmt.Sprintf("duplicate variant '%s' in enum '%s'", v.Name, ed.Name),
+					fmt.Sprintf("rename the duplicate variant '%s'", v.Name),
+				)
+				continue
+			}
+			seen[v.Name] = true
+			var payload *types.Type
+			if v.Payload != nil {
+				pt := c.resolveType(v.Payload, v.Span)
+				if pt.Kind == types.Void {
+					c.error(
+						v.Span,
+						"E2003",
+						fmt.Sprintf("enum variant '%s.%s' payload cannot have type 'void'", ed.Name, v.Name),
+						"omit the payload parentheses for a unit variant",
+					)
+					pt = types.TypeUnknown
+				} else if pt.Kind != types.Unknown && c.info.Registry.TypeContainsSlice(pt) {
+					c.error(
+						v.Span,
+						"E2013",
+						fmt.Sprintf("enum variant '%s.%s' cannot contain slice type '%s' in v0.2", ed.Name, v.Name, pt.String()),
+						"use a fixed-size array '[T; N]' instead of a slice inside enums",
+					)
+					pt = types.TypeUnknown
+				}
+				payload = pt
+			}
+			def.Variants = append(def.Variants, types.EnumVariant{
+				Name:    v.Name,
+				Tag:     int32(i),
+				Payload: payload,
+			})
+		}
+	}
+
+	// Pass 1c: detect by-value cycles across structs/enums.
+	cycles := c.info.Registry.DetectCycles()
+	for _, cyc := range cycles {
+		span := diag.Span{Line: 1, Col: 1}
+		if len(cyc) > 0 {
+			name := cyc[0]
+			for _, sd := range validStructs {
+				if sd.Name == name {
+					span = sd.Span
+					break
+				}
+			}
+			for _, ed := range validEnums {
+				if ed.Name == name {
+					span = ed.Span
+					break
+				}
+			}
+		}
+		c.error(
+			span,
+			"E2003",
+			fmt.Sprintf("recursive by-value type cycle: %s", strings.Join(cyc, " -> ")),
+			"break the cycle; recursive by-value structs and enums are not allowed in v0.2",
+		)
+	}
+}
+
+func (c *checker) resolveType(te ast.TypeExpr, fallback diag.Span) *types.Type {
+	if te == nil {
+		return types.TypeUnknown
+	}
+	switch t := te.(type) {
+	case *ast.NamedType:
+		if pt, ok := types.LookupPrimitive(t.Name); ok {
+			return pt
+		}
+		if _, ok := c.info.Registry.LookupStruct(t.Name); ok {
+			return types.NewStruct(t.Name)
+		}
+		if _, ok := c.info.Registry.LookupEnum(t.Name); ok {
+			return types.NewEnum(t.Name)
+		}
+		c.error(
+			t.Span,
+			"E2003",
+			fmt.Sprintf("unknown type '%s'", t.Name),
+			"use a primitive type (i8..i64, u8..u64, f32, f64, bool, str), Result<T, E>, or a declared struct/enum",
+		)
+		return types.TypeUnknown
+
+	case *ast.ArrayType:
+		elem := c.resolveType(t.Elem, t.Span)
+		n, ok := c.parsePositiveLen(t.LenRaw, t.Span, "array length")
+		if elem.Kind == types.Void {
+			c.error(
+				t.Span,
+				"E2003",
+				"array element type cannot be 'void'",
+				"use a concrete value type as the array element",
+			)
+			return types.TypeUnknown
+		}
+		if elem.Kind != types.Unknown && c.info.Registry.TypeContainsSlice(elem) {
+			c.error(
+				t.Span,
+				"E2013",
+				fmt.Sprintf("arrays cannot contain slice type '%s' in v0.2", elem.String()),
+				"arrays of slices ([[]T; N]) are forbidden in v0.2",
+			)
+			return types.TypeUnknown
+		}
+		if elem.Kind == types.Unknown || !ok {
+			return types.TypeUnknown
+		}
+		return types.NewArray(elem, n)
+
+	case *ast.SliceType:
+		elem := c.resolveType(t.Elem, t.Span)
+		if elem.Kind == types.Void {
+			c.error(
+				t.Span,
+				"E2003",
+				"slice element type cannot be 'void'",
+				"use a concrete value type as the slice element",
+			)
+			return types.TypeUnknown
+		}
+		if elem.Kind != types.Unknown && c.info.Registry.TypeContainsSlice(elem) {
+			c.error(
+				t.Span,
+				"E2013",
+				fmt.Sprintf("nested slices are not allowed in v0.2 ('[]%s')", elem.String()),
+				"slice elements cannot be or contain slices in v0.2",
+			)
+			return types.TypeUnknown
+		}
+		if elem.Kind == types.Unknown {
+			return types.TypeUnknown
+		}
+		return types.NewSlice(elem)
+
+	case *ast.ResultType:
+		okT := c.resolveType(t.Ok, t.Span)
+		errT := c.resolveType(t.Err, t.Span)
+		bad := false
+		if okT.Kind == types.Void {
+			c.error(t.Span, "E2003", "Result 'Ok' type cannot be 'void'", "use a concrete value type for Result<T, E>")
+			bad = true
+		} else if okT.Kind != types.Unknown && c.info.Registry.TypeContainsSlice(okT) {
+			c.error(t.Span, "E2013", fmt.Sprintf("Result 'Ok' type cannot contain slice type '%s' in v0.2", okT.String()), "Result cannot carry slices in v0.2")
+			bad = true
+		}
+		if errT.Kind == types.Void {
+			c.error(t.Span, "E2003", "Result 'Err' type cannot be 'void'", "use a concrete value type for Result<T, E>")
+			bad = true
+		} else if errT.Kind != types.Unknown && c.info.Registry.TypeContainsSlice(errT) {
+			c.error(t.Span, "E2013", fmt.Sprintf("Result 'Err' type cannot contain slice type '%s' in v0.2", errT.String()), "Result cannot carry slices in v0.2")
+			bad = true
+		}
+		if bad || okT.Kind == types.Unknown || errT.Kind == types.Unknown {
+			return types.TypeUnknown
+		}
+		return types.NewResult(okT, errT)
+
+	default:
+		_ = fallback
+		return types.TypeUnknown
+	}
+}
+
+func (c *checker) parsePositiveLen(raw string, span diag.Span, what string) (int, bool) {
+	val, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || val < 1 || val > int64(math.MaxInt) {
+		c.error(
+			span,
+			"E2003",
+			fmt.Sprintf("%s must be a positive integer constant (>= 1), got '%s'", what, raw),
+			"use a positive integer literal such as 1, 4, or 16",
+		)
+		return 0, false
+	}
+	return int(val), true
+}
+
+// --- Pass 2: Function signatures ---
 
 func (c *checker) collectFuncs(prog *ast.Program) []funcEntry {
 	entries := make([]funcEntry, 0, len(prog.Funcs))
@@ -113,12 +467,12 @@ func (c *checker) collectFuncs(prog *ast.Program) []funcEntry {
 		if fn == nil {
 			continue
 		}
-		if isBuiltin(fn.Name) {
+		if isReservedFuncName(fn.Name) {
 			c.error(
 				fn.Span,
 				"E2002",
-				fmt.Sprintf("cannot redefine builtin function '%s'", fn.Name),
-				fmt.Sprintf("rename function '%s' to a non-builtin identifier", fn.Name),
+				fmt.Sprintf("cannot redefine builtin or reserved function '%s'", fn.Name),
+				fmt.Sprintf("rename function '%s' to a non-reserved identifier", fn.Name),
 			)
 			continue
 		}
@@ -132,53 +486,53 @@ func (c *checker) collectFuncs(prog *ast.Program) []funcEntry {
 			continue
 		}
 
-		paramTypes := make([]types.Kind, len(fn.Params))
+		paramTypes := make([]*types.Type, len(fn.Params))
+		paramModes := make([]bool, len(fn.Params))
 		for i := range fn.Params {
 			p := &fn.Params[i]
-			k, ok := types.Lookup(p.TypeName)
-			if !ok {
-				c.error(
-					p.Span,
-					"E2003",
-					fmt.Sprintf("unknown parameter type '%s'", p.TypeName),
-					"use one of: i64, f64, bool, str",
-				)
-				paramTypes[i] = types.Unknown
-			} else if k == types.Void {
+			pt := c.resolveType(p.Type, p.Span)
+			if pt.Kind == types.Void {
 				c.error(
 					p.Span,
 					"E2003",
 					fmt.Sprintf("parameter '%s' cannot have type 'void'", p.Name),
-					"use a value type: i64, f64, bool, or str",
+					"use a value type for function parameters",
 				)
-				paramTypes[i] = types.Unknown
-			} else {
-				paramTypes[i] = k
+				pt = types.TypeUnknown
 			}
-			c.info.VarTypes[p] = paramTypes[i]
+			if p.Mutable && pt.Kind != types.Unknown && pt.Kind != types.Slice {
+				c.error(
+					p.Span,
+					"E2008",
+					fmt.Sprintf("'mut' on parameter '%s' is only allowed for slice types '[]T' in v0.2, got '%s'", p.Name, pt.String()),
+					"remove 'mut' or copy the parameter to a 'let mut' local variable",
+				)
+			}
+			paramTypes[i] = pt
+			paramModes[i] = p.Mutable
+			c.info.VarTypes[p] = pt
 		}
 
-		retType := types.Void
-		if fn.ReturnType != "" {
-			k, ok := types.Lookup(fn.ReturnType)
-			if !ok {
+		retType := types.TypeVoid
+		if fn.ReturnType != nil {
+			retType = c.resolveType(fn.ReturnType, fn.Span)
+			if retType.Kind != types.Unknown && c.info.Registry.TypeContainsSlice(retType) {
 				c.error(
-					fn.Span,
-					"E2003",
-					fmt.Sprintf("unknown return type '%s'", fn.ReturnType),
-					"use one of: i64, f64, bool, str, void",
+					fn.ReturnType.NodeSpan(),
+					"E2013",
+					fmt.Sprintf("function '%s' cannot return slice type '%s' in v0.2", fn.Name, retType.String()),
+					"return a fixed-size array '[T; N]' or struct instead of a slice",
 				)
-				retType = types.Unknown
-			} else {
-				retType = k
+				retType = types.TypeUnknown
 			}
 		}
 
 		sig := &FuncSig{
-			Name:   fn.Name,
-			Params: paramTypes,
-			Return: retType,
-			Span:   fn.Span,
+			Name:       fn.Name,
+			Params:     paramTypes,
+			ParamModes: paramModes,
+			Return:     retType,
+			Span:       fn.Span,
 		}
 		c.info.Funcs[fn.Name] = sig
 		entries = append(entries, funcEntry{decl: fn, sig: sig})
@@ -209,7 +563,7 @@ func (c *checker) checkMain(prog *ast.Program) {
 			"change signature to 'fn main()'",
 		)
 	}
-	if mainSig.Return != types.Void && mainSig.Return != types.Unknown {
+	if mainSig.Return.Kind != types.Void && mainSig.Return.Kind != types.Unknown {
 		c.error(
 			mainSig.Span,
 			"E2011",
@@ -218,6 +572,8 @@ func (c *checker) checkMain(prog *ast.Program) {
 		)
 	}
 }
+
+// --- Pass 3: Function bodies & statements ---
 
 func (c *checker) checkFunc(fn *ast.FuncDecl, sig *FuncSig) {
 	prevFunc := c.curFunc
@@ -243,18 +599,18 @@ func (c *checker) checkFunc(fn *ast.FuncDecl, sig *FuncSig) {
 		fnScope.vars[p.Name] = binding{
 			name:    p.Name,
 			typ:     sig.Params[i],
-			mutable: false,
+			mutable: p.Mutable && sig.Params[i].Kind == types.Slice,
 			node:    p,
 			span:    p.Span,
 		}
 	}
 
-	bodyReturns := false
+	bodyFlow := flowResult{}
 	if fn.Body != nil {
-		bodyReturns = c.checkBlock(fn.Body)
+		bodyFlow = c.checkBlockFlow(fn.Body)
 	}
 
-	if sig.Return != types.Void && sig.Return != types.Unknown && !bodyReturns {
+	if sig.Return.Kind != types.Void && sig.Return.Kind != types.Unknown && !bodyFlow.returns {
 		c.error(
 			fn.Span,
 			"E2006",
@@ -268,56 +624,68 @@ func (c *checker) checkFunc(fn *ast.FuncDecl, sig *FuncSig) {
 	c.loopDepth = prevLoop
 }
 
-func (c *checker) checkBlock(block *ast.BlockStmt) bool {
+func (c *checker) checkBlockFlow(block *ast.BlockStmt) flowResult {
 	if block == nil {
-		return false
+		return flowResult{}
 	}
 	prev := c.scope
 	c.scope = newScope(prev)
 	defer func() { c.scope = prev }()
-	return c.checkStmts(block.Stmts)
+	return c.checkStmtsFlow(block.Stmts)
 }
 
-func (c *checker) checkStmts(stmts []ast.Stmt) bool {
-	returns := false
+func (c *checker) checkStmtsFlow(stmts []ast.Stmt) flowResult {
+	var res flowResult
 	for _, stmt := range stmts {
-		if c.checkStmt(stmt) {
-			returns = true
+		sr := c.checkStmtFlow(stmt)
+		if sr.returns {
+			res.returns = true
+		}
+		if sr.diverges {
+			res.diverges = true
 		}
 	}
-	return returns
+	return res
 }
 
-func (c *checker) checkStmt(stmt ast.Stmt) bool {
+func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 	if stmt == nil {
-		return false
+		return flowResult{}
 	}
 	switch s := stmt.(type) {
 	case *ast.BlockStmt:
-		return c.checkBlock(s)
+		return c.checkBlockFlow(s)
 
 	case *ast.LetStmt:
-		initType := c.checkExpr(s.Init)
-		varType := types.Unknown
-		if s.TypeName != "" {
-			annotType, ok := types.Lookup(s.TypeName)
-			if !ok {
-				c.error(
-					s.Span,
-					"E2003",
-					fmt.Sprintf("unknown variable type '%s'", s.TypeName),
-					"use one of: i64, f64, bool, str",
-				)
-			} else if annotType == types.Void {
+		var annotType *types.Type
+		var expected *types.Type
+		if s.Type != nil {
+			annotType = c.resolveType(s.Type, s.Span)
+			if annotType.Kind == types.Void {
 				c.error(
 					s.Span,
 					"E2003",
 					fmt.Sprintf("variable '%s' cannot have type 'void'", s.Name),
-					"use a value type: i64, f64, bool, or str",
+					"use a concrete value type",
 				)
-			} else {
-				varType = annotType
-				if initType != types.Unknown && initType != varType {
+				annotType = types.TypeUnknown
+			} else if annotType.Kind != types.Unknown {
+				expected = annotType
+			}
+		}
+
+		initType := c.checkExpr(s.Init, expected)
+		varType := types.TypeUnknown
+
+		if s.Type != nil {
+			varType = annotType
+			if varType.Kind != types.Unknown && initType.Kind != types.Unknown && initType.Kind != types.Never {
+				if varType.Kind == types.Slice && initType.Kind == types.Array && varType.Elem.Equal(initType.Elem) {
+					c.info.SliceAutoCoerce[s.Init] = true
+					c.checkSliceSource(s.Init, s.Mutable, s.Span)
+				} else if varType.Kind == types.Slice && initType.Kind == types.Slice && varType.Elem.Equal(initType.Elem) {
+					c.checkSliceSource(s.Init, s.Mutable, s.Span)
+				} else if !varType.Equal(initType) {
 					c.error(
 						s.Span,
 						"E2004",
@@ -327,7 +695,7 @@ func (c *checker) checkStmt(stmt ast.Stmt) bool {
 				}
 			}
 		} else {
-			if initType == types.Void {
+			if initType.Kind == types.Void {
 				c.error(
 					s.Span,
 					"E2004",
@@ -336,8 +704,12 @@ func (c *checker) checkStmt(stmt ast.Stmt) bool {
 				)
 			} else {
 				varType = initType
+				if varType.Kind == types.Slice {
+					c.checkSliceSource(s.Init, s.Mutable, s.Span)
+				}
 			}
 		}
+
 		if _, dup := c.scope.vars[s.Name]; dup {
 			c.error(
 				s.Span,
@@ -354,48 +726,29 @@ func (c *checker) checkStmt(stmt ast.Stmt) bool {
 			span:    s.Span,
 		}
 		c.info.VarTypes[s] = varType
-		return false
+		return flowResult{}
 
 	case *ast.AssignStmt:
-		valType := c.checkExpr(s.Value)
-		b, ok := c.scope.lookup(s.Name)
-		if !ok {
-			c.error(
-				s.Span,
-				"E2001",
-				fmt.Sprintf("undefined variable '%s'", s.Name),
-				fmt.Sprintf("declare '%s' with 'let mut %s = ...' before assigning", s.Name, s.Name),
-			)
-			return false
+		root, targetType, ok := c.checkAssignTarget(s.Target, s.Span)
+		_ = root
+		var expected *types.Type
+		if targetType.Kind != types.Unknown {
+			expected = targetType
 		}
-		if !b.mutable {
-			suggestion := fmt.Sprintf("declare '%s' with 'let mut' if mutation is intended", s.Name)
-			switch b.node.(type) {
-			case *ast.ForStmt:
-				suggestion = "for-loop variables are immutable; copy it to a 'let mut' variable instead"
-			case *ast.Param:
-				suggestion = "function parameters are immutable; copy it to a 'let mut' local variable instead"
-			}
-			c.error(
-				s.Span,
-				"E2008",
-				fmt.Sprintf("cannot assign to immutable variable '%s'", s.Name),
-				suggestion,
-			)
-		}
-		if b.typ != types.Unknown && valType != types.Unknown && b.typ != valType {
+		valType := c.checkExpr(s.Value, expected)
+		if ok && targetType.Kind != types.Unknown && valType.Kind != types.Unknown && valType.Kind != types.Never && !targetType.Equal(valType) {
 			c.error(
 				s.Span,
 				"E2004",
-				fmt.Sprintf("cannot assign '%s' value to variable '%s' of type '%s'", valType.String(), s.Name, b.typ.String()),
-				expectedMismatchSuggestion(b.typ, valType),
+				fmt.Sprintf("cannot assign '%s' value to target of type '%s'", valType.String(), targetType.String()),
+				expectedMismatchSuggestion(targetType, valType),
 			)
 		}
-		return false
+		return flowResult{}
 
 	case *ast.IfStmt:
-		condType := c.checkExpr(s.Cond)
-		if condType != types.Unknown && condType != types.Bool {
+		condType := c.checkExpr(s.Cond, types.TypeBool)
+		if condType.Kind != types.Unknown && condType.Kind != types.Bool {
 			c.error(
 				s.Cond.NodeSpan(),
 				"E2004",
@@ -403,16 +756,19 @@ func (c *checker) checkStmt(stmt ast.Stmt) bool {
 				"use a boolean expression or comparison",
 			)
 		}
-		thenRet := c.checkBlock(s.Then)
-		elseRet := false
+		thenRes := c.checkBlockFlow(s.Then)
+		var elseRes flowResult
 		if s.Else != nil {
-			elseRet = c.checkStmt(s.Else)
+			elseRes = c.checkStmtFlow(s.Else)
 		}
-		return s.Else != nil && thenRet && elseRet
+		return flowResult{
+			returns:  s.Else != nil && thenRes.returns && elseRes.returns,
+			diverges: s.Else != nil && thenRes.diverges && elseRes.diverges,
+		}
 
 	case *ast.WhileStmt:
-		condType := c.checkExpr(s.Cond)
-		if condType != types.Unknown && condType != types.Bool {
+		condType := c.checkExpr(s.Cond, types.TypeBool)
+		if condType.Kind != types.Unknown && condType.Kind != types.Bool {
 			c.error(
 				s.Cond.NodeSpan(),
 				"E2004",
@@ -421,51 +777,51 @@ func (c *checker) checkStmt(stmt ast.Stmt) bool {
 			)
 		}
 		c.loopDepth++
-		c.checkBlock(s.Body)
+		c.checkBlockFlow(s.Body)
 		c.loopDepth--
-		return false
+		return flowResult{}
 
 	case *ast.ForStmt:
-		startType := c.checkExpr(s.Start)
-		if startType != types.Unknown && startType != types.I64 {
+		startType := c.checkExpr(s.Start, types.TypeI64)
+		if startType.Kind != types.Unknown && startType.Kind != types.I64 {
 			c.error(
 				s.Start.NodeSpan(),
 				"E2004",
 				fmt.Sprintf("for-loop start bound must be 'i64', got '%s'", startType.String()),
-				expectedMismatchSuggestion(types.I64, startType),
+				expectedMismatchSuggestion(types.TypeI64, startType),
 			)
 		}
-		endType := c.checkExpr(s.End)
-		if endType != types.Unknown && endType != types.I64 {
+		endType := c.checkExpr(s.End, types.TypeI64)
+		if endType.Kind != types.Unknown && endType.Kind != types.I64 {
 			c.error(
 				s.End.NodeSpan(),
 				"E2004",
 				fmt.Sprintf("for-loop end bound must be 'i64', got '%s'", endType.String()),
-				expectedMismatchSuggestion(types.I64, endType),
+				expectedMismatchSuggestion(types.TypeI64, endType),
 			)
 		}
 		prev := c.scope
 		loopScope := newScope(prev)
 		loopScope.vars[s.Var] = binding{
 			name:    s.Var,
-			typ:     types.I64,
+			typ:     types.TypeI64,
 			mutable: false,
 			node:    s,
 			span:    s.Span,
 		}
-		c.info.VarTypes[s] = types.I64
+		c.info.VarTypes[s] = types.TypeI64
 		c.scope = loopScope
 		c.loopDepth++
 		if s.Body != nil {
-			c.checkStmts(s.Body.Stmts)
+			c.checkStmtsFlow(s.Body.Stmts)
 		}
 		c.loopDepth--
 		c.scope = prev
-		return false
+		return flowResult{}
 
 	case *ast.ReturnStmt:
 		if s.Value == nil {
-			if c.curFunc.Return != types.Void && c.curFunc.Return != types.Unknown {
+			if c.curFunc.Return.Kind != types.Void && c.curFunc.Return.Kind != types.Unknown {
 				c.error(
 					s.Span,
 					"E2004",
@@ -473,17 +829,21 @@ func (c *checker) checkStmt(stmt ast.Stmt) bool {
 					fmt.Sprintf("return a value of type '%s'", c.curFunc.Return.String()),
 				)
 			}
-			return true
+			return flowResult{returns: true, diverges: true}
 		}
-		valType := c.checkExpr(s.Value)
-		if c.curFunc.Return == types.Void {
+		var expected *types.Type
+		if c.curFunc.Return.Kind != types.Void && c.curFunc.Return.Kind != types.Unknown {
+			expected = c.curFunc.Return
+		}
+		valType := c.checkExpr(s.Value, expected)
+		if c.curFunc.Return.Kind == types.Void {
 			c.error(
 				s.Span,
 				"E2004",
 				"void function cannot return a value",
 				"use a bare 'return' or add a return type to the function signature",
 			)
-		} else if c.curFunc.Return != types.Unknown && valType != types.Unknown && valType != c.curFunc.Return {
+		} else if c.curFunc.Return.Kind != types.Unknown && valType.Kind != types.Unknown && valType.Kind != types.Never && !valType.Equal(c.curFunc.Return) {
 			c.error(
 				s.Span,
 				"E2004",
@@ -491,65 +851,362 @@ func (c *checker) checkStmt(stmt ast.Stmt) bool {
 				expectedMismatchSuggestion(c.curFunc.Return, valType),
 			)
 		}
-		return true
+		return flowResult{returns: true, diverges: true}
 
 	case *ast.BreakStmt:
 		if c.loopDepth == 0 {
 			c.error(s.Span, "E2007", "'break' statement outside loop", "move 'break' inside a 'while' or 'for' loop")
 		}
-		return false
+		return flowResult{diverges: true}
 
 	case *ast.ContinueStmt:
 		if c.loopDepth == 0 {
 			c.error(s.Span, "E2007", "'continue' statement outside loop", "move 'continue' inside a 'while' or 'for' loop")
 		}
-		return false
+		return flowResult{diverges: true}
 
 	case *ast.ExprStmt:
-		c.checkExpr(s.Value)
-		return false
+		if m, ok := s.Value.(*ast.MatchExpr); ok {
+			t, fl := c.checkMatch(m, false, nil)
+			c.info.ExprTypes[m] = t
+			return fl
+		}
+		c.checkExpr(s.Value, nil)
+		return flowResult{}
 
+	default:
+		return flowResult{}
+	}
+}
+
+// --- Lvalue & Slice Mutability Helpers ---
+
+func (c *checker) checkAssignTarget(target ast.Expr, stmtSpan diag.Span) (binding, *types.Type, bool) {
+	if target == nil {
+		return binding{}, types.TypeUnknown, false
+	}
+	switch t := target.(type) {
+	case *ast.IdentExpr:
+		b, ok := c.scope.lookup(t.Name)
+		if !ok {
+			c.error(
+				t.Span,
+				"E2001",
+				fmt.Sprintf("undefined variable '%s'", t.Name),
+				fmt.Sprintf("declare '%s' with 'let mut %s = ...' before assigning", t.Name, t.Name),
+			)
+			return binding{}, types.TypeUnknown, false
+		}
+		c.info.ExprTypes[t] = b.typ
+		if b.typ.Kind == types.Slice {
+			c.error(
+				stmtSpan,
+				"E2008",
+				fmt.Sprintf("slice binding '%s' cannot be rebound in v0.2", t.Name),
+				"mutate elements with 's[i] = val' instead of rebinding the slice",
+			)
+			return b, b.typ, false
+		}
+		if !b.mutable {
+			c.error(
+				stmtSpan,
+				"E2008",
+				fmt.Sprintf("cannot assign to immutable variable '%s'", t.Name),
+				immutabilitySuggestion(b),
+			)
+		}
+		return b, b.typ, true
+
+	case *ast.FieldExpr:
+		if c.isEnumUnitOrPayloadRef(t) {
+			c.error(stmtSpan, "E2008", "cannot assign to an enum variant", "assign to a mutable variable or struct field instead")
+			return binding{}, types.TypeUnknown, false
+		}
+		root, objType, addr := c.checkPlaceBase(t.Object)
+		if !addr {
+			return binding{}, types.TypeUnknown, false
+		}
+		if objType.Kind == types.Array || objType.Kind == types.Slice {
+			if t.Field == "len" {
+				c.error(stmtSpan, "E2008", "cannot assign to '.len'; array and slice lengths are read-only", "use a slice expression or a separate variable instead")
+				return root, types.TypeI64, false
+			}
+			c.error(t.Span, "E2014", fmt.Sprintf("type '%s' has no field '%s'", objType.String(), t.Field), "arrays and slices only expose '.len'")
+			return root, types.TypeUnknown, false
+		}
+		if objType.Kind == types.Struct {
+			def, _ := c.info.Registry.LookupStruct(objType.Name)
+			sf, ok := def.Field(t.Field)
+			if !ok {
+				c.error(t.Span, "E2014", fmt.Sprintf("struct '%s' has no field '%s'", objType.Name, t.Field), "check the field name in the struct declaration")
+				return root, types.TypeUnknown, false
+			}
+			c.info.ExprTypes[t] = sf.Type
+			if !root.mutable {
+				c.error(
+					stmtSpan,
+					"E2008",
+					fmt.Sprintf("cannot mutate field '%s' of immutable binding '%s'", t.Field, root.name),
+					immutabilitySuggestion(root),
+				)
+			}
+			return root, sf.Type, true
+		}
+		if objType.Kind != types.Unknown {
+			c.error(t.Span, "E2014", fmt.Sprintf("cannot assign field '%s' on type '%s'", t.Field, objType.String()), "only struct fields can be assigned")
+		}
+		return root, types.TypeUnknown, false
+
+	case *ast.IndexExpr:
+		root, objType, addr := c.checkPlaceBase(t.Object)
+		idxType := c.checkExpr(t.Index, types.TypeI64)
+		if idxType.Kind != types.Unknown && idxType.Kind != types.I64 {
+			c.error(
+				t.Index.NodeSpan(),
+				"E2004",
+				fmt.Sprintf("index must be 'i64', got '%s'", idxType.String()),
+				expectedMismatchSuggestion(types.TypeI64, idxType),
+			)
+		}
+		if !addr {
+			return binding{}, types.TypeUnknown, false
+		}
+		if objType.Kind != types.Array && objType.Kind != types.Slice {
+			if objType.Kind != types.Unknown {
+				c.error(t.Span, "E2004", fmt.Sprintf("cannot index into type '%s'", objType.String()), "indexing is only supported on arrays '[T; N]' and slices '[]T'")
+			}
+			return root, types.TypeUnknown, false
+		}
+		c.info.ExprTypes[t] = objType.Elem
+		if !root.mutable {
+			c.error(
+				stmtSpan,
+				"E2008",
+				fmt.Sprintf("cannot mutate element of immutable binding '%s'", root.name),
+				immutabilitySuggestion(root),
+			)
+		}
+		return root, objType.Elem, true
+
+	default:
+		c.error(stmtSpan, "E2008", "invalid assignment target", "assign to a mutable variable, struct field, or array/slice element")
+		return binding{}, types.TypeUnknown, false
+	}
+}
+
+func (c *checker) checkPlaceBase(expr ast.Expr) (binding, *types.Type, bool) {
+	if expr == nil {
+		return binding{}, types.TypeUnknown, false
+	}
+	switch e := expr.(type) {
+	case *ast.IdentExpr:
+		b, ok := c.scope.lookup(e.Name)
+		if !ok {
+			c.error(
+				e.Span,
+				"E2001",
+				fmt.Sprintf("undefined variable '%s'", e.Name),
+				fmt.Sprintf("declare '%s' with 'let mut %s = ...' before using it", e.Name, e.Name),
+			)
+			return binding{}, types.TypeUnknown, false
+		}
+		c.info.ExprTypes[e] = b.typ
+		return b, b.typ, true
+
+	case *ast.FieldExpr:
+		if c.isEnumUnitOrPayloadRef(e) {
+			c.error(e.Span, "E2008", "cannot assign through an enum variant", "assign to a mutable variable, struct field, or array/slice element")
+			return binding{}, types.TypeUnknown, false
+		}
+		root, objType, addr := c.checkPlaceBase(e.Object)
+		if !addr {
+			return binding{}, types.TypeUnknown, false
+		}
+		if objType.Kind == types.Array || objType.Kind == types.Slice {
+			if e.Field == "len" {
+				c.error(e.Span, "E2008", "cannot assign through '.len'", "lengths are read-only")
+			} else {
+				c.error(e.Span, "E2014", fmt.Sprintf("type '%s' has no field '%s'", objType.String(), e.Field), "arrays and slices only expose '.len'")
+			}
+			return root, types.TypeUnknown, false
+		}
+		if objType.Kind == types.Struct {
+			def, _ := c.info.Registry.LookupStruct(objType.Name)
+			sf, ok := def.Field(e.Field)
+			if !ok {
+				c.error(e.Span, "E2014", fmt.Sprintf("struct '%s' has no field '%s'", objType.Name, e.Field), "check the field name in the struct declaration")
+				return root, types.TypeUnknown, false
+			}
+			c.info.ExprTypes[e] = sf.Type
+			return root, sf.Type, true
+		}
+		if objType.Kind != types.Unknown {
+			c.error(e.Span, "E2014", fmt.Sprintf("cannot access field '%s' on type '%s'", e.Field, objType.String()), "only structs have assignable fields")
+		}
+		return root, types.TypeUnknown, false
+
+	case *ast.IndexExpr:
+		root, objType, addr := c.checkPlaceBase(e.Object)
+		idxType := c.checkExpr(e.Index, types.TypeI64)
+		if idxType.Kind != types.Unknown && idxType.Kind != types.I64 {
+			c.error(
+				e.Index.NodeSpan(),
+				"E2004",
+				fmt.Sprintf("index must be 'i64', got '%s'", idxType.String()),
+				expectedMismatchSuggestion(types.TypeI64, idxType),
+			)
+		}
+		if !addr {
+			return binding{}, types.TypeUnknown, false
+		}
+		if objType.Kind != types.Array && objType.Kind != types.Slice {
+			if objType.Kind != types.Unknown {
+				c.error(e.Span, "E2004", fmt.Sprintf("cannot index into type '%s'", objType.String()), "indexing is only supported on arrays '[T; N]' and slices '[]T'")
+			}
+			return root, types.TypeUnknown, false
+		}
+		c.info.ExprTypes[e] = objType.Elem
+		return root, objType.Elem, true
+
+	default:
+		c.checkExpr(expr, nil)
+		c.error(
+			expr.NodeSpan(),
+			"E2008",
+			"cannot assign to a non-addressable expression",
+			"store the value in a 'let mut' variable before mutating its fields or elements",
+		)
+		return binding{}, types.TypeUnknown, false
+	}
+}
+
+func (c *checker) isEnumUnitOrPayloadRef(fe *ast.FieldExpr) bool {
+	ident, ok := fe.Object.(*ast.IdentExpr)
+	if !ok {
+		return false
+	}
+	if _, inScope := c.scope.lookup(ident.Name); inScope {
+		return false
+	}
+	_, isEnum := c.info.Registry.LookupEnum(ident.Name)
+	return isEnum
+}
+
+// findSliceRoot walks an already-type-checked expression to find its root
+// addressable binding, if any.
+func (c *checker) findSliceRoot(expr ast.Expr) (binding, bool) {
+	switch e := expr.(type) {
+	case *ast.IdentExpr:
+		return c.scope.lookup(e.Name)
+	case *ast.SliceExpr:
+		return c.findSliceRoot(e.Object)
+	case *ast.FieldExpr:
+		if c.isEnumUnitOrPayloadRef(e) {
+			return binding{}, false
+		}
+		return c.findSliceRoot(e.Object)
+	case *ast.IndexExpr:
+		return c.findSliceRoot(e.Object)
+	default:
+		return binding{}, false
+	}
+}
+
+// checkSliceSource validates mutability and rvalue-temp handling when binding
+// or passing an expression as a slice (either direct []T or auto-coerced [T; N]).
+func (c *checker) checkSliceSource(expr ast.Expr, needMut bool, span diag.Span) {
+	if expr == nil {
+		return
+	}
+	// If it's a slice expression a[..] / a[start..end], inspect its underlying object.
+	target := expr
+	for {
+		if se, ok := target.(*ast.SliceExpr); ok {
+			target = se.Object
+			continue
+		}
+		break
+	}
+
+	root, addressable := c.findSliceRoot(target)
+	if addressable {
+		if needMut && !root.mutable {
+			c.error(
+				span,
+				"E2008",
+				fmt.Sprintf("cannot create mutable slice from immutable binding '%s'", root.name),
+				immutabilitySuggestion(root),
+			)
+		}
+		return
+	}
+
+	// Non-addressable rvalue source.
+	if needMut {
+		c.error(
+			span,
+			"E2013",
+			"mutable slice requires an addressable 'let mut' array or 'mut' slice root",
+			"bind the array to a 'let mut' variable before taking a mutable slice",
+		)
+		return
+	}
+	if t := c.info.ExprTypes[target]; t != nil && t.Kind == types.Array {
+		c.info.RvalueSliceTemps[target] = t
+	}
+}
+
+func immutabilitySuggestion(b binding) string {
+	switch b.node.(type) {
+	case *ast.ForStmt:
+		return "for-loop variables are immutable; copy it to a 'let mut' variable instead"
+	case *ast.Param:
+		if b.typ != nil && b.typ.Kind == types.Slice {
+			return fmt.Sprintf("mark parameter '%s' as 'mut %s: %s' if element mutation is intended", b.name, b.name, b.typ.String())
+		}
+		return "function parameters are immutable; copy it to a 'let mut' local variable instead"
+	case *ast.MatchArm:
+		return "match pattern bindings are immutable; copy it to a 'let mut' variable instead"
+	default:
+		return fmt.Sprintf("declare '%s' with 'let mut' if mutation is intended", b.name)
+	}
+}
+
+// --- Expressions (Bidirectional) ---
+
+func (c *checker) checkExpr(expr ast.Expr, expected *types.Type) *types.Type {
+	if expr == nil {
+		return types.TypeUnknown
+	}
+	typ := c.inferExpr(expr, expected)
+	c.info.ExprTypes[expr] = typ
+	return typ
+}
+
+func isUnsuffixedNumLit(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.IntLit:
+		return e.Suffix == ""
+	case *ast.FloatLit:
+		return e.Suffix == ""
 	default:
 		return false
 	}
 }
 
-func (c *checker) checkExpr(expr ast.Expr) types.Kind {
-	if expr == nil {
-		return types.Unknown
-	}
-	typ := c.inferExpr(expr)
-	c.info.ExprTypes[expr] = typ
-	return typ
-}
-
-func (c *checker) inferExpr(expr ast.Expr) types.Kind {
+func (c *checker) inferExpr(expr ast.Expr, expected *types.Type) *types.Type {
 	switch e := expr.(type) {
 	case *ast.IntLit:
-		maxMag := uint64(math.MaxInt64)
-		if e.Negated {
-			maxMag = uint64(math.MaxInt64) + 1
-		}
-		val, err := strconv.ParseUint(e.Raw, 10, 64)
-		if err != nil || val > maxMag {
-			c.error(
-				e.Span,
-				"E2009",
-				"integer literal out of i64 range",
-				"use a value between -9223372036854775808 and 9223372036854775807",
-			)
-			return types.Unknown
-		}
-		return types.I64
+		return c.checkIntLit(e, expected)
 
 	case *ast.FloatLit:
-		return types.F64
+		return c.checkFloatLit(e, expected)
 
 	case *ast.BoolLit:
-		return types.Bool
+		return types.TypeBool
 
 	case *ast.StringLit:
-		return types.Str
+		return types.TypeStr
 
 	case *ast.IdentExpr:
 		b, ok := c.scope.lookup(e.Name)
@@ -560,30 +1217,48 @@ func (c *checker) inferExpr(expr ast.Expr) types.Kind {
 				fmt.Sprintf("undefined variable '%s'", e.Name),
 				fmt.Sprintf("declare '%s' with 'let' before using it", e.Name),
 			)
-			return types.Unknown
+			return types.TypeUnknown
 		}
 		return b.typ
 
 	case *ast.UnaryExpr:
-		opType := c.checkExpr(e.Operand)
-		if opType == types.Unknown {
-			return types.Unknown
+		var opExpected *types.Type
+		switch e.Op {
+		case lexer.Minus:
+			if expected != nil && expected.IsNumeric() {
+				opExpected = expected
+			}
+		case lexer.Not:
+			opExpected = types.TypeBool
+		}
+		opType := c.checkExpr(e.Operand, opExpected)
+		if opType.Kind == types.Unknown {
+			return types.TypeUnknown
 		}
 		switch e.Op {
 		case lexer.Minus:
-			if opType == types.I64 || opType == types.F64 {
+			if opType.IsUnsignedInt() {
+				c.error(
+					e.Span,
+					"E2012",
+					fmt.Sprintf("unary '-' cannot be applied to unsigned integer type '%s'", opType.String()),
+					"cast to a signed integer type (e.g. 'as i64') before negating",
+				)
+				return types.TypeUnknown
+			}
+			if opType.IsSignedInt() || opType.IsFloat() {
 				return opType
 			}
 			c.error(
 				e.Span,
 				"E2004",
-				fmt.Sprintf("unary '-' requires 'i64' or 'f64', got '%s'", opType.String()),
-				"apply unary '-' only to numeric values",
+				fmt.Sprintf("unary '-' requires a signed numeric operand, got '%s'", opType.String()),
+				"apply unary '-' only to signed integer or floating-point values",
 			)
-			return types.Unknown
+			return types.TypeUnknown
 		case lexer.Not:
-			if opType == types.Bool {
-				return types.Bool
+			if opType.Kind == types.Bool {
+				return types.TypeBool
 			}
 			c.error(
 				e.Span,
@@ -591,149 +1266,347 @@ func (c *checker) inferExpr(expr ast.Expr) types.Kind {
 				fmt.Sprintf("unary 'not' requires 'bool', got '%s'", opType.String()),
 				"apply 'not' only to boolean expressions",
 			)
-			return types.Unknown
+			return types.TypeUnknown
 		default:
-			return types.Unknown
+			return types.TypeUnknown
 		}
 
 	case *ast.BinaryExpr:
-		lt := c.checkExpr(e.Left)
-		rt := c.checkExpr(e.Right)
-		if lt == types.Unknown || rt == types.Unknown {
-			return types.Unknown
-		}
-		return c.checkBinary(e, lt, rt)
+		return c.checkBinaryExpr(e, expected)
 
 	case *ast.CastExpr:
-		srcType := c.checkExpr(e.Value)
-		if e.TargetType == "" {
-			return types.Unknown
+		srcType := c.checkExpr(e.Value, nil)
+		if e.Target == nil {
+			return types.TypeUnknown
 		}
-		dstType, ok := types.Lookup(e.TargetType)
-		if !ok {
-			c.error(
-				e.Span,
-				"E2003",
-				fmt.Sprintf("unknown cast target type '%s'", e.TargetType),
-				"use 'i64' or 'f64'",
-			)
-			return types.Unknown
+		dstType := c.resolveType(e.Target, e.Span)
+		if dstType.Kind == types.Unknown {
+			return types.TypeUnknown
 		}
-		if dstType == types.Void {
-			c.error(
-				e.Span,
-				"E2003",
-				"cannot cast expression to 'void'",
-				"cast numeric values to 'i64' or 'f64'",
-			)
-			return types.Unknown
+		if dstType.Kind == types.Void {
+			c.error(e.Span, "E2003", "cannot cast expression to 'void'", "cast numeric values to a numeric type (i8..i64, u8..u64, f32, f64)")
+			return types.TypeUnknown
 		}
-		if srcType == types.Unknown {
+		if srcType.Kind == types.Unknown {
 			return dstType
 		}
-		if (srcType == types.I64 || srcType == types.F64) && (dstType == types.I64 || dstType == types.F64) {
+		if srcType.IsNumeric() && dstType.IsNumeric() {
 			return dstType
 		}
 		c.error(
 			e.Span,
 			"E2005",
 			fmt.Sprintf("cannot cast '%s' to '%s'", srcType.String(), dstType.String()),
-			"only numeric casts between 'i64' and 'f64' are supported in v0.1",
+			"only numeric casts between i8..i64, u8..u64, f32, and f64 are supported",
 		)
-		return types.Unknown
+		return types.TypeUnknown
 
 	case *ast.CallExpr:
-		argTypes := make([]types.Kind, len(e.Args))
-		for i, arg := range e.Args {
-			argTypes[i] = c.checkExpr(arg)
-		}
-		if isBuiltin(e.Callee) {
-			if len(e.Args) != 1 {
-				c.error(
-					e.Span,
-					"E2010",
-					fmt.Sprintf("builtin '%s' expects exactly 1 argument, got %d", e.Callee, len(e.Args)),
-					fmt.Sprintf("call '%s(expr)' with a single i64, f64, bool, or str argument", e.Callee),
-				)
-				return types.Void
-			}
-			if argTypes[0] == types.Void {
-				c.error(
-					e.Args[0].NodeSpan(),
-					"E2004",
-					fmt.Sprintf("builtin '%s' cannot accept a 'void' argument", e.Callee),
-					"pass an i64, f64, bool, or str expression",
-				)
-			}
-			return types.Void
-		}
+		return c.checkCallExpr(e, expected)
 
-		sig, ok := c.info.Funcs[e.Callee]
-		if !ok {
+	case *ast.MemberCallExpr:
+		return c.checkMemberCallExpr(e)
+
+	case *ast.StructLit:
+		return c.checkStructLit(e)
+
+	case *ast.FieldExpr:
+		return c.checkFieldExpr(e)
+
+	case *ast.IndexExpr:
+		objType := c.checkExpr(e.Object, nil)
+		idxType := c.checkExpr(e.Index, types.TypeI64)
+		if idxType.Kind != types.Unknown && idxType.Kind != types.I64 {
+			c.error(
+				e.Index.NodeSpan(),
+				"E2004",
+				fmt.Sprintf("index must be 'i64', got '%s'", idxType.String()),
+				expectedMismatchSuggestion(types.TypeI64, idxType),
+			)
+		}
+		if objType.Kind == types.Unknown {
+			return types.TypeUnknown
+		}
+		if objType.Kind != types.Array && objType.Kind != types.Slice {
 			c.error(
 				e.Span,
-				"E2001",
-				fmt.Sprintf("undefined function '%s'", e.Callee),
-				fmt.Sprintf("define 'fn %s(...)' before calling it", e.Callee),
+				"E2004",
+				fmt.Sprintf("cannot index into type '%s'", objType.String()),
+				"indexing is only supported on arrays '[T; N]' and slices '[]T'",
 			)
-			return types.Unknown
+			return types.TypeUnknown
 		}
-		if len(e.Args) != len(sig.Params) {
-			c.error(
-				e.Span,
-				"E2010",
-				fmt.Sprintf("function '%s' expects %d argument(s), got %d", e.Callee, len(sig.Params), len(e.Args)),
-				fmt.Sprintf("pass exactly %d argument(s) to '%s'", len(sig.Params), e.Callee),
-			)
-			return sig.Return
-		}
-		for i, paramType := range sig.Params {
-			if paramType != types.Unknown && argTypes[i] != types.Unknown && argTypes[i] != paramType {
-				c.error(
-					e.Args[i].NodeSpan(),
-					"E2004",
-					fmt.Sprintf("argument %d of '%s': expected '%s', got '%s'", i+1, e.Callee, paramType.String(), argTypes[i].String()),
-					expectedMismatchSuggestion(paramType, argTypes[i]),
-				)
+		return objType.Elem
+
+	case *ast.SliceExpr:
+		objType := c.checkExpr(e.Object, nil)
+		if e.Start != nil {
+			st := c.checkExpr(e.Start, types.TypeI64)
+			if st.Kind != types.Unknown && st.Kind != types.I64 {
+				c.error(e.Start.NodeSpan(), "E2004", fmt.Sprintf("slice start index must be 'i64', got '%s'", st.String()), expectedMismatchSuggestion(types.TypeI64, st))
 			}
 		}
-		return sig.Return
+		if e.End != nil {
+			et := c.checkExpr(e.End, types.TypeI64)
+			if et.Kind != types.Unknown && et.Kind != types.I64 {
+				c.error(e.End.NodeSpan(), "E2004", fmt.Sprintf("slice end index must be 'i64', got '%s'", et.String()), expectedMismatchSuggestion(types.TypeI64, et))
+			}
+		}
+		if objType.Kind == types.Unknown {
+			return types.TypeUnknown
+		}
+		if objType.Kind != types.Array && objType.Kind != types.Slice {
+			c.error(
+				e.Span,
+				"E2004",
+				fmt.Sprintf("cannot slice value of type '%s'", objType.String()),
+				"slicing is only supported on arrays '[T; N]' and slices '[]T'",
+			)
+			return types.TypeUnknown
+		}
+		return types.NewSlice(objType.Elem)
+
+	case *ast.ArrayLit:
+		return c.checkArrayLit(e, expected)
+
+	case *ast.ArrayRepeatLit:
+		return c.checkArrayRepeatLit(e, expected)
+
+	case *ast.TryExpr:
+		return c.checkTryExpr(e)
+
+	case *ast.MatchExpr:
+		t, _ := c.checkMatch(e, true, expected)
+		return t
 
 	default:
-		return types.Unknown
+		return types.TypeUnknown
 	}
 }
 
-func (c *checker) checkBinary(e *ast.BinaryExpr, lt, rt types.Kind) types.Kind {
+func (c *checker) checkIntLit(e *ast.IntLit, expected *types.Type) *types.Type {
+	if e.Suffix != "" {
+		st, ok := types.LookupPrimitive(e.Suffix)
+		if !ok || !st.IsNumeric() {
+			c.error(
+				e.Span,
+				"E2009",
+				fmt.Sprintf("invalid numeric literal suffix '%s'", e.Suffix),
+				"use one of: i8, i16, i32, i64, u8, u16, u32, u64, f32, f64",
+			)
+			return types.TypeUnknown
+		}
+		if st.IsFloat() {
+			raw := e.Raw
+			if e.Negated {
+				raw = "-" + raw
+			}
+			bitSize := 64
+			if st.Kind == types.F32 {
+				bitSize = 32
+			}
+			if _, err := strconv.ParseFloat(raw, bitSize); err != nil {
+				c.error(e.Span, "E2009", fmt.Sprintf("float literal out of %s range", st.String()), "use a representable floating-point value")
+				return types.TypeUnknown
+			}
+			return st
+		}
+		if !c.checkIntRange(e.Raw, e.Negated, st, e.Span) {
+			return types.TypeUnknown
+		}
+		return st
+	}
+
+	target := types.TypeI64
+	if expected != nil && expected.IsInt() {
+		target = expected
+	}
+	if !c.checkIntRange(e.Raw, e.Negated, target, e.Span) {
+		return types.TypeUnknown
+	}
+	return target
+}
+
+func (c *checker) checkIntRange(raw string, negated bool, target *types.Type, span diag.Span) bool {
+	if target.IsUnsignedInt() {
+		if negated {
+			c.error(
+				span,
+				"E2009",
+				fmt.Sprintf("negative integer literal out of %s range", target.String()),
+				fmt.Sprintf("use a non-negative value for unsigned type '%s'", target.String()),
+			)
+			return false
+		}
+		var maxVal uint64
+		switch target.Kind {
+		case types.U8:
+			maxVal = math.MaxUint8
+		case types.U16:
+			maxVal = math.MaxUint16
+		case types.U32:
+			maxVal = math.MaxUint32
+		case types.U64:
+			maxVal = math.MaxUint64
+		}
+		val, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil || val > maxVal {
+			c.error(
+				span,
+				"E2009",
+				fmt.Sprintf("integer literal out of %s range", target.String()),
+				fmt.Sprintf("use a value between 0 and %d", maxVal),
+			)
+			return false
+		}
+		return true
+	}
+
+	var maxPos uint64
+	var minNeg uint64
+	var minStr string
+	switch target.Kind {
+	case types.I8:
+		maxPos = math.MaxInt8
+		minNeg = uint64(math.MaxInt8) + 1
+		minStr = "-128"
+	case types.I16:
+		maxPos = math.MaxInt16
+		minNeg = uint64(math.MaxInt16) + 1
+		minStr = "-32768"
+	case types.I32:
+		maxPos = math.MaxInt32
+		minNeg = uint64(math.MaxInt32) + 1
+		minStr = "-2147483648"
+	case types.I64:
+		maxPos = math.MaxInt64
+		minNeg = uint64(math.MaxInt64) + 1
+		minStr = "-9223372036854775808"
+	default:
+		return false
+	}
+	maxMag := maxPos
+	if negated {
+		maxMag = minNeg
+	}
+	val, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || val > maxMag {
+		c.error(
+			span,
+			"E2009",
+			fmt.Sprintf("integer literal out of %s range", target.String()),
+			fmt.Sprintf("use a value between %s and %d", minStr, maxPos),
+		)
+		return false
+	}
+	return true
+}
+
+func (c *checker) checkFloatLit(e *ast.FloatLit, expected *types.Type) *types.Type {
+	if e.Suffix != "" {
+		if e.Suffix == "f32" {
+			return types.TypeF32
+		}
+		if e.Suffix == "f64" {
+			return types.TypeF64
+		}
+		c.error(
+			e.Span,
+			"E2009",
+			fmt.Sprintf("invalid float literal suffix '%s'", e.Suffix),
+			"use 'f32' or 'f64' as a float literal suffix",
+		)
+		return types.TypeUnknown
+	}
+	if expected != nil && expected.IsFloat() {
+		return expected
+	}
+	return types.TypeF64
+}
+
+func (c *checker) checkBinaryExpr(e *ast.BinaryExpr, expected *types.Type) *types.Type {
+	var lt, rt *types.Type
+
 	switch e.Op {
 	case lexer.Plus, lexer.Minus, lexer.Star, lexer.Slash, lexer.Percent:
-		if lt != rt {
+		if expected != nil && expected.IsNumeric() {
+			lt = c.checkExpr(e.Left, expected)
+			rt = c.checkExpr(e.Right, expected)
+		} else if isUnsuffixedNumLit(e.Left) && !isUnsuffixedNumLit(e.Right) {
+			rt = c.checkExpr(e.Right, nil)
+			var lexp *types.Type
+			if rt.IsNumeric() {
+				lexp = rt
+			}
+			lt = c.checkExpr(e.Left, lexp)
+		} else {
+			lt = c.checkExpr(e.Left, nil)
+			var rexp *types.Type
+			if lt.IsNumeric() {
+				rexp = lt
+			}
+			rt = c.checkExpr(e.Right, rexp)
+		}
+	case lexer.EqEq, lexer.BangEq, lexer.Lt, lexer.LtEq, lexer.Gt, lexer.GtEq:
+		if isUnsuffixedNumLit(e.Left) && !isUnsuffixedNumLit(e.Right) {
+			rt = c.checkExpr(e.Right, nil)
+			var lexp *types.Type
+			if rt.IsNumeric() {
+				lexp = rt
+			}
+			lt = c.checkExpr(e.Left, lexp)
+		} else {
+			lt = c.checkExpr(e.Left, nil)
+			var rexp *types.Type
+			if lt.IsNumeric() {
+				rexp = lt
+			}
+			rt = c.checkExpr(e.Right, rexp)
+		}
+	case lexer.And, lexer.Or:
+		lt = c.checkExpr(e.Left, types.TypeBool)
+		rt = c.checkExpr(e.Right, types.TypeBool)
+	default:
+		lt = c.checkExpr(e.Left, nil)
+		rt = c.checkExpr(e.Right, nil)
+	}
+
+	if lt.Kind == types.Unknown || rt.Kind == types.Unknown {
+		return types.TypeUnknown
+	}
+	return c.checkBinary(e, lt, rt)
+}
+
+func (c *checker) checkBinary(e *ast.BinaryExpr, lt, rt *types.Type) *types.Type {
+	switch e.Op {
+	case lexer.Plus, lexer.Minus, lexer.Star, lexer.Slash, lexer.Percent:
+		if !lt.Equal(rt) {
 			c.error(
 				e.Span,
 				"E2004",
 				fmt.Sprintf("mismatched operand types for '%s': '%s' and '%s'", e.Op.String(), lt.String(), rt.String()),
 				numericMismatchSuggestion(lt, rt),
 			)
-			return types.Unknown
+			return types.TypeUnknown
 		}
 		if e.Op == lexer.Percent {
-			if lt != types.I64 {
+			if !lt.IsInt() {
 				c.error(
 					e.Span,
 					"E2012",
-					fmt.Sprintf("operator '%%' is only supported for 'i64', got '%s'", lt.String()),
-					"use 'i64' operands for modulo",
+					fmt.Sprintf("operator '%%' is only supported for integer types, got '%s'", lt.String()),
+					"use integer operands (i8..i64 or u8..u64) for modulo",
 				)
-				return types.Unknown
+				return types.TypeUnknown
 			}
-			return types.I64
-		}
-		if lt == types.I64 || lt == types.F64 {
 			return lt
 		}
-		suggestion := fmt.Sprintf("operator '%s' requires 'i64' or 'f64' operands", e.Op.String())
-		if lt == types.Str {
-			suggestion = "strings only support '==' and '!=' in v0.1"
+		if lt.IsNumeric() {
+			return lt
+		}
+		suggestion := fmt.Sprintf("operator '%s' requires numeric operands", e.Op.String())
+		if lt.Kind == types.Str {
+			suggestion = "strings only support '==' and '!=' in v0.2"
 		}
 		c.error(
 			e.Span,
@@ -741,45 +1614,53 @@ func (c *checker) checkBinary(e *ast.BinaryExpr, lt, rt types.Kind) types.Kind {
 			fmt.Sprintf("operator '%s' is not supported for type '%s'", e.Op.String(), lt.String()),
 			suggestion,
 		)
-		return types.Unknown
+		return types.TypeUnknown
 
 	case lexer.EqEq, lexer.BangEq:
-		if lt != rt {
+		if !lt.Equal(rt) {
 			c.error(
 				e.Span,
 				"E2004",
 				fmt.Sprintf("mismatched operand types for '%s': '%s' and '%s'", e.Op.String(), lt.String(), rt.String()),
 				numericMismatchSuggestion(lt, rt),
 			)
-			return types.Unknown
+			return types.TypeUnknown
 		}
-		if lt == types.Void {
+		if !c.info.Registry.IsEqualityComparable(lt) {
+			suggestion := "compare primitive values or unit-only enums"
+			if lt.Kind == types.Enum {
+				suggestion = "payload enums are not equality-comparable in v0.2; use 'match' instead"
+			} else if lt.Kind == types.Result {
+				suggestion = "Result is not equality-comparable in v0.2; use 'match' instead"
+			} else if lt.Kind == types.Struct || lt.Kind == types.Array || lt.Kind == types.Slice {
+				suggestion = fmt.Sprintf("'%s' is not equality-comparable in v0.2; compare its fields or elements explicitly", lt.String())
+			}
 			c.error(
 				e.Span,
-				"E2004",
-				fmt.Sprintf("cannot compare 'void' values with '%s'", e.Op.String()),
-				"compare values of type i64, f64, bool, or str",
+				"E2012",
+				fmt.Sprintf("cannot compare '%s' values with '%s'", lt.String(), e.Op.String()),
+				suggestion,
 			)
-			return types.Unknown
+			return types.TypeUnknown
 		}
-		return types.Bool
+		return types.TypeBool
 
 	case lexer.Lt, lexer.LtEq, lexer.Gt, lexer.GtEq:
-		if lt != rt {
+		if !lt.Equal(rt) {
 			c.error(
 				e.Span,
 				"E2004",
 				fmt.Sprintf("mismatched operand types for '%s': '%s' and '%s'", e.Op.String(), lt.String(), rt.String()),
 				numericMismatchSuggestion(lt, rt),
 			)
-			return types.Unknown
+			return types.TypeUnknown
 		}
-		if lt == types.I64 || lt == types.F64 {
-			return types.Bool
+		if lt.IsNumeric() {
+			return types.TypeBool
 		}
-		suggestion := fmt.Sprintf("operator '%s' requires 'i64' or 'f64' operands", e.Op.String())
-		if lt == types.Str {
-			suggestion = "strings only support '==' and '!=' in v0.1"
+		suggestion := fmt.Sprintf("operator '%s' requires numeric operands", e.Op.String())
+		if lt.Kind == types.Str {
+			suggestion = "strings only support '==' and '!=' in v0.2"
 		}
 		c.error(
 			e.Span,
@@ -787,38 +1668,792 @@ func (c *checker) checkBinary(e *ast.BinaryExpr, lt, rt types.Kind) types.Kind {
 			fmt.Sprintf("operator '%s' is not supported for type '%s'", e.Op.String(), lt.String()),
 			suggestion,
 		)
-		return types.Unknown
+		return types.TypeUnknown
 
 	case lexer.And, lexer.Or:
-		if lt != types.Bool || rt != types.Bool {
+		if lt.Kind != types.Bool || rt.Kind != types.Bool {
 			c.error(
 				e.Span,
 				"E2004",
 				fmt.Sprintf("operator '%s' requires 'bool' operands, got '%s' and '%s'", e.Op.String(), lt.String(), rt.String()),
 				"use boolean expressions with 'and' / 'or'",
 			)
-			return types.Unknown
+			return types.TypeUnknown
 		}
-		return types.Bool
+		return types.TypeBool
 
 	default:
-		return types.Unknown
+		return types.TypeUnknown
 	}
 }
 
-func numericMismatchSuggestion(left, right types.Kind) string {
-	if (left == types.I64 && right == types.F64) || (left == types.F64 && right == types.I64) {
-		return "convert operands explicitly with 'as f64' or 'as i64'"
+func (c *checker) checkCallExpr(e *ast.CallExpr, expected *types.Type) *types.Type {
+	// Built-in Result constructors Ok(v) and Err(e).
+	if e.Callee == "Ok" || e.Callee == "Err" {
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(
+				e.Span,
+				"E2010",
+				fmt.Sprintf("'%s' expects exactly 1 argument, got %d", e.Callee, len(e.Args)),
+				fmt.Sprintf("call '%s(expr)' with a single payload value", e.Callee),
+			)
+			return types.TypeUnknown
+		}
+		if expected == nil || expected.Kind != types.Result {
+			c.checkExpr(e.Args[0], nil)
+			c.error(
+				e.Span,
+				"E2016",
+				fmt.Sprintf("'%s(...)' requires a contextual Result<T, E> type", e.Callee),
+				fmt.Sprintf("add an explicit type annotation such as 'let r: Result<T, E> = %s(...)'", e.Callee),
+			)
+			return types.TypeUnknown
+		}
+		payloadExpected := expected.Ok
+		if e.Callee == "Err" {
+			payloadExpected = expected.Err
+		}
+		argType := c.checkExpr(e.Args[0], payloadExpected)
+		if argType.Kind != types.Unknown && !argType.Equal(payloadExpected) {
+			c.error(
+				e.Args[0].NodeSpan(),
+				"E2004",
+				fmt.Sprintf("'%s' payload mismatch: expected '%s', got '%s'", e.Callee, payloadExpected.String(), argType.String()),
+				expectedMismatchSuggestion(payloadExpected, argType),
+			)
+		}
+		return expected
+	}
+
+	// Built-in print / println.
+	if isPrintBuiltin(e.Callee) {
+		argTypes := make([]*types.Type, len(e.Args))
+		for i, arg := range e.Args {
+			argTypes[i] = c.checkExpr(arg, nil)
+		}
+		if len(e.Args) != 1 {
+			c.error(
+				e.Span,
+				"E2010",
+				fmt.Sprintf("builtin '%s' expects exactly 1 argument, got %d", e.Callee, len(e.Args)),
+				fmt.Sprintf("call '%s(expr)' with a single numeric, bool, or str argument", e.Callee),
+			)
+			return types.TypeVoid
+		}
+		at := argTypes[0]
+		if at.Kind != types.Unknown && !at.IsNumeric() && at.Kind != types.Bool && at.Kind != types.Str {
+			c.error(
+				e.Args[0].NodeSpan(),
+				"E2004",
+				fmt.Sprintf("builtin '%s' cannot print value of type '%s'", e.Callee, at.String()),
+				"pass a numeric value (i8..i64, u8..u64, f32, f64), bool, or str",
+			)
+		}
+		return types.TypeVoid
+	}
+
+	sig, ok := c.info.Funcs[e.Callee]
+	if !ok {
+		for _, arg := range e.Args {
+			c.checkExpr(arg, nil)
+		}
+		c.error(
+			e.Span,
+			"E2001",
+			fmt.Sprintf("undefined function '%s'", e.Callee),
+			fmt.Sprintf("define 'fn %s(...)' before calling it", e.Callee),
+		)
+		return types.TypeUnknown
+	}
+	if len(e.Args) != len(sig.Params) {
+		for _, arg := range e.Args {
+			c.checkExpr(arg, nil)
+		}
+		c.error(
+			e.Span,
+			"E2010",
+			fmt.Sprintf("function '%s' expects %d argument(s), got %d", e.Callee, len(sig.Params), len(e.Args)),
+			fmt.Sprintf("pass exactly %d argument(s) to '%s'", len(sig.Params), e.Callee),
+		)
+		return sig.Return
+	}
+	for i, paramType := range sig.Params {
+		var pexp *types.Type
+		if paramType.Kind != types.Unknown {
+			pexp = paramType
+		}
+		argType := c.checkExpr(e.Args[i], pexp)
+		if paramType.Kind == types.Unknown || argType.Kind == types.Unknown {
+			continue
+		}
+		if paramType.Kind == types.Slice && argType.Kind == types.Array && paramType.Elem.Equal(argType.Elem) {
+			c.info.SliceAutoCoerce[e.Args[i]] = true
+			c.checkSliceSource(e.Args[i], sig.ParamModes[i], e.Args[i].NodeSpan())
+			continue
+		}
+		if paramType.Kind == types.Slice && argType.Kind == types.Slice && paramType.Elem.Equal(argType.Elem) {
+			c.checkSliceSource(e.Args[i], sig.ParamModes[i], e.Args[i].NodeSpan())
+			continue
+		}
+		if !argType.Equal(paramType) {
+			c.error(
+				e.Args[i].NodeSpan(),
+				"E2004",
+				fmt.Sprintf("argument %d of '%s': expected '%s', got '%s'", i+1, e.Callee, paramType.String(), argType.String()),
+				expectedMismatchSuggestion(paramType, argType),
+			)
+		}
+	}
+	return sig.Return
+}
+
+func (c *checker) checkMemberCallExpr(e *ast.MemberCallExpr) *types.Type {
+	if ident, ok := e.Object.(*ast.IdentExpr); ok {
+		if _, inScope := c.scope.lookup(ident.Name); !inScope {
+			if enumDef, isEnum := c.info.Registry.LookupEnum(ident.Name); isEnum {
+				c.info.ExprTypes[e.Object] = types.NewEnum(enumDef.Name)
+				v, ok := enumDef.Variant(e.Name)
+				if !ok {
+					for _, arg := range e.Args {
+						c.checkExpr(arg, nil)
+					}
+					c.error(
+						e.Span,
+						"E2014",
+						fmt.Sprintf("enum '%s' has no variant '%s'", enumDef.Name, e.Name),
+						"check the variant name in the enum declaration",
+					)
+					return types.TypeUnknown
+				}
+				if v.Payload == nil {
+					for _, arg := range e.Args {
+						c.checkExpr(arg, nil)
+					}
+					c.error(
+						e.Span,
+						"E2014",
+						fmt.Sprintf("unit enum variant '%s.%s' does not take a payload", enumDef.Name, v.Name),
+						fmt.Sprintf("write '%s.%s' without parentheses", enumDef.Name, v.Name),
+					)
+					return types.NewEnum(enumDef.Name)
+				}
+				if len(e.Args) != 1 {
+					for _, arg := range e.Args {
+						c.checkExpr(arg, nil)
+					}
+					c.error(
+						e.Span,
+						"E2010",
+						fmt.Sprintf("enum variant '%s.%s' expects 1 payload argument, got %d", enumDef.Name, v.Name, len(e.Args)),
+						fmt.Sprintf("construct as '%s.%s(value)'", enumDef.Name, v.Name),
+					)
+					return types.NewEnum(enumDef.Name)
+				}
+				argType := c.checkExpr(e.Args[0], v.Payload)
+				if argType.Kind != types.Unknown && v.Payload.Kind != types.Unknown && !argType.Equal(v.Payload) {
+					c.error(
+						e.Args[0].NodeSpan(),
+						"E2004",
+						fmt.Sprintf("enum variant '%s.%s' payload mismatch: expected '%s', got '%s'", enumDef.Name, v.Name, v.Payload.String(), argType.String()),
+						expectedMismatchSuggestion(v.Payload, argType),
+					)
+				}
+				return types.NewEnum(enumDef.Name)
+			}
+		}
+	}
+
+	c.checkExpr(e.Object, nil)
+	for _, arg := range e.Args {
+		c.checkExpr(arg, nil)
+	}
+	c.error(
+		e.Span,
+		"E2014",
+		"Kora does not have OOP methods; call a plain function or enum variant constructor",
+		fmt.Sprintf("define a plain function '%s(obj, ...)' instead", e.Name),
+	)
+	return types.TypeUnknown
+}
+
+func (c *checker) checkStructLit(e *ast.StructLit) *types.Type {
+	def, ok := c.info.Registry.LookupStruct(e.TypeName)
+	if !ok {
+		for _, f := range e.Fields {
+			c.checkExpr(f.Value, nil)
+		}
+		if _, isEnum := c.info.Registry.LookupEnum(e.TypeName); isEnum {
+			c.error(e.Span, "E2014", fmt.Sprintf("'%s' is an enum, not a struct", e.TypeName), fmt.Sprintf("construct an enum variant with '%s.Variant' or '%s.Variant(val)'", e.TypeName, e.TypeName))
+		} else {
+			c.error(e.Span, "E2003", fmt.Sprintf("unknown struct type '%s'", e.TypeName), fmt.Sprintf("declare 'struct %s { ... }' before constructing it", e.TypeName))
+		}
+		return types.TypeUnknown
+	}
+
+	seen := make(map[string]bool, len(e.Fields))
+	for _, f := range e.Fields {
+		if seen[f.Name] {
+			c.error(
+				f.Span,
+				"E2002",
+				fmt.Sprintf("duplicate field '%s' in '%s' literal", f.Name, e.TypeName),
+				fmt.Sprintf("specify field '%s' only once", f.Name),
+			)
+			c.checkExpr(f.Value, nil)
+			continue
+		}
+		seen[f.Name] = true
+		sf, exists := def.Field(f.Name)
+		if !exists {
+			c.error(
+				f.Span,
+				"E2014",
+				fmt.Sprintf("struct '%s' has no field '%s'", e.TypeName, f.Name),
+				"remove the unknown field or add it to the struct declaration",
+			)
+			c.checkExpr(f.Value, nil)
+			continue
+		}
+		vt := c.checkExpr(f.Value, sf.Type)
+		if vt.Kind != types.Unknown && sf.Type.Kind != types.Unknown && !vt.Equal(sf.Type) {
+			c.error(
+				f.Value.NodeSpan(),
+				"E2004",
+				fmt.Sprintf("field '%s.%s': expected '%s', got '%s'", e.TypeName, f.Name, sf.Type.String(), vt.String()),
+				expectedMismatchSuggestion(sf.Type, vt),
+			)
+		}
+	}
+
+	for _, sf := range def.Fields {
+		if !seen[sf.Name] {
+			c.error(
+				e.Span,
+				"E2014",
+				fmt.Sprintf("missing field '%s' in '%s' literal", sf.Name, e.TypeName),
+				fmt.Sprintf("initialize field '%s: <%s>'", sf.Name, sf.Type.String()),
+			)
+		}
+	}
+	return types.NewStruct(e.TypeName)
+}
+
+func (c *checker) checkFieldExpr(e *ast.FieldExpr) *types.Type {
+	if ident, ok := e.Object.(*ast.IdentExpr); ok {
+		if _, inScope := c.scope.lookup(ident.Name); !inScope {
+			if enumDef, isEnum := c.info.Registry.LookupEnum(ident.Name); isEnum {
+				c.info.ExprTypes[e.Object] = types.NewEnum(enumDef.Name)
+				v, ok := enumDef.Variant(e.Field)
+				if !ok {
+					c.error(
+						e.Span,
+						"E2014",
+						fmt.Sprintf("enum '%s' has no variant '%s'", enumDef.Name, e.Field),
+						"check the variant name in the enum declaration",
+					)
+					return types.TypeUnknown
+				}
+				if v.Payload != nil {
+					c.error(
+						e.Span,
+						"E2014",
+						fmt.Sprintf("enum variant '%s.%s' requires a payload of type '%s'", enumDef.Name, v.Name, v.Payload.String()),
+						fmt.Sprintf("construct it as '%s.%s(value)'", enumDef.Name, v.Name),
+					)
+					return types.TypeUnknown
+				}
+				return types.NewEnum(enumDef.Name)
+			}
+		}
+	}
+
+	objType := c.checkExpr(e.Object, nil)
+	if objType.Kind == types.Unknown {
+		return types.TypeUnknown
+	}
+	if objType.Kind == types.Array || objType.Kind == types.Slice {
+		if e.Field == "len" {
+			return types.TypeI64
+		}
+		c.error(
+			e.Span,
+			"E2014",
+			fmt.Sprintf("type '%s' has no field '%s'", objType.String(), e.Field),
+			"arrays and slices only expose '.len'",
+		)
+		return types.TypeUnknown
+	}
+	if objType.Kind == types.Struct {
+		def, _ := c.info.Registry.LookupStruct(objType.Name)
+		sf, ok := def.Field(e.Field)
+		if !ok {
+			c.error(
+				e.Span,
+				"E2014",
+				fmt.Sprintf("struct '%s' has no field '%s'", objType.Name, e.Field),
+				"check the field name in the struct declaration",
+			)
+			return types.TypeUnknown
+		}
+		return sf.Type
+	}
+	c.error(
+		e.Span,
+		"E2014",
+		fmt.Sprintf("cannot access field '%s' on type '%s'", e.Field, objType.String()),
+		"field access is only supported on structs, arrays/slices ('.len'), and unit enum variants",
+	)
+	return types.TypeUnknown
+}
+
+func (c *checker) checkArrayLit(e *ast.ArrayLit, expected *types.Type) *types.Type {
+	if len(e.Elems) == 0 {
+		c.error(e.Span, "E2003", "empty array literals are not allowed in v0.2", "provide at least one element")
+		return types.TypeUnknown
+	}
+
+	var elemExpected *types.Type
+	if expected != nil {
+		if expected.Kind == types.Array {
+			elemExpected = expected.Elem
+			if len(e.Elems) != expected.Len {
+				c.error(
+					e.Span,
+					"E2004",
+					fmt.Sprintf("array length mismatch: expected %d element(s), got %d", expected.Len, len(e.Elems)),
+					fmt.Sprintf("provide exactly %d element(s)", expected.Len),
+				)
+			}
+		} else if expected.Kind == types.Slice {
+			elemExpected = expected.Elem
+		}
+	}
+
+	elemType := c.checkExpr(e.Elems[0], elemExpected)
+	if elemExpected == nil && elemType.Kind != types.Unknown {
+		elemExpected = elemType
+	}
+	for i := 1; i < len(e.Elems); i++ {
+		et := c.checkExpr(e.Elems[i], elemExpected)
+		if elemType.Kind == types.Unknown && et.Kind != types.Unknown {
+			elemType = et
+			if elemExpected == nil {
+				elemExpected = et
+			}
+			continue
+		}
+		if et.Kind != types.Unknown && elemType.Kind != types.Unknown && !et.Equal(elemType) {
+			c.error(
+				e.Elems[i].NodeSpan(),
+				"E2004",
+				fmt.Sprintf("array element type mismatch: expected '%s', got '%s'", elemType.String(), et.String()),
+				expectedMismatchSuggestion(elemType, et),
+			)
+		}
+	}
+
+	if elemType.Kind == types.Void {
+		c.error(e.Span, "E2003", "array element type cannot be 'void'", "use a concrete value type")
+		return types.TypeUnknown
+	}
+	if elemType.Kind != types.Unknown && c.info.Registry.TypeContainsSlice(elemType) {
+		c.error(e.Span, "E2013", fmt.Sprintf("arrays cannot contain slice type '%s' in v0.2", elemType.String()), "arrays of slices ([[]T; N]) are forbidden in v0.2")
+		return types.TypeUnknown
+	}
+	if elemType.Kind == types.Unknown {
+		return types.TypeUnknown
+	}
+	return types.NewArray(elemType, len(e.Elems))
+}
+
+func (c *checker) checkArrayRepeatLit(e *ast.ArrayRepeatLit, expected *types.Type) *types.Type {
+	count, ok := c.parsePositiveLen(e.CountRaw, e.Span, "array repeat count")
+
+	var elemExpected *types.Type
+	if expected != nil {
+		if expected.Kind == types.Array {
+			elemExpected = expected.Elem
+			if ok && count != expected.Len {
+				c.error(
+					e.Span,
+					"E2004",
+					fmt.Sprintf("array length mismatch: expected %d element(s), got %d", expected.Len, count),
+					fmt.Sprintf("use repeat count %d", expected.Len),
+				)
+			}
+		} else if expected.Kind == types.Slice {
+			elemExpected = expected.Elem
+		}
+	}
+
+	valType := c.checkExpr(e.Value, elemExpected)
+	if valType.Kind == types.Void {
+		c.error(e.Span, "E2003", "array element type cannot be 'void'", "use a concrete value type")
+		return types.TypeUnknown
+	}
+	if valType.Kind != types.Unknown && c.info.Registry.TypeContainsSlice(valType) {
+		c.error(e.Span, "E2013", fmt.Sprintf("arrays cannot contain slice type '%s' in v0.2", valType.String()), "arrays of slices ([[]T; N]) are forbidden in v0.2")
+		return types.TypeUnknown
+	}
+	if valType.Kind == types.Unknown || !ok {
+		return types.TypeUnknown
+	}
+	return types.NewArray(valType, count)
+}
+
+func (c *checker) checkTryExpr(e *ast.TryExpr) *types.Type {
+	valType := c.checkExpr(e.Value, nil)
+	if valType.Kind == types.Unknown {
+		return types.TypeUnknown
+	}
+	if valType.Kind != types.Result {
+		c.error(
+			e.Span,
+			"E2016",
+			fmt.Sprintf("operator '?' requires a Result<T, E> expression, got '%s'", valType.String()),
+			"apply '?' only to expressions of type Result<T, E>",
+		)
+		return types.TypeUnknown
+	}
+	if c.curFunc == nil || c.curFunc.Return.Kind != types.Result {
+		c.error(
+			e.Span,
+			"E2016",
+			"operator '?' can only be used inside a function returning Result<_, E>",
+			"change the enclosing function return type to Result<..., E> or handle the error with 'match'",
+		)
+		return valType.Ok
+	}
+	if !valType.Err.Equal(c.curFunc.Return.Err) {
+		c.error(
+			e.Span,
+			"E2016",
+			fmt.Sprintf("incompatible error type for '?': got '%s', enclosing function returns error type '%s'", valType.Err.String(), c.curFunc.Return.Err.String()),
+			"match the error explicitly and convert it to the enclosing function's error type",
+		)
+	}
+	return valType.Ok
+}
+
+// --- Match Checking & Exhaustiveness ---
+
+func (c *checker) checkMatch(m *ast.MatchExpr, isValue bool, expected *types.Type) (*types.Type, flowResult) {
+	c.info.MatchArmValues[m] = isValue
+	subjectType := c.checkExpr(m.Subject, nil)
+
+	if len(m.Arms) == 0 {
+		c.error(m.Span, "E2015", "match expression must have at least one arm", "add arms covering every variant or a '_' wildcard arm")
+		return types.TypeUnknown, flowResult{}
+	}
+
+	var enumDef *types.EnumDef
+	subjectSupported := false
+	switch subjectType.Kind {
+	case types.Enum:
+		enumDef, subjectSupported = c.info.Registry.LookupEnum(subjectType.Name)
+	case types.Result, types.Bool, types.Unknown:
+		subjectSupported = true
+	default:
+		c.error(
+			m.Subject.NodeSpan(),
+			"E2015",
+			fmt.Sprintf("cannot match on type '%s'", subjectType.String()),
+			"match supports enum, Result<T, E>, and bool in v0.2",
+		)
+	}
+
+	seenWildcard := false
+	seenVariants := make(map[string]bool)
+	seenOk := false
+	seenErr := false
+	seenTrue := false
+	seenFalse := false
+
+	var unified *types.Type
+	if isValue && expected != nil && expected.Kind != types.Unknown {
+		unified = expected
+	}
+
+	allReturn := true
+	allDiverge := true
+	sawAnyValueArm := false
+
+	for i := range m.Arms {
+		arm := &m.Arms[i]
+		prevScope := c.scope
+		armScope := newScope(prevScope)
+		c.scope = armScope
+
+		pat := arm.Pattern
+		if seenWildcard {
+			c.error(
+				pat.Span,
+				"E2015",
+				"unreachable match arm after wildcard '_'",
+				"move '_' to the last arm or remove the unreachable arm",
+			)
+		}
+
+		if pat.Kind == ast.PatternWildcard {
+			if seenWildcard {
+				c.error(pat.Span, "E2015", "duplicate wildcard '_' arm in match", "keep only a single '_' arm at the end")
+			}
+			seenWildcard = true
+		} else if subjectSupported && subjectType.Kind != types.Unknown {
+			switch subjectType.Kind {
+			case types.Enum:
+				if pat.Kind != ast.PatternEnumVariant {
+					c.error(pat.Span, "E2015", fmt.Sprintf("invalid pattern for enum '%s'", enumDef.Name), fmt.Sprintf("use '%s.Variant' or '_'", enumDef.Name))
+					break
+				}
+				if pat.EnumName != enumDef.Name {
+					c.error(pat.Span, "E2015", fmt.Sprintf("pattern enum '%s' does not match subject enum '%s'", pat.EnumName, enumDef.Name), fmt.Sprintf("use '%s.<Variant>'", enumDef.Name))
+					break
+				}
+				v, ok := enumDef.Variant(pat.Variant)
+				if !ok {
+					c.error(pat.Span, "E2015", fmt.Sprintf("enum '%s' has no variant '%s'", enumDef.Name, pat.Variant), "check the variant name in the enum declaration")
+					break
+				}
+				if seenVariants[v.Name] {
+					c.error(pat.Span, "E2015", fmt.Sprintf("duplicate match pattern for '%s.%s'", enumDef.Name, v.Name), "remove the duplicate arm")
+				}
+				seenVariants[v.Name] = true
+				if v.Payload == nil {
+					if pat.Binding != "" {
+						c.error(pat.Span, "E2015", fmt.Sprintf("unit variant '%s.%s' does not carry a payload to bind", enumDef.Name, v.Name), fmt.Sprintf("write '%s.%s' without parentheses", enumDef.Name, v.Name))
+					}
+				} else if pat.Binding != "" {
+					armScope.vars[pat.Binding] = binding{
+						name:    pat.Binding,
+						typ:     v.Payload,
+						mutable: false,
+						node:    arm,
+						span:    pat.Span,
+					}
+					c.info.VarTypes[arm] = v.Payload
+				}
+
+			case types.Result:
+				switch pat.Kind {
+				case ast.PatternResultOk:
+					if seenOk {
+						c.error(pat.Span, "E2015", "duplicate 'Ok' pattern in match", "remove the duplicate arm")
+					}
+					seenOk = true
+					if pat.Binding != "" {
+						armScope.vars[pat.Binding] = binding{
+							name:    pat.Binding,
+							typ:     subjectType.Ok,
+							mutable: false,
+							node:    arm,
+							span:    pat.Span,
+						}
+						c.info.VarTypes[arm] = subjectType.Ok
+					}
+				case ast.PatternResultErr:
+					if seenErr {
+						c.error(pat.Span, "E2015", "duplicate 'Err' pattern in match", "remove the duplicate arm")
+					}
+					seenErr = true
+					if pat.Binding != "" {
+						armScope.vars[pat.Binding] = binding{
+							name:    pat.Binding,
+							typ:     subjectType.Err,
+							mutable: false,
+							node:    arm,
+							span:    pat.Span,
+						}
+						c.info.VarTypes[arm] = subjectType.Err
+					}
+				default:
+					c.error(pat.Span, "E2015", "invalid pattern for Result", "use 'Ok(v)', 'Err(e)', or '_'")
+				}
+
+			case types.Bool:
+				if pat.Kind != ast.PatternBool {
+					c.error(pat.Span, "E2015", "invalid pattern for 'bool'", "use 'true', 'false', or '_'")
+					break
+				}
+				if pat.BoolVal {
+					if seenTrue {
+						c.error(pat.Span, "E2015", "duplicate 'true' pattern in match", "remove the duplicate arm")
+					}
+					seenTrue = true
+				} else {
+					if seenFalse {
+						c.error(pat.Span, "E2015", "duplicate 'false' pattern in match", "remove the duplicate arm")
+					}
+					seenFalse = true
+				}
+			}
+		}
+
+		// Type-check arm body.
+		var armExpected *types.Type
+		if isValue && unified != nil && unified.Kind != types.Unknown {
+			armExpected = unified
+		}
+
+		var armType *types.Type
+		var armFlow flowResult
+		if arm.Block != nil {
+			armFlow = c.checkStmtsFlow(arm.Block.Stmts)
+			if arm.Tail != nil {
+				tailType := c.checkExpr(arm.Tail, armExpected)
+				if armFlow.diverges {
+					armType = types.TypeNever
+				} else {
+					armType = tailType
+				}
+			} else if armFlow.diverges {
+				armType = types.TypeNever
+			} else if isValue {
+				c.error(
+					arm.Span,
+					"E2004",
+					"match arm block in value position must produce a value or diverge",
+					"end the block with an expression (without ';') or a 'return'/'break'/'continue' statement",
+				)
+				armType = types.TypeUnknown
+			} else {
+				armType = types.TypeVoid
+			}
+		} else if arm.Value != nil {
+			if mNested, ok := arm.Value.(*ast.MatchExpr); ok {
+				armType, armFlow = c.checkMatch(mNested, isValue, armExpected)
+				c.info.ExprTypes[mNested] = armType
+			} else {
+				armType = c.checkExpr(arm.Value, armExpected)
+				if armType.Kind == types.Never {
+					armFlow.diverges = true
+				}
+			}
+		} else {
+			armType = types.TypeUnknown
+		}
+
+		if !armFlow.returns {
+			allReturn = false
+		}
+		if !armFlow.diverges {
+			allDiverge = false
+		}
+
+		if isValue && armType.Kind != types.Never {
+			sawAnyValueArm = true
+			if unified == nil {
+				if armType.Kind != types.Unknown {
+					unified = armType
+				}
+			} else if unified.Kind != types.Unknown && armType.Kind != types.Unknown && !armType.Equal(unified) {
+				c.error(
+					arm.Span,
+					"E2004",
+					fmt.Sprintf("match arm type mismatch: expected '%s', got '%s'", unified.String(), armType.String()),
+					expectedMismatchSuggestion(unified, armType),
+				)
+			}
+		}
+
+		c.scope = prevScope
+	}
+
+	// Exhaustiveness check.
+	exhaustive := seenWildcard
+	if !seenWildcard && subjectSupported && subjectType.Kind != types.Unknown {
+		switch subjectType.Kind {
+		case types.Enum:
+			var missing []string
+			for _, v := range enumDef.Variants {
+				if !seenVariants[v.Name] {
+					missing = append(missing, enumDef.Name+"."+v.Name)
+				}
+			}
+			if len(missing) == 0 {
+				exhaustive = true
+			} else {
+				c.error(
+					m.Span,
+					"E2015",
+					fmt.Sprintf("non-exhaustive match on enum '%s'; missing: %s", enumDef.Name, strings.Join(missing, ", ")),
+					"add arms for all missing variants or a '_' wildcard arm",
+				)
+			}
+
+		case types.Result:
+			var missing []string
+			if !seenOk {
+				missing = append(missing, "Ok")
+			}
+			if !seenErr {
+				missing = append(missing, "Err")
+			}
+			if len(missing) == 0 {
+				exhaustive = true
+			} else {
+				c.error(
+					m.Span,
+					"E2015",
+					fmt.Sprintf("non-exhaustive match on Result; missing: %s", strings.Join(missing, ", ")),
+					"add arms for both 'Ok' and 'Err' or a '_' wildcard arm",
+				)
+			}
+
+		case types.Bool:
+			var missing []string
+			if !seenTrue {
+				missing = append(missing, "true")
+			}
+			if !seenFalse {
+				missing = append(missing, "false")
+			}
+			if len(missing) == 0 {
+				exhaustive = true
+			} else {
+				c.error(
+					m.Span,
+					"E2015",
+					fmt.Sprintf("non-exhaustive match on 'bool'; missing: %s", strings.Join(missing, ", ")),
+					"add arms for both 'true' and 'false' or a '_' wildcard arm",
+				)
+			}
+		}
+	}
+
+	fl := flowResult{
+		returns:  exhaustive && allReturn,
+		diverges: exhaustive && allDiverge,
+	}
+
+	if !isValue {
+		if fl.diverges {
+			return types.TypeNever, fl
+		}
+		return types.TypeVoid, fl
+	}
+	if !sawAnyValueArm && allDiverge {
+		return types.TypeNever, fl
+	}
+	if unified == nil {
+		return types.TypeUnknown, fl
+	}
+	return unified, fl
+}
+
+func numericMismatchSuggestion(left, right *types.Type) string {
+	if left.IsNumeric() && right.IsNumeric() {
+		return fmt.Sprintf("convert operands explicitly with 'as %s' or 'as %s'", left.String(), right.String())
 	}
 	return "ensure both operands have the same type"
 }
 
-func expectedMismatchSuggestion(expected, actual types.Kind) string {
-	if expected == types.F64 && actual == types.I64 {
-		return "convert explicitly with 'as f64'"
-	}
-	if expected == types.I64 && actual == types.F64 {
-		return "convert explicitly with 'as i64'"
+func expectedMismatchSuggestion(expected, actual *types.Type) string {
+	if expected.IsNumeric() && actual.IsNumeric() {
+		return fmt.Sprintf("convert explicitly with 'as %s'", expected.String())
 	}
 	return fmt.Sprintf("provide a value of type '%s'", expected.String())
 }
