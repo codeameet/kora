@@ -1,0 +1,10 @@
+fn extract(r: Result<String, str>) -> Result<String, str> {
+    let s = r?
+    return Ok(s)
+}
+
+fn main() {
+    let mut xs = List<String>()
+    push(xs, to_string("hello"))
+    let _res = extract(pop(xs))
+}

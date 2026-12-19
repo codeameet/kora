@@ -15,8 +15,10 @@ fn main() {
     // List<int>: push, len, indexing, slices, pop Ok & Err
     let mut xs = List<int>()
     println(xs.len)
-    let empty_slice: []int = xs[..]
-    println(empty_slice.len)
+    {
+        let empty_slice: []int = xs[..]
+        println(empty_slice.len)
+    }
 
     match pop(xs) {
         Ok(v) => println(v)

@@ -59,6 +59,8 @@ type binding struct {
 	moved      bool
 	movedAt    diag.Span
 	arenaDepth int
+	slicePins  int
+	pinnedList *binding
 }
 
 func (b *binding) isBorrowedParam() bool {
@@ -66,8 +68,9 @@ func (b *binding) isBorrowedParam() bool {
 }
 
 type scope struct {
-	parent *scope
-	vars   map[string]*binding
+	parent      *scope
+	vars        map[string]*binding
+	pinnedLists []*binding
 }
 
 func newScope(parent *scope) *scope {
@@ -819,10 +822,21 @@ func (c *checker) checkFunc(fn *ast.FuncDecl, sig *FuncSig) {
 	}
 
 	c.curFunc = prevFunc
-	c.scope = prevScope
+	c.popScope(prevScope)
 	c.loopDepth = prevLoop
 	c.loopStack = prevLoopStack
 	c.arenaStack = prevArenaStack
+}
+
+func (c *checker) popScope(prev *scope) {
+	if c.scope != nil {
+		for _, b := range c.scope.pinnedLists {
+			if b.slicePins > 0 {
+				b.slicePins--
+			}
+		}
+	}
+	c.scope = prev
 }
 
 func (c *checker) checkBlockFlow(block *ast.BlockStmt) flowResult {
@@ -831,7 +845,7 @@ func (c *checker) checkBlockFlow(block *ast.BlockStmt) flowResult {
 	}
 	prev := c.scope
 	c.scope = newScope(prev)
-	defer func() { c.scope = prev }()
+	defer func() { c.popScope(prev) }()
 	return c.checkStmtsFlow(block.Stmts)
 }
 
@@ -878,14 +892,17 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 		initType, initFlow := c.checkValueExprFlow(s.Init, expected)
 		varType := types.TypeUnknown
 
+		var pinnedList *binding
 		if s.Type != nil {
 			varType = annotType
 			if varType.Kind != types.Unknown && initType.Kind != types.Unknown && initType.Kind != types.Never {
 				if varType.Kind == types.Slice && (initType.Kind == types.Array || initType.Kind == types.List) && varType.Elem.Equal(initType.Elem) {
 					c.info.SliceAutoCoerce[s.Init] = true
 					c.checkSliceSource(s.Init, s.Mutable, s.Span)
+					pinnedList = c.findPinnedListRoot(s.Init)
 				} else if varType.Kind == types.Slice && initType.Kind == types.Slice && varType.Elem.Equal(initType.Elem) {
 					c.checkSliceSource(s.Init, s.Mutable, s.Span)
+					pinnedList = c.findPinnedListRoot(s.Init)
 				} else if !varType.Equal(initType) {
 					c.error(
 						s.Span,
@@ -909,6 +926,7 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 				varType = initType
 				if varType.Kind == types.Slice {
 					c.checkSliceSource(s.Init, s.Mutable, s.Span)
+					pinnedList = c.findPinnedListRoot(s.Init)
 				} else if varType.Kind != types.Unknown && varType.Kind != types.Never {
 					c.moveValue(s.Init, initType)
 				}
@@ -939,6 +957,11 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 			node:       s,
 			span:       s.Span,
 			arenaDepth: arenaDepth,
+			pinnedList: pinnedList,
+		}
+		if pinnedList != nil {
+			pinnedList.slicePins++
+			c.scope.pinnedLists = append(c.scope.pinnedLists, pinnedList)
 		}
 		c.info.VarTypes[s] = varType
 		return initFlow
@@ -1105,7 +1128,7 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 		}
 		c.loopDepth--
 		c.loopStack = c.loopStack[:len(c.loopStack)-1]
-		c.scope = prev
+		c.popScope(prev)
 
 		c.reportLoopMoves(ls)
 		post := copyMoved(ls.entryMoved)
@@ -1285,6 +1308,9 @@ func (c *checker) moveValue(expr ast.Expr, typ *types.Type) {
 			)
 			return
 		}
+		if !c.checkListNotPinned(b, e.Span) {
+			return
+		}
 		b.moved = true
 		b.movedAt = e.Span
 	case *ast.FieldExpr:
@@ -1360,6 +1386,7 @@ func (c *checker) checkMutCallArg(arg ast.Expr, argType *types.Type, what string
 			"mutate the arena only outside its active 'arena' block",
 		)
 	}
+	c.checkListNotPinned(root, arg.NodeSpan())
 	_ = argType
 	return root
 }
@@ -1406,6 +1433,7 @@ func (c *checker) checkAssignTarget(target ast.Expr, stmtSpan diag.Span) (*bindi
 				"reassign the arena only outside its active 'arena' block",
 			)
 		}
+		c.checkListNotPinned(b, stmtSpan)
 		return b, b.typ, true
 
 	case *ast.FieldExpr:
@@ -1444,6 +1472,7 @@ func (c *checker) checkAssignTarget(target ast.Expr, stmtSpan diag.Span) (*bindi
 			if c.isActiveArenaPool(root) {
 				c.error(stmtSpan, "E2019", fmt.Sprintf("cannot mutate '%s' while it is active in an 'arena' block", root.name), "mutate it only outside its active 'arena' block")
 			}
+			c.checkListNotPinned(root, stmtSpan)
 			return root, sf.Type, true
 		}
 		if objType.Kind != types.Unknown {
@@ -1483,6 +1512,7 @@ func (c *checker) checkAssignTarget(target ast.Expr, stmtSpan diag.Span) (*bindi
 		if c.isActiveArenaPool(root) {
 			c.error(stmtSpan, "E2019", fmt.Sprintf("cannot mutate '%s' while it is active in an 'arena' block", root.name), "mutate it only outside its active 'arena' block")
 		}
+		c.checkListNotPinned(root, stmtSpan)
 		return root, objType.Elem, true
 
 	default:
@@ -1617,6 +1647,44 @@ func (c *checker) findSliceRoot(expr ast.Expr) (*binding, bool) {
 	}
 }
 
+// checkListNotPinned reports E2018 if b is currently pinned by a live slice.
+func (c *checker) checkListNotPinned(b *binding, span diag.Span) bool {
+	if b == nil || b.slicePins <= 0 {
+		return true
+	}
+	c.error(
+		span,
+		"E2018",
+		fmt.Sprintf("cannot mutate, resize, or move list '%s' while a slice derived from it is still in scope", b.name),
+		"finish using the slice inside an inner block or copy needed values first",
+	)
+	return false
+}
+
+// findPinnedListRoot returns the root binding of a named List<T> (or a slice
+// derived from one) when expr is used to initialize a slice binding.
+func (c *checker) findPinnedListRoot(expr ast.Expr) *binding {
+	target := expr
+	for {
+		if se, ok := target.(*ast.SliceExpr); ok {
+			target = se.Object
+			continue
+		}
+		break
+	}
+	root, ok := c.findSliceRoot(target)
+	if !ok || root == nil {
+		return nil
+	}
+	if t := c.info.ExprTypes[target]; t != nil && t.Kind == types.List {
+		return root
+	}
+	if root.pinnedList != nil {
+		return root.pinnedList
+	}
+	return nil
+}
+
 // checkSliceSource validates mutability and rvalue-temp handling when binding
 // or passing an expression as a slice (either direct []T or auto-coerced [T; N] / List<T>).
 func (c *checker) checkSliceSource(expr ast.Expr, needMut bool, span diag.Span) {
@@ -1650,6 +1718,9 @@ func (c *checker) checkSliceSource(expr ast.Expr, needMut bool, span diag.Span) 
 				fmt.Sprintf("cannot create mutable slice from active arena '%s'", root.name),
 				"mutate it only outside its active 'arena' block",
 			)
+		}
+		if needMut {
+			c.checkListNotPinned(root, span)
 		}
 		return
 	}
@@ -2416,38 +2487,48 @@ func (c *checker) checkCallExpr(e *ast.CallExpr, expected *types.Type) *types.Ty
 
 	c.checkCallExclusivity(e.Callee, accesses)
 
-	maxTakeDepth := 0
+	maxMutOrTakeDepth := 0
 	for i, paramType := range sig.Params {
-		if sig.ParamModes[i] != ast.PassTake {
+		mode := sig.ParamModes[i]
+		if mode != ast.PassTake && mode != ast.PassMut {
 			continue
 		}
 		if paramType.Kind == types.Unknown || argTypes[i].Kind == types.Unknown {
 			continue
 		}
-		// Only move when the parameter itself is owning (auto-borrowed String->str is Copy).
-		if c.info.Registry.IsOwning(paramType) && argTypes[i].Equal(paramType) {
-			if d := c.exprArenaDepth(e.Args[i]); d > maxTakeDepth {
-				maxTakeDepth = d
+		// Only consider owning parameters (auto-borrowed String->str is Copy).
+		if !c.info.Registry.IsOwning(paramType) || !argTypes[i].Equal(paramType) {
+			continue
+		}
+		d := c.exprArenaDepth(e.Args[i])
+		if mode == ast.PassMut {
+			if root := accesses[i].root; root != nil && root.arenaDepth > d {
+				d = root.arenaDepth
 			}
+		}
+		if d > maxMutOrTakeDepth {
+			maxMutOrTakeDepth = d
+		}
+		if mode == ast.PassTake {
 			c.moveValue(e.Args[i], paramType)
 		}
 	}
-	if maxTakeDepth > 0 {
+	if maxMutOrTakeDepth > 0 {
 		for i, paramType := range sig.Params {
 			if sig.ParamModes[i] != ast.PassMut || !c.info.Registry.IsOwning(paramType) {
 				continue
 			}
-			if root := accesses[i].root; root != nil && root.arenaDepth < maxTakeDepth {
+			if root := accesses[i].root; root != nil && root.arenaDepth < maxMutOrTakeDepth {
 				c.error(
 					e.Args[i].NodeSpan(),
 					"E2019",
-					"cannot pass arena-allocated value to 'take' alongside a 'mut' parameter from an outer scope",
+					"cannot mix arena-allocated owning argument with 'mut' parameter from an outer scope",
 					"keep the arena-allocated value inside the arena block or allocate it on the heap instead",
 				)
 			}
 		}
 		if c.info.Registry.IsOwning(sig.Return) {
-			c.setExprArenaDepth(e, maxTakeDepth)
+			c.setExprArenaDepth(e, maxMutOrTakeDepth)
 		}
 	}
 	return sig.Return
@@ -3076,7 +3157,12 @@ func (c *checker) checkTryExpr(e *ast.TryExpr) *types.Type {
 			"allocate the error value outside any 'arena' block",
 		)
 	}
-	c.setExprArenaDepth(e, c.exprArenaDepth(e.Value))
+	if c.info.Registry.IsOwning(valType) {
+		c.moveValue(e.Value, valType)
+		if d := c.exprArenaDepth(e.Value); d > 0 && c.info.Registry.IsOwning(valType.Ok) {
+			c.setExprArenaDepth(e, d)
+		}
+	}
 	return valType.Ok
 }
 
@@ -3397,7 +3483,7 @@ func (c *checker) checkMatch(m *ast.MatchExpr, isValue bool, expected *types.Typ
 			}
 		}
 
-		c.scope = prevScope
+		c.popScope(prevScope)
 	}
 	if anyNonDiverging {
 		post := copyMoved(baseMoved)

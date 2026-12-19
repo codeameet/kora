@@ -1,0 +1,7 @@
+fn main() {
+    let mut xs = List<int>()
+    push(xs, 10)
+    let s: []int = xs
+    push(xs, 20)
+    println(s.len)
+}

@@ -1514,10 +1514,12 @@ fn main() {
 	push(xs, 10)
 	push(xs, 20)
 	xs[0] = 30
-	let _sl: []int = xs
-	let _s2 = sum_slice(xs)
-	let _s3 = sum_slice(xs[..])
-	let _s4 = sum_slice(xs[0..1])
+	{
+		let _sl: []int = xs
+		let _s2 = sum_slice(xs)
+		let _s3 = sum_slice(xs[..])
+		let _s4 = sum_slice(xs[0..1])
+	}
 	let _popped = pop(xs)
 	clear(xs)
 
@@ -1677,5 +1679,169 @@ fn main() {
 	_, _, mDiags := checkSource(t, mutStrSrc)
 	if !hasCode(mDiags, "E2008") {
 		t.Errorf("expected E2008 for auto-borrowed String passed to 'mut str':\n%s", mDiags.FormatHuman(mutStrSrc))
+	}
+}
+
+func TestV03FinalMemorySafetyFixes(t *testing.T) {
+	// 1. Critical #1: TryExpr ('?') must move/guard owning Result<T, E>.
+	tryLocalMoveSrc := `fn use_after_try(mut xs: List<String>) -> Result<String, str> {
+	let r: Result<String, str> = pop(xs)
+	let s = r?
+	match r {
+		Ok(v) => println(v)
+		Err(e) => println(e)
+	}
+	return Ok(s)
+}
+fn main() {}`
+	_, _, d1 := checkSource(t, tryLocalMoveSrc)
+	if !hasCode(d1, "E2017") {
+		t.Errorf("expected E2017 for use of owning Result after '?':\n%s", d1.FormatHuman(tryLocalMoveSrc))
+	}
+
+	tryReadParamSrc := `fn f(r: Result<String, str>) -> Result<String, str> {
+	let s = r?
+	return Ok(s)
+}
+fn main() {}`
+	_, _, d2 := checkSource(t, tryReadParamSrc)
+	if !hasCode(d2, "E2017") {
+		t.Errorf("expected E2017 for '?' on read-param owning Result:\n%s", d2.FormatHuman(tryReadParamSrc))
+	}
+
+	tryProjSrc := `struct Holder { res: Result<String, str> }
+fn try_index(xs: []Result<String, str>) -> Result<String, str> {
+	let s = xs[0]?
+	return Ok(s)
+}
+fn try_field(st: Holder) -> Result<String, str> {
+	let s = st.res?
+	return Ok(s)
+}
+fn main() {}`
+	_, _, d3 := checkSource(t, tryProjSrc)
+	if n := countCode(d3, "E2017"); n < 2 {
+		t.Errorf("expected >=2 E2017 for '?' on owning Result projections (xs[0]?, st.res?), got %d:\n%s", n, d3.FormatHuman(tryProjSrc))
+	}
+
+	tryLoopSrc := `fn loop_try(cond: bool, mut xs: List<String>) -> Result<String, str> {
+	let r: Result<String, str> = pop(xs)
+	while cond {
+		let s = r?
+		println(s)
+	}
+	return Ok(String())
+}
+fn main() {}`
+	_, _, d4 := checkSource(t, tryLoopSrc)
+	if !hasCode(d4, "E2017") {
+		t.Errorf("expected E2017 for '?' moving outer owning Result in loop:\n%s", d4.FormatHuman(tryLoopSrc))
+	}
+
+	// Copy Result<int, str> with '?' must remain allowed on read params and in loops.
+	tryCopyOkSrc := `fn copy_ok(r: Result<int, str>, cond: bool) -> Result<int, str> {
+	let a = r?
+	let b = r?
+	while cond {
+		let _c = r?
+	}
+	return Ok(a + b)
+}
+fn main() {}`
+	_, _, dCopyOk := checkSource(t, tryCopyOkSrc)
+	if dCopyOk.HasErrors() {
+		t.Errorf("expected Copy Result '?' to pass, got:\n%s", dCopyOk.FormatHuman(tryCopyOkSrc))
+	}
+
+	// 2. Critical #2: Interprocedural arena escape via PassMut owning parameters.
+	mutArenaEscSrc := `fn bad_pop(mut xs: List<String>) -> Result<String, str> {
+	return pop(xs)
+}
+fn steal(mut src: List<String>, mut dst: List<String>) {
+	match pop(src) {
+		Ok(s) => push(dst, s)
+		Err(e) => println(e)
+	}
+}
+fn main() {
+	let mut pool = Arena(256)
+	let mut outer_xs = List<String>()
+	let mut outer_res: Result<String, str> = Ok(String())
+	arena pool {
+		let mut arena_xs = List<String>()
+		push(arena_xs, to_string("a"))
+		outer_res = bad_pop(arena_xs)
+		steal(arena_xs, outer_xs)
+	}
+}`
+	_, _, d5 := checkSource(t, mutArenaEscSrc)
+	if n := countCode(d5, "E2019"); n != 2 {
+		t.Errorf("expected 2 E2019 errors (outer_res = bad_pop(arena_xs), steal(arena_xs, outer_xs)), got %d:\n%s", n, d5.FormatHuman(mutArenaEscSrc))
+	}
+
+	// 3. Important #3: Named List<T> slice pinning.
+	pinBadSrc := `fn take_list(take xs: List<int>) {}
+fn mut_list(mut xs: List<int>) {}
+fn main() {
+	let mut xs = List<int>()
+	push(xs, 10)
+	let s: []int = xs
+	push(xs, 1)
+	let _p = pop(xs)
+	clear(xs)
+	xs = List<int>()
+	mut_list(xs)
+	take_list(xs)
+	println(s.len)
+}`
+	_, _, d6 := checkSource(t, pinBadSrc)
+	if n := countCode(d6, "E2018"); n != 6 {
+		t.Errorf("expected 6 E2018 errors (push, pop, clear, reassign, mut_list, take_list) while list is pinned, got %d:\n%s", n, d6.FormatHuman(pinBadSrc))
+	}
+
+	// Valid slice reads and scope-exit unpinning.
+	pinOkSrc := `fn sum_slice(s: []int) -> int {
+	let mut acc = 0
+	for i in 0..s.len {
+		acc = acc + s[i]
+	}
+	return acc
+}
+fn main() {
+	let mut xs = List<int>()
+	push(xs, 10)
+	let s: []int = xs
+	let _a = sum_slice(s)
+	let _b = sum_slice(xs)
+	let _c = xs[0]
+	let _d = xs.len
+	if true {
+		let mut ys = List<int>()
+		push(ys, 1)
+		if true {
+			let t: []int = ys
+			println(t.len)
+		}
+		push(ys, 99)
+	}
+}`
+	_, _, d7 := checkSource(t, pinOkSrc)
+	if d7.HasErrors() {
+		t.Errorf("expected read-only borrows and scope-released slice pin to pass, got:\n%s", d7.FormatHuman(pinOkSrc))
+	}
+
+	// Also confirm direct pattern: if true { let s: []int = xs; ... }; push(xs, 99)
+	pinReleaseSrc := `fn main() {
+	let mut xs = List<int>()
+	push(xs, 1)
+	if true {
+		let s: []int = xs
+		println(s.len)
+	}
+	push(xs, 99)
+}`
+	_, _, d8 := checkSource(t, pinReleaseSrc)
+	if d8.HasErrors() {
+		t.Errorf("expected push after inner 'if' slice goes out of scope to pass, got:\n%s", d8.FormatHuman(pinReleaseSrc))
 	}
 }

@@ -833,6 +833,22 @@ func TestE2E(t *testing.T) {
 				wantCol:  9,
 				wantCode: "E2019",
 			},
+			{
+				name:     "v03_err_try_move",
+				file:     filepath.Join("testdata", "v03_err_try_move.kora"),
+				wantLen:  1,
+				wantLine: 2,
+				wantCol:  13,
+				wantCode: "E2017",
+			},
+			{
+				name:     "v03_err_list_slice_pin",
+				file:     filepath.Join("testdata", "v03_err_list_slice_pin.kora"),
+				wantLen:  1,
+				wantLine: 5,
+				wantCol:  10,
+				wantCode: "E2018",
+			},
 		}
 
 		for _, tc := range cases {

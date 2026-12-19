@@ -1471,8 +1471,10 @@ fn test_list_and_slices() -> int {
     push(xs, to_string("d"))
     push_str(xs[1], "!")
     xs[0] = to_string("replaced")
-    let sub: []String = xs[1..3]
-    acc = acc + sub.len
+    {
+        let sub: []String = xs[1..3]
+        acc = acc + sub.len
+    }
 
     let popped = pop(xs)
     match popped {

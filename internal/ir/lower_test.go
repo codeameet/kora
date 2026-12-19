@@ -1645,10 +1645,10 @@ fn early_arena(flag: bool) -> i64 {
 		if flag {
 			return msg.len
 		}
-		let s: []i64 = xs
 		let used = arena_used(pool)
 		let cap = arena_cap(pool)
 		clear(xs)
+		let s: []i64 = xs
 	}
 	arena_reset(pool)
 	return 0
