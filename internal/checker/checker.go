@@ -134,9 +134,9 @@ func (c *checker) error(span diag.Span, code, msg, suggestion string) {
 
 func isReservedTypeName(name string) bool {
 	switch name {
-	case "i8", "i16", "i32", "i64",
-		"u8", "u16", "u32", "u64",
-		"f32", "f64",
+	case "i8", "i16", "i32", "i64", "int",
+		"u8", "u16", "u32", "u64", "byte",
+		"f32", "f64", "float",
 		"bool", "str", "void", "never",
 		"Result", "Ok", "Err":
 		return true

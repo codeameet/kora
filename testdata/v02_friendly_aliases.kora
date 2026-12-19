@@ -1,0 +1,69 @@
+struct Packet {
+    header: byte
+    count: int
+    gain: float
+}
+
+enum Reading {
+    Raw(byte)
+    Scaled(float)
+}
+
+fn sum_ints(xs: []int) -> int {
+    let mut total: i64 = 0
+    for i in 0..xs.len {
+        total = total + xs[i]
+    }
+    return total
+}
+
+fn scale_if_positive(v: float, factor: f64) -> Result<float, str> {
+    if v <= 0.0 {
+        return Err("non-positive")
+    }
+    return Ok(v * factor)
+}
+
+fn packet_byte_sum(buf: [byte; 3]) -> byte {
+    let a: u8 = buf[0]
+    return a + buf[1] + buf[2]
+}
+
+fn main() {
+    let pkt = Packet { header: 170, count: 3, gain: 2.5 }
+    let arr: [byte; 3] = [1, 2, pkt.header]
+    let total_bytes: u8 = packet_byte_sum(arr)
+
+    let nums: [int; 3] = [10, 20, pkt.count]
+    let s: i64 = sum_ints(nums[..])
+    let n_from_f: int = 7.9 as int
+    let f_from_i: float = s as float
+    let b_from_i: byte = (200 as int) as byte
+
+    let r1 = Reading.Raw(b_from_i)
+    let r2 = Reading.Scaled(pkt.gain)
+
+    println(total_bytes)
+    println(s)
+    println(n_from_f)
+    println(f_from_i)
+    println(b_from_i)
+
+    match r1 {
+        Reading.Raw(b) => println(b)
+        Reading.Scaled(f) => println(f)
+    }
+    match r2 {
+        Reading.Raw(b) => println(b)
+        Reading.Scaled(f) => println(f)
+    }
+
+    match scale_if_positive(pkt.gain, 2.0) {
+        Ok(v) => println(v)
+        Err(e) => println(e)
+    }
+    match scale_if_positive(-1.0, 2.0) {
+        Ok(v) => println(v)
+        Err(e) => println(e)
+    }
+}

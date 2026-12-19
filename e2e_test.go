@@ -432,6 +432,21 @@ func TestE2E(t *testing.T) {
 					"non-positive",
 				}, "\n") + "\n",
 			},
+			{
+				name: "v02_friendly_aliases",
+				file: filepath.Join("testdata", "v02_friendly_aliases.kora"),
+				want: strings.Join([]string{
+					"173",
+					"33",
+					"7",
+					"33",
+					"200",
+					"200",
+					"2.5",
+					"5",
+					"non-positive",
+				}, "\n") + "\n",
+			},
 		}
 
 		for _, tc := range cases {

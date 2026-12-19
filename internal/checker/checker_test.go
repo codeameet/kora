@@ -1034,3 +1034,109 @@ fn main() {
 		t.Fatalf("expected diverging let/assign match functions to compile with zero errors, got:\n%s", diags.FormatHuman(src))
 	}
 }
+
+func TestV02FriendlyPrimitiveAliases(t *testing.T) {
+	src := `struct Packet {
+	header: byte
+	count: int
+	gain: float
+}
+
+enum Msg {
+	Byte(byte)
+	Count(int)
+	Gain(float)
+}
+
+fn take_i64(x: i64) -> int {
+	return x + 1
+}
+
+fn take_f64(x: f64) -> float {
+	return x * 2.0
+}
+
+fn take_u8(x: u8) -> byte {
+	return x
+}
+
+fn sum_slice(xs: []int) -> i64 {
+	let mut acc: i64 = 0
+	for i in 0..xs.len {
+		acc = acc + xs[i]
+	}
+	return acc
+}
+
+fn check_res(r: Result<float, str>) -> Result<f64, str> {
+	return r
+}
+
+fn main() {
+	let p = Packet { header: 7, count: 10, gain: 1.5 }
+	let a: i64 = p.count
+	let b: int = take_i64(a)
+	let f: f64 = p.gain
+	let g: float = take_f64(f)
+	let u: u8 = p.header
+	let v: byte = take_u8(u)
+
+	let c_int: int = 3.5 as int
+	let c_float: float = b as float
+	let c_byte: byte = c_int as byte
+
+	let arr_b: [byte; 4] = [1, 2, 3, v]
+	let arr_u: [u8; 4] = arr_b
+	let arr_i: [int; 2] = [b, c_int]
+	let s: i64 = sum_slice(arr_i[..])
+
+	let m1 = Msg.Byte(c_byte)
+	let m2 = Msg.Count(s)
+	let m3 = Msg.Gain(c_float)
+
+	let r1: Result<float, str> = Ok(g)
+	let r2: Result<f64, str> = check_res(r1)
+	println(arr_u[0])
+	match m1 {
+		Msg.Byte(x) => println(x)
+		Msg.Count(x) => println(x)
+		Msg.Gain(x) => println(x)
+	}
+	match m2 {
+		Msg.Byte(x) => println(x)
+		Msg.Count(x) => println(x)
+		Msg.Gain(x) => println(x)
+	}
+	match m3 {
+		Msg.Byte(x) => println(x)
+		Msg.Count(x) => println(x)
+		Msg.Gain(x) => println(x)
+	}
+	match r2 {
+		Ok(val) => println(val)
+		Err(e) => println(e)
+	}
+}`
+	_, info, diags := checkSource(t, src)
+	if diags.HasErrors() {
+		t.Fatalf("expected friendly aliases program to check without errors, got:\n%s", diags.FormatHuman(src))
+	}
+	if pkt, ok := info.Registry.LookupStruct("Packet"); !ok {
+		t.Fatal("Packet struct not registered")
+	} else {
+		if pkt.Fields[0].Type != types.TypeU8 || pkt.Fields[1].Type != types.TypeI64 || pkt.Fields[2].Type != types.TypeF64 {
+			t.Errorf("unexpected Packet field types: %+v", pkt.Fields)
+		}
+	}
+
+	// Reserved type names must reject int, float, and byte for struct/enum declarations.
+	badSrc := `struct int { x: i64 }
+enum byte { A }
+struct float { x: f64 }
+enum int { B }
+fn main() {}`
+	_, _, badDiags := checkSource(t, badSrc)
+	if n := countCode(badDiags, "E2002"); n != 4 {
+		t.Errorf("expected 4 E2002 errors for reserved struct/enum names (int, byte, float), got %d:\n%s", n, badDiags.FormatHuman(badSrc))
+	}
+}

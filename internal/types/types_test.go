@@ -585,3 +585,36 @@ func TestDetectCyclesAndTopoOrder(t *testing.T) {
 		}
 	})
 }
+
+func TestFriendlyPrimitiveAliases(t *testing.T) {
+	cases := []struct {
+		alias     string
+		wantKind  Kind
+		wantTyp   *Type
+		wantCanon string
+	}{
+		{"int", I64, TypeI64, "i64"},
+		{"float", F64, TypeF64, "f64"},
+		{"byte", U8, TypeU8, "u8"},
+	}
+
+	for _, tc := range cases {
+		k, ok := Lookup(tc.alias)
+		if !ok || k != tc.wantKind {
+			t.Errorf("Lookup(%q) = (%v, %v), want (%v, true)", tc.alias, k, ok, tc.wantKind)
+		}
+		typ, ok := LookupPrimitive(tc.alias)
+		if !ok || typ != tc.wantTyp {
+			t.Errorf("LookupPrimitive(%q) = (%v, %v), want (%v, true)", tc.alias, typ, ok, tc.wantTyp)
+		}
+		if !typ.Equal(tc.wantTyp) {
+			t.Errorf("%q.Equal(%v) = false, want true", tc.alias, tc.wantTyp)
+		}
+		if typ.String() != tc.wantCanon {
+			t.Errorf("LookupPrimitive(%q).String() = %q, want canonical %q", tc.alias, typ.String(), tc.wantCanon)
+		}
+		if k.String() != tc.wantCanon {
+			t.Errorf("Lookup(%q).String() = %q, want canonical %q", tc.alias, k.String(), tc.wantCanon)
+		}
+	}
+}

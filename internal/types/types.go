@@ -64,7 +64,7 @@ func (k Kind) String() string {
 	return "unknown"
 }
 
-// Lookup resolves a primitive Kora type name to its Kind.
+// Lookup resolves a primitive Kora type name (or friendly alias) to its Kind.
 func Lookup(name string) (Kind, bool) {
 	switch name {
 	case "i8":
@@ -73,9 +73,9 @@ func Lookup(name string) (Kind, bool) {
 		return I16, true
 	case "i32":
 		return I32, true
-	case "i64":
+	case "i64", "int":
 		return I64, true
-	case "u8":
+	case "u8", "byte":
 		return U8, true
 	case "u16":
 		return U16, true
@@ -85,7 +85,7 @@ func Lookup(name string) (Kind, bool) {
 		return U64, true
 	case "f32":
 		return F32, true
-	case "f64":
+	case "f64", "float":
 		return F64, true
 	case "bool":
 		return Bool, true

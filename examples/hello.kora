@@ -1,8 +1,8 @@
-fn add(a: i64, b: i64) -> i64 {
+fn add(a: int, b: int) -> int {
     return a + b
 }
 
-fn clamp(value: f64, lo: f64, hi: f64) -> f64 {
+fn clamp(value: float, lo: float, hi: float) -> float {
     if value < lo {
         return lo
     }
@@ -19,6 +19,6 @@ fn main() {
         speed = clamp(speed + 0.4, 0.0, 1.0)
         println(speed)
     }
-    let ratio = x as f64 / 4.0
+    let ratio = x as float / 4.0
     println(ratio)
 }
