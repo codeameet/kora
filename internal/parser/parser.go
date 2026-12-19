@@ -1,4 +1,4 @@
-// Package parser implements a recursive-descent + Pratt parser for Kora v0.1.
+// Package parser implements a recursive-descent + Pratt parser for Kora v0.2.
 package parser
 
 import (
@@ -12,7 +12,7 @@ import (
 
 const (
 	precLowest int = iota
-	precRange      // '..' (invalid outside for-range; used for clean error recovery)
+	precRange      // '..' (only allowed in for-range and slice expressions)
 	precOr         // or
 	precAnd        // and
 	precEq         // == !=
@@ -96,8 +96,12 @@ func (p *parser) skipSemis() {
 	}
 }
 
+func isTopLevelStart(k lexer.Kind) bool {
+	return k == lexer.Fn || k == lexer.Struct || k == lexer.Enum
+}
+
 func (p *parser) syncTopLevel() {
-	for p.cur().Kind != lexer.EOF && p.cur().Kind != lexer.Fn {
+	for p.cur().Kind != lexer.EOF && !isTopLevelStart(p.cur().Kind) {
 		p.advance()
 	}
 }
@@ -105,7 +109,7 @@ func (p *parser) syncTopLevel() {
 func (p *parser) syncStmt() {
 	for {
 		switch p.cur().Kind {
-		case lexer.EOF, lexer.RBrace, lexer.Fn:
+		case lexer.EOF, lexer.RBrace, lexer.Fn, lexer.Struct, lexer.Enum:
 			return
 		case lexer.Semi:
 			p.skipSemis()
@@ -113,6 +117,39 @@ func (p *parser) syncStmt() {
 		default:
 			p.advance()
 		}
+	}
+}
+
+func (p *parser) syncMember() {
+	for p.cur().Kind != lexer.EOF && p.cur().Kind != lexer.Comma && p.cur().Kind != lexer.Semi && p.cur().Kind != lexer.RBrace {
+		p.advance()
+	}
+	if p.cur().Kind == lexer.Comma {
+		p.advance()
+		p.skipSemis()
+	} else if p.cur().Kind == lexer.Semi {
+		p.skipSemis()
+	}
+}
+
+func (p *parser) consumeMemberSeparator(itemDesc string) {
+	switch p.cur().Kind {
+	case lexer.Comma:
+		p.advance()
+		p.skipSemis()
+	case lexer.Semi:
+		p.skipSemis()
+	case lexer.RBrace:
+		return
+	default:
+		tok := p.cur()
+		p.error(
+			tok.Span,
+			"E1102",
+			fmt.Sprintf("expected ',' or newline after %s, got %s", itemDesc, tok.Kind.String()),
+			"separate items with ',' or a newline",
+		)
+		p.syncMember()
 	}
 }
 
@@ -134,6 +171,14 @@ func (p *parser) expectStmtEnd() {
 	}
 }
 
+func (p *parser) prevConsumedExplicitSemi(stmtStart int) bool {
+	if p.pos <= stmtStart || p.pos > len(p.tokens) {
+		return false
+	}
+	last := p.tokens[p.pos-1]
+	return last.Kind == lexer.Semi && last.Lexeme == ";"
+}
+
 func mergeSpan(start, end diag.Span) diag.Span {
 	out := start
 	if end.EndOffset > out.EndOffset {
@@ -145,30 +190,185 @@ func mergeSpan(start, end diag.Span) diag.Span {
 	return out
 }
 
+func isPostfixStart(k lexer.Kind) bool {
+	return k == lexer.Dot || k == lexer.LBracket || k == lexer.LParen || k == lexer.Question
+}
+
+func isValidAssignTarget(e ast.Expr) bool {
+	switch e.(type) {
+	case *ast.IdentExpr, *ast.FieldExpr, *ast.IndexExpr:
+		return true
+	default:
+		return false
+	}
+}
+
+// --- Top-Level Declarations ---
+
 func (p *parser) parseProgram() *ast.Program {
 	prog := &ast.Program{}
 	for {
 		p.skipSemis()
-		if p.cur().Kind == lexer.EOF {
-			break
-		}
-		if p.cur().Kind == lexer.Fn {
+		switch p.cur().Kind {
+		case lexer.EOF:
+			return prog
+		case lexer.Struct:
+			if sd := p.parseStructDecl(); sd != nil {
+				prog.Structs = append(prog.Structs, sd)
+			}
+		case lexer.Enum:
+			if ed := p.parseEnumDecl(); ed != nil {
+				prog.Enums = append(prog.Enums, ed)
+			}
+		case lexer.Fn:
 			if fn := p.parseFuncDecl(); fn != nil {
 				prog.Funcs = append(prog.Funcs, fn)
 			}
+		default:
+			tok := p.cur()
+			p.error(
+				tok.Span,
+				"E1101",
+				fmt.Sprintf("expected top-level 'fn', 'struct', or 'enum' declaration, got %s", tok.Kind.String()),
+				"move statements inside a 'fn' declaration",
+			)
+			p.advance()
+			p.syncTopLevel()
+		}
+	}
+}
+
+func (p *parser) parseStructDecl() *ast.StructDecl {
+	kwTok := p.advance() // consume 'struct'
+
+	nameTok, ok := p.expect(lexer.Ident, "E1102", "expected struct name after 'struct'", "provide an identifier for the struct name")
+	if !ok {
+		p.syncTopLevel()
+		return nil
+	}
+
+	lbrace, ok := p.expectLBrace("struct header")
+	if !ok {
+		return nil
+	}
+
+	var fields []ast.StructField
+	for {
+		p.skipSemis()
+		if p.cur().Kind == lexer.RBrace || p.cur().Kind == lexer.EOF {
+			break
+		}
+		fieldNameTok, ok := p.expect(lexer.Ident, "E1102", "expected field name in struct declaration", "declare struct fields as 'name: Type'")
+		if !ok {
+			p.syncMember()
 			continue
 		}
-		tok := p.cur()
-		p.error(
-			tok.Span,
-			"E1101",
-			fmt.Sprintf("expected top-level 'fn' declaration, got %s", tok.Kind.String()),
-			"move statements inside a 'fn' declaration",
-		)
-		p.advance()
-		p.syncTopLevel()
+		if _, ok := p.expect(lexer.Colon, "E1102", "expected ':' after struct field name", "declare struct fields as 'name: Type'"); !ok {
+			p.syncMember()
+			continue
+		}
+		fieldType := p.parseTypeExpr()
+		endSpan := fieldNameTok.Span
+		if fieldType != nil {
+			endSpan = fieldType.NodeSpan()
+		}
+		fields = append(fields, ast.StructField{
+			Name: fieldNameTok.Lexeme,
+			Type: fieldType,
+			Span: mergeSpan(fieldNameTok.Span, endSpan),
+		})
+		p.consumeMemberSeparator("struct field")
 	}
-	return prog
+
+	endTok, _ := p.expect(lexer.RBrace, "E1102", "expected '}' to close struct declaration", "add a closing '}'")
+	endSpan := lbrace.Span
+	if endTok.Span.EndOffset >= endSpan.EndOffset {
+		endSpan = endTok.Span
+	}
+	return &ast.StructDecl{
+		Name:   nameTok.Lexeme,
+		Fields: fields,
+		Span:   mergeSpan(kwTok.Span, endSpan),
+	}
+}
+
+func (p *parser) parseEnumDecl() *ast.EnumDecl {
+	kwTok := p.advance() // consume 'enum'
+
+	nameTok, ok := p.expect(lexer.Ident, "E1102", "expected enum name after 'enum'", "provide an identifier for the enum name")
+	if !ok {
+		p.syncTopLevel()
+		return nil
+	}
+
+	lbrace, ok := p.expectLBrace("enum header")
+	if !ok {
+		return nil
+	}
+
+	var variants []ast.EnumVariant
+	for {
+		p.skipSemis()
+		if p.cur().Kind == lexer.RBrace || p.cur().Kind == lexer.EOF {
+			break
+		}
+		varTok, ok := p.expect(lexer.Ident, "E1102", "expected variant name in enum declaration", "declare enum variants as 'Name' or 'Name(Type)'")
+		if !ok {
+			p.syncMember()
+			continue
+		}
+		var payload ast.TypeExpr
+		endSpan := varTok.Span
+		if p.cur().Kind == lexer.LParen {
+			p.advance() // consume '('
+			if p.cur().Kind == lexer.RParen {
+				p.error(
+					p.cur().Span,
+					"E1102",
+					"enum variant payload cannot be empty",
+					"omit '()' for a unit variant or provide a single payload type",
+				)
+				rp := p.advance()
+				endSpan = rp.Span
+			} else {
+				payload = p.parseTypeExpr()
+				if p.cur().Kind == lexer.Comma {
+					p.error(
+						p.cur().Span,
+						"E1102",
+						"enum variants support at most one payload type in v0.2",
+						"wrap multiple fields in a struct type",
+					)
+					for p.cur().Kind != lexer.RParen && p.cur().Kind != lexer.EOF {
+						p.advance()
+					}
+				}
+				rp, ok := p.expect(lexer.RParen, "E1102", "expected ')' after enum variant payload type", "add a closing ')'")
+				if ok {
+					endSpan = rp.Span
+				} else if payload != nil {
+					endSpan = payload.NodeSpan()
+				}
+			}
+		}
+		variants = append(variants, ast.EnumVariant{
+			Name:    varTok.Lexeme,
+			Payload: payload,
+			Span:    mergeSpan(varTok.Span, endSpan),
+		})
+		p.consumeMemberSeparator("enum variant")
+	}
+
+	endTok, _ := p.expect(lexer.RBrace, "E1102", "expected '}' to close enum declaration", "add a closing '}'")
+	endSpan := lbrace.Span
+	if endTok.Span.EndOffset >= endSpan.EndOffset {
+		endSpan = endTok.Span
+	}
+	return &ast.EnumDecl{
+		Name:     nameTok.Lexeme,
+		Variants: variants,
+		Span:     mergeSpan(kwTok.Span, endSpan),
+	}
 }
 
 func (p *parser) parseFuncDecl() *ast.FuncDecl {
@@ -188,21 +388,32 @@ func (p *parser) parseFuncDecl() *ast.FuncDecl {
 	var params []ast.Param
 	if p.cur().Kind != lexer.RParen && p.cur().Kind != lexer.EOF {
 		for {
-			paramNameTok, ok := p.expect(lexer.Ident, "E1102", "expected parameter name", "declare parameters as 'name: type'")
+			mutable := false
+			var startSpan diag.Span
+			if p.cur().Kind == lexer.Mut {
+				mutTok := p.advance()
+				mutable = true
+				startSpan = mutTok.Span
+			}
+			paramNameTok, ok := p.expect(lexer.Ident, "E1102", "expected parameter name", "declare parameters as 'name: Type' or 'mut name: Type'")
 			if !ok {
 				break
 			}
-			if _, ok := p.expect(lexer.Colon, "E1102", "expected ':' after parameter name", "declare parameters as 'name: type'"); !ok {
+			if !mutable {
+				startSpan = paramNameTok.Span
+			}
+			if _, ok := p.expect(lexer.Colon, "E1102", "expected ':' after parameter name", "declare parameters as 'name: Type'"); !ok {
 				break
 			}
-			paramTypeTok, ok := p.expect(lexer.Ident, "E1102", "expected parameter type", "provide a type name such as i64, f64, bool, or str")
-			if !ok {
+			paramType := p.parseTypeExpr()
+			if paramType == nil {
 				break
 			}
 			params = append(params, ast.Param{
-				Name:     paramNameTok.Lexeme,
-				TypeName: paramTypeTok.Lexeme,
-				Span:     mergeSpan(paramNameTok.Span, paramTypeTok.Span),
+				Name:    paramNameTok.Lexeme,
+				Type:    paramType,
+				Mutable: mutable,
+				Span:    mergeSpan(startSpan, paramType.NodeSpan()),
 			})
 			if p.cur().Kind == lexer.Comma {
 				p.advance()
@@ -217,13 +428,10 @@ func (p *parser) parseFuncDecl() *ast.FuncDecl {
 
 	p.expect(lexer.RParen, "E1102", "expected ')' after parameter list", "add a closing ')'")
 
-	retType := ""
+	var retType ast.TypeExpr
 	if p.cur().Kind == lexer.Arrow {
 		p.advance()
-		retTok, ok := p.expect(lexer.Ident, "E1102", "expected return type after '->'", "provide a return type such as i64, f64, bool, str, or void")
-		if ok {
-			retType = retTok.Lexeme
-		}
+		retType = p.parseTypeExpr()
 	}
 
 	body := p.expectBlock("function header")
@@ -236,7 +444,82 @@ func (p *parser) parseFuncDecl() *ast.FuncDecl {
 	}
 }
 
-func (p *parser) expectBlock(headerName string) *ast.BlockStmt {
+// --- Type Expressions ---
+
+func (p *parser) parseTypeExpr() ast.TypeExpr {
+	tok := p.cur()
+	switch tok.Kind {
+	case lexer.Ident:
+		p.advance()
+		if tok.Lexeme == "Result" && p.cur().Kind == lexer.Lt {
+			p.advance() // consume '<'
+			okType := p.parseTypeExpr()
+			p.expect(lexer.Comma, "E1102", "expected ',' between Result<T, E> type arguments", "write 'Result<T, E>'")
+			errType := p.parseTypeExpr()
+			endTok, ok := p.expect(lexer.Gt, "E1102", "expected '>' to close Result<T, E> type", "add a closing '>'")
+			endSpan := tok.Span
+			if ok {
+				endSpan = endTok.Span
+			} else if errType != nil {
+				endSpan = errType.NodeSpan()
+			} else if okType != nil {
+				endSpan = okType.NodeSpan()
+			}
+			return &ast.ResultType{
+				Ok:   okType,
+				Err:  errType,
+				Span: mergeSpan(tok.Span, endSpan),
+			}
+		}
+		return &ast.NamedType{
+			Name: tok.Lexeme,
+			Span: tok.Span,
+		}
+	case lexer.LBracket:
+		p.advance() // consume '['
+		if p.cur().Kind == lexer.RBracket {
+			p.advance() // consume ']'
+			elem := p.parseTypeExpr()
+			endSpan := tok.Span
+			if elem != nil {
+				endSpan = elem.NodeSpan()
+			}
+			return &ast.SliceType{
+				Elem: elem,
+				Span: mergeSpan(tok.Span, endSpan),
+			}
+		}
+		elem := p.parseTypeExpr()
+		p.expect(lexer.Semi, "E1102", "expected ';' before array length in '[T; N]'", "write array types as '[T; N]'")
+		lenTok, lenOK := p.expect(lexer.Int, "E1102", "expected integer literal length in array type '[T; N]'", "provide a positive integer constant length")
+		if lenOK && lenTok.Suffix != "" {
+			p.error(
+				lenTok.Span,
+				"E1102",
+				fmt.Sprintf("array length cannot have type suffix %q", lenTok.Suffix),
+				"use an unsuffixed integer literal for array length",
+			)
+		}
+		rbracket, _ := p.expect(lexer.RBracket, "E1102", "expected ']' to close array type '[T; N]'", "add a closing ']'")
+		return &ast.ArrayType{
+			Elem:   elem,
+			LenRaw: lenTok.Lexeme,
+			Span:   mergeSpan(tok.Span, rbracket.Span),
+		}
+	default:
+		p.error(
+			tok.Span,
+			"E1102",
+			fmt.Sprintf("expected type expression, got %s", tok.Kind.String()),
+			"provide a type such as i32, f64, bool, str, [T; N], []T, or Result<T, E>",
+		)
+		return nil
+	}
+}
+
+// --- Blocks and Statements ---
+
+func (p *parser) expectLBrace(headerName string) (lexer.Token, bool) {
 	// Case 1: ASI inserted a Semi (or explicit ';') before '{'.
 	if p.cur().Kind == lexer.Semi && p.peek(1).Kind == lexer.LBrace {
 		braceTok := p.peek(1)
@@ -247,7 +530,7 @@ func (p *parser) expectBlock(headerName string) *ast.BlockStmt {
 			"place '{' on the same line as the header",
 		)
 		p.skipSemis()
-		return p.parseBlock()
+		return p.advance(), true
 	}
 
 	// Case 2: No Semi (e.g., after 'else'), but '{' is still on a subsequent line.
@@ -260,7 +543,7 @@ func (p *parser) expectBlock(headerName string) *ast.BlockStmt {
 				"place '{' on the same line as the header",
 			)
 		}
-		return p.parseBlock()
+		return p.advance(), true
 	}
 
 	tok := p.cur()
@@ -270,11 +553,23 @@ func (p *parser) expectBlock(headerName string) *ast.BlockStmt {
 		fmt.Sprintf("expected '{' to start %s body, got %s", headerName, tok.Kind.String()),
 		"place '{' on the same line as the header",
 	)
-	return &ast.BlockStmt{Span: tok.Span}
+	return tok, false
+}
+
+func (p *parser) expectBlock(headerName string) *ast.BlockStmt {
+	lbrace, ok := p.expectLBrace(headerName)
+	if !ok {
+		return &ast.BlockStmt{Span: lbrace.Span}
+	}
+	return p.parseBlockBody(lbrace)
 }
 
 func (p *parser) parseBlock() *ast.BlockStmt {
 	lbrace := p.advance() // consume '{'
+	return p.parseBlockBody(lbrace)
+}
+
+func (p *parser) parseBlockBody(lbrace lexer.Token) *ast.BlockStmt {
 	block := &ast.BlockStmt{Span: lbrace.Span}
 
 	for {
@@ -295,6 +590,41 @@ func (p *parser) parseBlock() *ast.BlockStmt {
 		block.Span = mergeSpan(lbrace.Span, p.cur().Span)
 	}
 	return block
+}
+
+func (p *parser) parseMatchArmBlock() (*ast.BlockStmt, ast.Expr) {
+	lbrace := p.advance() // consume '{'
+	block := &ast.BlockStmt{Span: lbrace.Span}
+	lastExplicitSemi := false
+
+	for {
+		p.skipSemis()
+		if p.cur().Kind == lexer.RBrace || p.cur().Kind == lexer.EOF {
+			break
+		}
+		stmtStart := p.pos
+		if stmt := p.parseStmt(); stmt != nil {
+			block.Stmts = append(block.Stmts, stmt)
+			lastExplicitSemi = p.prevConsumedExplicitSemi(stmtStart)
+		}
+	}
+
+	if p.cur().Kind == lexer.RBrace {
+		rbrace := p.advance()
+		block.Span = mergeSpan(lbrace.Span, rbrace.Span)
+	} else {
+		p.error(p.cur().Span, "E1102", "expected '}' to close match arm block", "add a closing '}'")
+		block.Span = mergeSpan(lbrace.Span, p.cur().Span)
+	}
+
+	var tail ast.Expr
+	if len(block.Stmts) > 0 && !lastExplicitSemi {
+		if es, ok := block.Stmts[len(block.Stmts)-1].(*ast.ExprStmt); ok {
+			tail = es.Value
+			block.Stmts = block.Stmts[:len(block.Stmts)-1]
+		}
+	}
+	return block, tail
 }
 
 func (p *parser) parseStmt() ast.Stmt {
@@ -333,13 +663,8 @@ func (p *parser) parseStmt() ast.Stmt {
 			_ = p.parseBlock()
 		}
 		return nil
-	case lexer.Ident:
-		if p.peek(1).Kind == lexer.Assign {
-			return p.parseAssignStmt()
-		}
-		return p.parseExprStmt()
 	default:
-		return p.parseExprStmt()
+		return p.parseExprOrAssignStmt()
 	}
 }
 
@@ -358,13 +683,10 @@ func (p *parser) parseLetStmt() *ast.LetStmt {
 		return nil
 	}
 
-	typeName := ""
+	var typeExpr ast.TypeExpr
 	if p.cur().Kind == lexer.Colon {
 		p.advance()
-		typeTok, ok := p.expect(lexer.Ident, "E1102", "expected type name after ':'", "provide a type name such as i64, f64, bool, or str")
-		if ok {
-			typeName = typeTok.Lexeme
-		}
+		typeExpr = p.parseTypeExpr()
 	}
 
 	if _, ok := p.expect(lexer.Assign, "E1102", "expected '=' in 'let' statement", "initialize the variable with '= <expr>'"); !ok {
@@ -372,41 +694,63 @@ func (p *parser) parseLetStmt() *ast.LetStmt {
 		return nil
 	}
 
-	init := p.parseExpr(precLowest, false)
+	init := p.parseExpr(precLowest, false, true)
 	span := letTok.Span
 	if init != nil {
 		span = mergeSpan(letTok.Span, init.NodeSpan())
 	}
 	p.expectStmtEnd()
 	return &ast.LetStmt{
-		Name:     nameTok.Lexeme,
-		TypeName: typeName,
-		Mutable:  mutable,
-		Init:     init,
-		Span:     span,
+		Name:    nameTok.Lexeme,
+		Type:    typeExpr,
+		Mutable: mutable,
+		Init:    init,
+		Span:    span,
 	}
 }
 
-func (p *parser) parseAssignStmt() *ast.AssignStmt {
-	nameTok := p.advance() // consume ident
-	p.advance()            // consume '='
-
-	val := p.parseExpr(precLowest, false)
-	span := nameTok.Span
-	if val != nil {
-		span = mergeSpan(nameTok.Span, val.NodeSpan())
+func (p *parser) parseExprOrAssignStmt() ast.Stmt {
+	expr := p.parseExpr(precLowest, false, true)
+	if expr == nil {
+		p.syncStmt()
+		return nil
+	}
+	if p.cur().Kind == lexer.Assign {
+		p.advance() // consume '='
+		valid := isValidAssignTarget(expr)
+		if !valid {
+			p.error(
+				expr.NodeSpan(),
+				"E1106",
+				"invalid assignment target",
+				"assign to a variable, struct field, or array/slice element",
+			)
+		}
+		val := p.parseExpr(precLowest, false, true)
+		span := expr.NodeSpan()
+		if val != nil {
+			span = mergeSpan(expr.NodeSpan(), val.NodeSpan())
+		}
+		p.expectStmtEnd()
+		if !valid {
+			return nil
+		}
+		return &ast.AssignStmt{
+			Target: expr,
+			Value:  val,
+			Span:   span,
+		}
 	}
 	p.expectStmtEnd()
-	return &ast.AssignStmt{
-		Name:  nameTok.Lexeme,
-		Value: val,
-		Span:  span,
+	return &ast.ExprStmt{
+		Value: expr,
+		Span:  expr.NodeSpan(),
 	}
 }
 
 func (p *parser) parseIfStmt() *ast.IfStmt {
 	ifTok := p.advance() // consume 'if'
-	cond := p.parseExpr(precLowest, false)
+	cond := p.parseExpr(precLowest, false, false)
 	thenBlock := p.expectBlock("'if'")
 
 	stmt := &ast.IfStmt{
@@ -433,7 +777,7 @@ func (p *parser) parseIfStmt() *ast.IfStmt {
 
 func (p *parser) parseWhileStmt() *ast.WhileStmt {
 	whileTok := p.advance() // consume 'while'
-	cond := p.parseExpr(precLowest, false)
+	cond := p.parseExpr(precLowest, false, false)
 	body := p.expectBlock("'while'")
 	return &ast.WhileStmt{
 		Cond: cond,
@@ -456,12 +800,12 @@ func (p *parser) parseForStmt() *ast.ForStmt {
 		return nil
 	}
 
-	startExpr := p.parseExpr(precLowest, true)
+	startExpr := p.parseExpr(precLowest, true, false)
 	if _, ok := p.expect(lexer.DotDot, "E1102", "expected '..' in 'for' range expression", "write 'for i in start..end { ... }'"); !ok {
 		p.syncStmt()
 		return nil
 	}
-	endExpr := p.parseExpr(precLowest, false)
+	endExpr := p.parseExpr(precLowest, false, false)
 
 	body := p.expectBlock("'for'")
 	return &ast.ForStmt{
@@ -479,7 +823,7 @@ func (p *parser) parseReturnStmt() *ast.ReturnStmt {
 		p.skipSemis()
 		return &ast.ReturnStmt{Span: retTok.Span}
 	}
-	val := p.parseExpr(precLowest, false)
+	val := p.parseExpr(precLowest, false, true)
 	span := retTok.Span
 	if val != nil {
 		span = mergeSpan(retTok.Span, val.NodeSpan())
@@ -488,19 +832,6 @@ func (p *parser) parseReturnStmt() *ast.ReturnStmt {
 	return &ast.ReturnStmt{
 		Value: val,
 		Span:  span,
-	}
-}
-
-func (p *parser) parseExprStmt() *ast.ExprStmt {
-	val := p.parseExpr(precLowest, false)
-	if val == nil {
-		p.syncStmt()
-		return nil
-	}
-	p.expectStmtEnd()
-	return &ast.ExprStmt{
-		Value: val,
-		Span:  val.NodeSpan(),
 	}
 }
 
@@ -532,8 +863,8 @@ func infixPrec(kind lexer.Kind, stopAtRange bool) int {
 	}
 }
 
-func (p *parser) parseExpr(minPrec int, stopAtRange bool) ast.Expr {
-	left := p.parsePrefix(stopAtRange)
+func (p *parser) parseExpr(minPrec int, stopAtRange bool, allowStructLit bool) ast.Expr {
+	left := p.parsePrefix(stopAtRange, allowStructLit)
 	if left == nil {
 		return nil
 	}
@@ -550,33 +881,30 @@ func (p *parser) parseExpr(minPrec int, stopAtRange bool) ast.Expr {
 			p.error(
 				opTok.Span,
 				"E1105",
-				"'..' range syntax is only allowed in 'for' loops in v0.1",
-				"use 'for i in start..end { ... }'",
+				"'..' range syntax is only allowed in 'for' loops and slice expressions in v0.2",
+				"use 'for i in start..end { ... }' or 'arr[start..end]'",
 			)
-			_ = p.parseExpr(prec, stopAtRange)
+			_ = p.parseExpr(prec, stopAtRange, allowStructLit)
 			continue
 		}
 
 		if opTok.Kind == lexer.As {
 			p.advance() // consume 'as'
-			typeTok, ok := p.expect(lexer.Ident, "E1102", "expected type name after 'as'", "provide a target type such as i64, f64, or bool")
-			if !ok {
-				left = &ast.CastExpr{
-					Value: left,
-					Span:  mergeSpan(left.NodeSpan(), opTok.Span),
-				}
-				continue
+			target := p.parseTypeExpr()
+			span := mergeSpan(left.NodeSpan(), opTok.Span)
+			if target != nil {
+				span = mergeSpan(left.NodeSpan(), target.NodeSpan())
 			}
 			left = &ast.CastExpr{
-				Value:      left,
-				TargetType: typeTok.Lexeme,
-				Span:       mergeSpan(left.NodeSpan(), typeTok.Span),
+				Value:  left,
+				Target: target,
+				Span:   span,
 			}
 			continue
 		}
 
 		p.advance() // consume binary operator
-		right := p.parseExpr(prec, stopAtRange)
+		right := p.parseExpr(prec, stopAtRange, allowStructLit)
 		if right == nil {
 			return left
 		}
@@ -591,7 +919,53 @@ func (p *parser) parseExpr(minPrec int, stopAtRange bool) ast.Expr {
 	return left
 }
 
-func (p *parser) parsePrefix(stopAtRange bool) ast.Expr {
+func (p *parser) parsePrefix(stopAtRange bool, allowStructLit bool) ast.Expr {
+	tok := p.cur()
+	switch tok.Kind {
+	case lexer.Minus:
+		p.advance()
+		// Fold unary '-' directly onto an immediate IntLit (unless followed by a
+		// postfix operator) so INT64_MIN (-9223372036854775808) and INT8_MIN
+		// (-128i8) preserve their raw digits and suffix without overflow.
+		if p.cur().Kind == lexer.Int && !isPostfixStart(p.peek(1).Kind) {
+			intTok := p.advance()
+			return &ast.IntLit{
+				Raw:     intTok.Lexeme,
+				Negated: true,
+				Suffix:  intTok.Suffix,
+				Span:    mergeSpan(tok.Span, intTok.Span),
+			}
+		}
+		operand := p.parseExpr(precUnary, stopAtRange, allowStructLit)
+		if operand == nil {
+			return nil
+		}
+		return &ast.UnaryExpr{
+			Op:      lexer.Minus,
+			Operand: operand,
+			Span:    mergeSpan(tok.Span, operand.NodeSpan()),
+		}
+	case lexer.Not:
+		p.advance()
+		operand := p.parseExpr(precUnary, stopAtRange, allowStructLit)
+		if operand == nil {
+			return nil
+		}
+		return &ast.UnaryExpr{
+			Op:      lexer.Not,
+			Operand: operand,
+			Span:    mergeSpan(tok.Span, operand.NodeSpan()),
+		}
+	default:
+		expr := p.parsePrimary(stopAtRange, allowStructLit)
+		if expr == nil {
+			return nil
+		}
+		return p.parsePostfix(expr)
+	}
+}
+
+func (p *parser) parsePrimary(stopAtRange bool, allowStructLit bool) ast.Expr {
 	tok := p.cur()
 	switch tok.Kind {
 	case lexer.Int:
@@ -599,6 +973,7 @@ func (p *parser) parsePrefix(stopAtRange bool) ast.Expr {
 		return &ast.IntLit{
 			Raw:     tok.Lexeme,
 			Negated: false,
+			Suffix:  tok.Suffix,
 			Span:    tok.Span,
 		}
 	case lexer.Float:
@@ -613,9 +988,10 @@ func (p *parser) parsePrefix(stopAtRange bool) ast.Expr {
 			)
 		}
 		return &ast.FloatLit{
-			Value: val,
-			Raw:   tok.Lexeme,
-			Span:  tok.Span,
+			Value:  val,
+			Raw:    tok.Lexeme,
+			Suffix: tok.Suffix,
+			Span:   tok.Span,
 		}
 	case lexer.True:
 		p.advance()
@@ -628,45 +1004,17 @@ func (p *parser) parsePrefix(stopAtRange bool) ast.Expr {
 		return &ast.StringLit{Value: tok.Lexeme, Span: tok.Span}
 	case lexer.Ident:
 		p.advance()
-		if p.cur().Kind == lexer.LParen {
-			return p.parseCallArgs(tok)
+		if allowStructLit && p.cur().Kind == lexer.LBrace {
+			return p.parseStructLit(tok)
 		}
 		return &ast.IdentExpr{Name: tok.Lexeme, Span: tok.Span}
-	case lexer.Minus:
-		p.advance()
-		// Only fold unary '-' directly onto an immediate non-negated IntLit token
-		// so INT64_MIN (-9223372036854775808) preserves its raw digits without overflow.
-		if p.cur().Kind == lexer.Int {
-			intTok := p.advance()
-			return &ast.IntLit{
-				Raw:     intTok.Lexeme,
-				Negated: true,
-				Span:    mergeSpan(tok.Span, intTok.Span),
-			}
-		}
-		operand := p.parseExpr(precUnary, stopAtRange)
-		if operand == nil {
-			return nil
-		}
-		return &ast.UnaryExpr{
-			Op:      lexer.Minus,
-			Operand: operand,
-			Span:    mergeSpan(tok.Span, operand.NodeSpan()),
-		}
-	case lexer.Not:
-		p.advance()
-		operand := p.parseExpr(precUnary, stopAtRange)
-		if operand == nil {
-			return nil
-		}
-		return &ast.UnaryExpr{
-			Op:      lexer.Not,
-			Operand: operand,
-			Span:    mergeSpan(tok.Span, operand.NodeSpan()),
-		}
+	case lexer.LBracket:
+		return p.parseArrayLitOrRepeat()
+	case lexer.Match:
+		return p.parseMatchExpr()
 	case lexer.LParen:
 		p.advance()
-		expr := p.parseExpr(precLowest, false)
+		expr := p.parseExpr(precLowest, false, true)
 		p.expect(lexer.RParen, "E1102", "expected ')' after parenthesized expression", "add a closing ')'")
 		return expr
 	case lexer.DotDot:
@@ -674,10 +1022,10 @@ func (p *parser) parsePrefix(stopAtRange bool) ast.Expr {
 		p.error(
 			tok.Span,
 			"E1105",
-			"'..' range syntax is only allowed in 'for' loops in v0.1",
-			"use 'for i in start..end { ... }'",
+			"'..' range syntax is only allowed in 'for' loops and slice expressions in v0.2",
+			"use 'for i in start..end { ... }' or 'arr[start..end]'",
 		)
-		return p.parseExpr(precRange, stopAtRange)
+		return p.parseExpr(precRange, stopAtRange, allowStructLit)
 	default:
 		p.error(
 			tok.Span,
@@ -685,19 +1033,73 @@ func (p *parser) parsePrefix(stopAtRange bool) ast.Expr {
 			fmt.Sprintf("expected expression, got %s", tok.Kind.String()),
 			"provide a valid expression",
 		)
-		if tok.Kind != lexer.EOF && tok.Kind != lexer.Semi && tok.Kind != lexer.LBrace && tok.Kind != lexer.RBrace && tok.Kind != lexer.RParen {
+		if tok.Kind != lexer.EOF && tok.Kind != lexer.Semi && tok.Kind != lexer.LBrace && tok.Kind != lexer.RBrace && tok.Kind != lexer.RParen && tok.Kind != lexer.RBracket {
 			p.advance()
 		}
 		return nil
 	}
 }
 
-func (p *parser) parseCallArgs(calleeTok lexer.Token) *ast.CallExpr {
+func (p *parser) parsePostfix(expr ast.Expr) ast.Expr {
+	for {
+		switch p.cur().Kind {
+		case lexer.Dot:
+			p.advance() // consume '.'
+			nameTok, ok := p.expect(lexer.Ident, "E1102", "expected field or variant name after '.'", "provide an identifier after '.'")
+			if !ok {
+				return expr
+			}
+			if p.cur().Kind == lexer.LParen {
+				args, endTok := p.parseArgList()
+				expr = &ast.MemberCallExpr{
+					Object: expr,
+					Name:   nameTok.Lexeme,
+					Args:   args,
+					Span:   mergeSpan(expr.NodeSpan(), endTok.Span),
+				}
+			} else {
+				expr = &ast.FieldExpr{
+					Object: expr,
+					Field:  nameTok.Lexeme,
+					Span:   mergeSpan(expr.NodeSpan(), nameTok.Span),
+				}
+			}
+		case lexer.LParen:
+			args, endTok := p.parseArgList()
+			if ident, ok := expr.(*ast.IdentExpr); ok {
+				expr = &ast.CallExpr{
+					Callee: ident.Name,
+					Args:   args,
+					Span:   mergeSpan(ident.Span, endTok.Span),
+				}
+			} else {
+				p.error(
+					expr.NodeSpan(),
+					"E1102",
+					"indirect function calls are not supported in v0.2",
+					"call a named function or enum variant constructor directly",
+				)
+			}
+		case lexer.LBracket:
+			expr = p.parseIndexOrSlice(expr)
+		case lexer.Question:
+			qTok := p.advance()
+			expr = &ast.TryExpr{
+				Value: expr,
+				Span:  mergeSpan(expr.NodeSpan(), qTok.Span),
+			}
+		default:
+			return expr
+		}
+	}
+}
+
+func (p *parser) parseArgList() ([]ast.Expr, lexer.Token) {
 	p.advance() // consume '('
 	var args []ast.Expr
 	if p.cur().Kind != lexer.RParen && p.cur().Kind != lexer.EOF {
 		for {
-			arg := p.parseExpr(precLowest, false)
+			arg := p.parseExpr(precLowest, false, true)
 			if arg != nil {
 				args = append(args, arg)
 			}
@@ -712,9 +1114,337 @@ func (p *parser) parseCallArgs(calleeTok lexer.Token) *ast.CallExpr {
 		}
 	}
 	endTok, _ := p.expect(lexer.RParen, "E1102", "expected ')' after argument list", "add a closing ')'")
-	return &ast.CallExpr{
-		Callee: calleeTok.Lexeme,
-		Args:   args,
-		Span:   mergeSpan(calleeTok.Span, endTok.Span),
+	return args, endTok
+}
+
+func (p *parser) parseIndexOrSlice(obj ast.Expr) ast.Expr {
+	p.advance() // consume '['
+
+	if p.cur().Kind == lexer.DotDot {
+		ddTok := p.advance() // consume '..'
+		if p.cur().Kind == lexer.RBracket {
+			rbracket := p.advance()
+			return &ast.SliceExpr{
+				Object: obj,
+				Span:   mergeSpan(obj.NodeSpan(), rbracket.Span),
+			}
+		}
+		p.error(
+			ddTok.Span,
+			"E1102",
+			"half-open slice '[..end]' is not supported in v0.2",
+			"use '[start..end]' or '[..]'",
+		)
+		endExpr := p.parseExpr(precLowest, false, true)
+		rbracket, _ := p.expect(lexer.RBracket, "E1102", "expected ']' after slice expression", "add a closing ']'")
+		return &ast.SliceExpr{
+			Object: obj,
+			End:    endExpr,
+			Span:   mergeSpan(obj.NodeSpan(), rbracket.Span),
+		}
 	}
+
+	first := p.parseExpr(precLowest, true, true)
+	if p.cur().Kind == lexer.DotDot {
+		ddTok := p.advance() // consume '..'
+		if p.cur().Kind == lexer.RBracket {
+			rbracket := p.advance()
+			p.error(
+				ddTok.Span,
+				"E1102",
+				"half-open slice '[start..]' is not supported in v0.2",
+				"use '[start..end]' or '[..]'",
+			)
+			return &ast.SliceExpr{
+				Object: obj,
+				Start:  first,
+				Span:   mergeSpan(obj.NodeSpan(), rbracket.Span),
+			}
+		}
+		second := p.parseExpr(precLowest, false, true)
+		rbracket, _ := p.expect(lexer.RBracket, "E1102", "expected ']' after slice expression", "add a closing ']'")
+		return &ast.SliceExpr{
+			Object: obj,
+			Start:  first,
+			End:    second,
+			Span:   mergeSpan(obj.NodeSpan(), rbracket.Span),
+		}
+	}
+
+	rbracket, _ := p.expect(lexer.RBracket, "E1102", "expected ']' after index expression", "add a closing ']'")
+	return &ast.IndexExpr{
+		Object: obj,
+		Index:  first,
+		Span:   mergeSpan(obj.NodeSpan(), rbracket.Span),
+	}
+}
+
+func (p *parser) parseArrayLitOrRepeat() ast.Expr {
+	lbracket := p.advance() // consume '['
+
+	if p.cur().Kind == lexer.RBracket {
+		rbracket := p.advance()
+		p.error(
+			mergeSpan(lbracket.Span, rbracket.Span),
+			"E1102",
+			"empty array literal '[]' is not allowed",
+			"provide at least one element '[e1, ...]' or use repeat syntax '[val; N]'",
+		)
+		return &ast.ArrayLit{
+			Span: mergeSpan(lbracket.Span, rbracket.Span),
+		}
+	}
+
+	first := p.parseExpr(precLowest, false, true)
+	if p.cur().Kind == lexer.Semi {
+		p.advance() // consume ';'
+		countTok, countOK := p.expect(lexer.Int, "E1102", "expected integer repeat count after ';' in array literal", "write '[val; N]' with a positive integer literal N")
+		if countOK && countTok.Suffix != "" {
+			p.error(
+				countTok.Span,
+				"E1102",
+				fmt.Sprintf("array repeat count cannot have type suffix %q", countTok.Suffix),
+				"use an unsuffixed integer literal for the repeat count",
+			)
+		}
+		rbracket, _ := p.expect(lexer.RBracket, "E1102", "expected ']' after array repeat literal", "add a closing ']'")
+		return &ast.ArrayRepeatLit{
+			Value:    first,
+			CountRaw: countTok.Lexeme,
+			Span:     mergeSpan(lbracket.Span, rbracket.Span),
+		}
+	}
+
+	var elems []ast.Expr
+	if first != nil {
+		elems = append(elems, first)
+	}
+	for p.cur().Kind == lexer.Comma {
+		p.advance()
+		if p.cur().Kind == lexer.RBracket {
+			break
+		}
+		elem := p.parseExpr(precLowest, false, true)
+		if elem != nil {
+			elems = append(elems, elem)
+		}
+	}
+	rbracket, _ := p.expect(lexer.RBracket, "E1102", "expected ']' after array literal", "add a closing ']'")
+	return &ast.ArrayLit{
+		Elems: elems,
+		Span:  mergeSpan(lbracket.Span, rbracket.Span),
+	}
+}
+
+func (p *parser) parseStructLit(typeTok lexer.Token) *ast.StructLit {
+	p.advance() // consume '{'
+	var fields []ast.StructLitField
+	for {
+		p.skipSemis()
+		if p.cur().Kind == lexer.RBrace || p.cur().Kind == lexer.EOF {
+			break
+		}
+		fieldTok, ok := p.expect(lexer.Ident, "E1102", "expected field name in struct literal", "write struct literal fields as 'name: expr'")
+		if !ok {
+			p.syncMember()
+			continue
+		}
+		if _, ok := p.expect(lexer.Colon, "E1102", "expected ':' after field name in struct literal", "write struct literal fields as 'name: expr'"); !ok {
+			p.syncMember()
+			continue
+		}
+		val := p.parseExpr(precLowest, false, true)
+		endSpan := fieldTok.Span
+		if val != nil {
+			endSpan = val.NodeSpan()
+		}
+		fields = append(fields, ast.StructLitField{
+			Name:  fieldTok.Lexeme,
+			Value: val,
+			Span:  mergeSpan(fieldTok.Span, endSpan),
+		})
+		p.consumeMemberSeparator("struct literal field")
+	}
+	rbrace, _ := p.expect(lexer.RBrace, "E1102", "expected '}' to close struct literal", "add a closing '}'")
+	return &ast.StructLit{
+		TypeName: typeTok.Lexeme,
+		Fields:   fields,
+		Span:     mergeSpan(typeTok.Span, rbrace.Span),
+	}
+}
+
+// --- Match Expressions ---
+
+func (p *parser) parseMatchExpr() *ast.MatchExpr {
+	matchTok := p.advance() // consume 'match'
+	subject := p.parseExpr(precLowest, false, false)
+
+	lbrace, ok := p.expectLBrace("'match'")
+	if !ok {
+		return &ast.MatchExpr{
+			Subject: subject,
+			Span:    mergeSpan(matchTok.Span, lbrace.Span),
+		}
+	}
+
+	var arms []ast.MatchArm
+	for {
+		p.skipSemis()
+		if p.cur().Kind == lexer.RBrace || p.cur().Kind == lexer.EOF {
+			break
+		}
+		pattern, patOK := p.parseMatchPattern()
+		if !patOK {
+			p.syncMember()
+			continue
+		}
+		if _, ok := p.expect(lexer.FatArrow, "E1102", "expected '=>' after match pattern", "write match arms as 'pattern => expr'"); !ok {
+			p.syncMember()
+			continue
+		}
+		if p.cur().Kind == lexer.LBrace {
+			block, tail := p.parseMatchArmBlock()
+			arms = append(arms, ast.MatchArm{
+				Pattern: pattern,
+				Block:   block,
+				Tail:    tail,
+				Span:    mergeSpan(pattern.Span, block.Span),
+			})
+		} else {
+			val := p.parseExpr(precLowest, false, true)
+			span := pattern.Span
+			if val != nil {
+				span = mergeSpan(pattern.Span, val.NodeSpan())
+			}
+			arms = append(arms, ast.MatchArm{
+				Pattern: pattern,
+				Value:   val,
+				Span:    span,
+			})
+		}
+		p.consumeMemberSeparator("match arm")
+	}
+
+	rbrace, _ := p.expect(lexer.RBrace, "E1102", "expected '}' to close match expression", "add a closing '}'")
+	return &ast.MatchExpr{
+		Subject: subject,
+		Arms:    arms,
+		Span:    mergeSpan(matchTok.Span, rbrace.Span),
+	}
+}
+
+func (p *parser) parseMatchPattern() (ast.MatchPattern, bool) {
+	tok := p.cur()
+	switch tok.Kind {
+	case lexer.Underscore:
+		p.advance()
+		return ast.MatchPattern{
+			Kind: ast.PatternWildcard,
+			Span: tok.Span,
+		}, true
+	case lexer.True:
+		p.advance()
+		return ast.MatchPattern{
+			Kind:    ast.PatternBool,
+			BoolVal: true,
+			Span:    tok.Span,
+		}, true
+	case lexer.False:
+		p.advance()
+		return ast.MatchPattern{
+			Kind:    ast.PatternBool,
+			BoolVal: false,
+			Span:    tok.Span,
+		}, true
+	case lexer.Ident:
+		if (tok.Lexeme == "Ok" || tok.Lexeme == "Err") && p.peek(1).Kind == lexer.LParen {
+			p.advance() // consume 'Ok' or 'Err'
+			kind := ast.PatternResultOk
+			if tok.Lexeme == "Err" {
+				kind = ast.PatternResultErr
+			}
+			binding, endSpan, ok := p.parsePatternBinding(tok.Lexeme)
+			if !ok {
+				return ast.MatchPattern{}, false
+			}
+			return ast.MatchPattern{
+				Kind:    kind,
+				Binding: binding,
+				Span:    mergeSpan(tok.Span, endSpan),
+			}, true
+		}
+		if p.peek(1).Kind == lexer.Dot {
+			p.advance() // consume enum name
+			p.advance() // consume '.'
+			varTok, ok := p.expect(lexer.Ident, "E1102", "expected variant name after '.' in match pattern", "write enum patterns as 'Enum.Variant' or 'Enum.Variant(v)'")
+			if !ok {
+				return ast.MatchPattern{}, false
+			}
+			binding := ""
+			endSpan := varTok.Span
+			if p.cur().Kind == lexer.LParen {
+				var bindOK bool
+				binding, endSpan, bindOK = p.parsePatternBinding(tok.Lexeme + "." + varTok.Lexeme)
+				if !bindOK {
+					return ast.MatchPattern{}, false
+				}
+			}
+			return ast.MatchPattern{
+				Kind:     ast.PatternEnumVariant,
+				EnumName: tok.Lexeme,
+				Variant:  varTok.Lexeme,
+				Binding:  binding,
+				Span:     mergeSpan(tok.Span, endSpan),
+			}, true
+		}
+		p.error(
+			tok.Span,
+			"E1102",
+			fmt.Sprintf("invalid match pattern %q", tok.Lexeme),
+			"use '_', 'true', 'false', 'Ok(v)', 'Err(e)', or 'Enum.Variant'",
+		)
+		return ast.MatchPattern{}, false
+	default:
+		p.error(
+			tok.Span,
+			"E1102",
+			fmt.Sprintf("expected match pattern, got %s", tok.Kind.String()),
+			"use '_', 'true', 'false', 'Ok(v)', 'Err(e)', or 'Enum.Variant'",
+		)
+		return ast.MatchPattern{}, false
+	}
+}
+
+func (p *parser) parsePatternBinding(patName string) (string, diag.Span, bool) {
+	p.advance() // consume '('
+	binding := ""
+	switch p.cur().Kind {
+	case lexer.Ident:
+		bindTok := p.advance()
+		binding = bindTok.Lexeme
+	case lexer.Underscore:
+		p.advance()
+	default:
+		tok := p.cur()
+		p.error(
+			tok.Span,
+			"E1102",
+			fmt.Sprintf("expected binding name or '_' in pattern '%s(...)', got %s", patName, tok.Kind.String()),
+			"provide a variable name or '_' inside the parentheses",
+		)
+		return "", tok.Span, false
+	}
+	if p.cur().Kind == lexer.Comma {
+		p.error(
+			p.cur().Span,
+			"E1102",
+			fmt.Sprintf("pattern '%s(...)' supports only a single binding in v0.2", patName),
+			"bind a single variable name or '_'",
+		)
+		for p.cur().Kind != lexer.RParen && p.cur().Kind != lexer.EOF {
+			p.advance()
+		}
+	}
+	rp, ok := p.expect(lexer.RParen, "E1102", fmt.Sprintf("expected ')' to close pattern '%s(...)'", patName), "add a closing ')'")
+	return binding, rp.Span, ok
 }

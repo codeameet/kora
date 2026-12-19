@@ -18,18 +18,37 @@ func parseSrc(t *testing.T, src string) (*ast.Program, *diag.Bag) {
 	return prog, &diags
 }
 
+func formatType(t ast.TypeExpr) string {
+	if t == nil {
+		return ""
+	}
+	switch n := t.(type) {
+	case *ast.NamedType:
+		return n.Name
+	case *ast.ArrayType:
+		return fmt.Sprintf("[%s; %s]", formatType(n.Elem), n.LenRaw)
+	case *ast.SliceType:
+		return fmt.Sprintf("[]%s", formatType(n.Elem))
+	case *ast.ResultType:
+		return fmt.Sprintf("Result<%s, %s>", formatType(n.Ok), formatType(n.Err))
+	default:
+		return fmt.Sprintf("<unknown-type %T>", t)
+	}
+}
+
 func formatExpr(e ast.Expr) string {
 	if e == nil {
 		return "<nil>"
 	}
 	switch n := e.(type) {
 	case *ast.IntLit:
+		raw := n.Raw + n.Suffix
 		if n.Negated {
-			return fmt.Sprintf("(-int %s)", n.Raw)
+			return fmt.Sprintf("(-int %s)", raw)
 		}
-		return n.Raw
+		return raw
 	case *ast.FloatLit:
-		return n.Raw
+		return n.Raw + n.Suffix
 	case *ast.BoolLit:
 		if n.Value {
 			return "true"
@@ -44,13 +63,46 @@ func formatExpr(e ast.Expr) string {
 	case *ast.BinaryExpr:
 		return fmt.Sprintf("(%s %s %s)", n.Op.String(), formatExpr(n.Left), formatExpr(n.Right))
 	case *ast.CastExpr:
-		return fmt.Sprintf("(as %s %s)", formatExpr(n.Value), n.TargetType)
+		return fmt.Sprintf("(as %s %s)", formatExpr(n.Value), formatType(n.Target))
 	case *ast.CallExpr:
 		args := make([]string, len(n.Args))
 		for i, a := range n.Args {
 			args[i] = formatExpr(a)
 		}
 		return fmt.Sprintf("(call %s %s)", n.Callee, strings.Join(args, " "))
+	case *ast.MemberCallExpr:
+		args := make([]string, len(n.Args))
+		for i, a := range n.Args {
+			args[i] = formatExpr(a)
+		}
+		return fmt.Sprintf("(mcall %s.%s %s)", formatExpr(n.Object), n.Name, strings.Join(args, " "))
+	case *ast.FieldExpr:
+		return fmt.Sprintf("(. %s %s)", formatExpr(n.Object), n.Field)
+	case *ast.IndexExpr:
+		return fmt.Sprintf("(index %s %s)", formatExpr(n.Object), formatExpr(n.Index))
+	case *ast.SliceExpr:
+		if n.Start == nil && n.End == nil {
+			return fmt.Sprintf("(slice %s ..)", formatExpr(n.Object))
+		}
+		return fmt.Sprintf("(slice %s %s..%s)", formatExpr(n.Object), formatExpr(n.Start), formatExpr(n.End))
+	case *ast.ArrayLit:
+		elems := make([]string, len(n.Elems))
+		for i, el := range n.Elems {
+			elems[i] = formatExpr(el)
+		}
+		return fmt.Sprintf("[%s]", strings.Join(elems, ", "))
+	case *ast.ArrayRepeatLit:
+		return fmt.Sprintf("[%s; %s]", formatExpr(n.Value), n.CountRaw)
+	case *ast.TryExpr:
+		return fmt.Sprintf("(? %s)", formatExpr(n.Value))
+	case *ast.StructLit:
+		fields := make([]string, len(n.Fields))
+		for i, f := range n.Fields {
+			fields[i] = fmt.Sprintf("%s: %s", f.Name, formatExpr(f.Value))
+		}
+		return fmt.Sprintf("(struct %s {%s})", n.TypeName, strings.Join(fields, ", "))
+	case *ast.MatchExpr:
+		return fmt.Sprintf("(match %s %d-arms)", formatExpr(n.Subject), len(n.Arms))
 	default:
 		return fmt.Sprintf("<unknown %T>", e)
 	}
@@ -90,14 +142,14 @@ fn helper() {
 	if len(mainFn.Params) != 2 {
 		t.Fatalf("expected 2 params, got %d", len(mainFn.Params))
 	}
-	if mainFn.Params[0].Name != "x" || mainFn.Params[0].TypeName != "i64" {
+	if mainFn.Params[0].Name != "x" || formatType(mainFn.Params[0].Type) != "i64" || mainFn.Params[0].Mutable {
 		t.Fatalf("unexpected param 0: %+v", mainFn.Params[0])
 	}
-	if mainFn.Params[1].Name != "y" || mainFn.Params[1].TypeName != "f64" {
+	if mainFn.Params[1].Name != "y" || formatType(mainFn.Params[1].Type) != "f64" || mainFn.Params[1].Mutable {
 		t.Fatalf("unexpected param 1: %+v", mainFn.Params[1])
 	}
-	if mainFn.ReturnType != "bool" {
-		t.Fatalf("expected return type 'bool', got %q", mainFn.ReturnType)
+	if formatType(mainFn.ReturnType) != "bool" {
+		t.Fatalf("expected return type 'bool', got %q", formatType(mainFn.ReturnType))
 	}
 	if len(mainFn.Body.Stmts) != 2 {
 		t.Fatalf("expected 2 stmts in main, got %d", len(mainFn.Body.Stmts))
@@ -107,7 +159,7 @@ fn helper() {
 	if !ok {
 		t.Fatalf("expected LetStmt, got %T", mainFn.Body.Stmts[0])
 	}
-	if letStmt.Name != "r" || letStmt.Mutable || letStmt.TypeName != "" {
+	if letStmt.Name != "r" || letStmt.Mutable || letStmt.Type != nil {
 		t.Fatalf("unexpected LetStmt header: %+v", letStmt)
 	}
 	want := "(and (== (+ a (* b (as c f64))) d) (not e))"
@@ -116,15 +168,15 @@ fn helper() {
 	}
 
 	helperFn := prog.Funcs[1]
-	if helperFn.ReturnType != "" {
-		t.Fatalf("expected implicit void return type \"\", got %q", helperFn.ReturnType)
+	if helperFn.ReturnType != nil {
+		t.Fatalf("expected implicit void return type nil, got %q", formatType(helperFn.ReturnType))
 	}
 	letMut, ok := helperFn.Body.Stmts[0].(*ast.LetStmt)
-	if !ok || !letMut.Mutable || letMut.TypeName != "i64" || letMut.Name != "z" {
+	if !ok || !letMut.Mutable || formatType(letMut.Type) != "i64" || letMut.Name != "z" {
 		t.Fatalf("unexpected let mut stmt: %#v", helperFn.Body.Stmts[0])
 	}
 	assign, ok := helperFn.Body.Stmts[1].(*ast.AssignStmt)
-	if !ok || assign.Name != "z" || formatExpr(assign.Value) != "(+ z 2)" {
+	if !ok || formatExpr(assign.Target) != "z" || formatExpr(assign.Value) != "(+ z 2)" {
 		t.Fatalf("unexpected assign stmt: %#v", helperFn.Body.Stmts[1])
 	}
 }
@@ -146,6 +198,10 @@ func TestParserPrecedenceExtra(t *testing.T) {
 		{"--5", "(- (-int 5))"},
 		{"-(5)", "(- 5)"},
 		{"-5 as f64", "(as (-int 5) f64)"},
+		{"-a.b", "(- (. a b))"},
+		{"-a[0]", "(- (index a 0))"},
+		{"not f()?.ok", "(not (. (? (call f )) ok))"},
+		{"foo(a[i])?.field", "(. (? (call foo (index a i))) field)"},
 	}
 	for _, tc := range cases {
 		src := fmt.Sprintf("fn f() {\n\tlet x = %s\n}\n", tc.expr)
@@ -269,23 +325,418 @@ func TestParserASIEdges(t *testing.T) {
 	}
 }
 
-func TestParserInt64MinLiteral(t *testing.T) {
-	src := "fn f() -> i64 {\n\treturn -9223372036854775808\n}\n"
+func TestParserInt64MinLiteralAndSuffixes(t *testing.T) {
+	src := `fn f() -> i64 {
+	let a = -128i8
+	let b = 42u32
+	let c = 1.5f32
+	let d = -2.5f64
+	return -9223372036854775808
+}
+`
 	prog, diags := parseSrc(t, src)
 	if diags.HasErrors() {
 		t.Fatalf("unexpected diagnostics:\n%s", diags.FormatHuman(src))
 	}
-	ret := prog.Funcs[0].Body.Stmts[0].(*ast.ReturnStmt)
-	lit, ok := ret.Value.(*ast.IntLit)
-	if !ok {
-		t.Fatalf("expected *ast.IntLit, got %T", ret.Value)
+	stmts := prog.Funcs[0].Body.Stmts
+
+	a := stmts[0].(*ast.LetStmt).Init.(*ast.IntLit)
+	if a.Raw != "128" || !a.Negated || a.Suffix != "i8" {
+		t.Fatalf("unexpected -128i8: %+v", a)
 	}
-	if lit.Raw != "9223372036854775808" || !lit.Negated {
+	if src[a.Span.Offset:a.Span.EndOffset] != "-128i8" {
+		t.Fatalf("unexpected span for -128i8: %q", src[a.Span.Offset:a.Span.EndOffset])
+	}
+
+	b := stmts[1].(*ast.LetStmt).Init.(*ast.IntLit)
+	if b.Raw != "42" || b.Negated || b.Suffix != "u32" {
+		t.Fatalf("unexpected 42u32: %+v", b)
+	}
+
+	c := stmts[2].(*ast.LetStmt).Init.(*ast.FloatLit)
+	if c.Raw != "1.5" || c.Value != 1.5 || c.Suffix != "f32" {
+		t.Fatalf("unexpected 1.5f32: %+v", c)
+	}
+
+	d := stmts[3].(*ast.LetStmt).Init.(*ast.UnaryExpr)
+	df := d.Operand.(*ast.FloatLit)
+	if d.Op != lexer.Minus || df.Raw != "2.5" || df.Suffix != "f64" {
+		t.Fatalf("unexpected -2.5f64: %#v", d)
+	}
+
+	ret := stmts[4].(*ast.ReturnStmt)
+	lit := ret.Value.(*ast.IntLit)
+	if lit.Raw != "9223372036854775808" || !lit.Negated || lit.Suffix != "" {
 		t.Fatalf("unexpected IntLit: %+v", lit)
 	}
-	gotSlice := src[lit.Span.Offset:lit.Span.EndOffset]
-	if gotSlice != "-9223372036854775808" {
+	if gotSlice := src[lit.Span.Offset:lit.Span.EndOffset]; gotSlice != "-9223372036854775808" {
 		t.Fatalf("unexpected span slice: %q", gotSlice)
+	}
+}
+
+func TestParserStructsEnumsAndTopLevelOrder(t *testing.T) {
+	src := `struct Cmd {
+	torque: f32
+	enabled: bool,
+}
+
+fn make_cmd(t: f32) -> Cmd {
+	let c = Cmd {
+		torque: t,
+		enabled: true
+	}
+	return c
+}
+
+enum SensorState {
+	Idle
+	Reading(f32),
+	Fault(i32)
+}
+
+struct Pair { a: i32, b: i32, }
+
+fn check() -> SensorState {
+	let s = SensorState.Idle
+	let r = SensorState.Reading(3.3)
+	let p = Pair { a: 1, b: 2 }
+	let x = Pair { a: 3, b: 4 }.a
+	return r
+}
+`
+	prog, diags := parseSrc(t, src)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics:\n%s", diags.FormatHuman(src))
+	}
+	if len(prog.Structs) != 2 || len(prog.Enums) != 1 || len(prog.Funcs) != 2 {
+		t.Fatalf("unexpected counts: structs=%d enums=%d funcs=%d", len(prog.Structs), len(prog.Enums), len(prog.Funcs))
+	}
+
+	cmd := prog.Structs[0]
+	if cmd.Name != "Cmd" || len(cmd.Fields) != 2 {
+		t.Fatalf("unexpected Cmd struct: %+v", cmd)
+	}
+	if cmd.Fields[0].Name != "torque" || formatType(cmd.Fields[0].Type) != "f32" {
+		t.Fatalf("unexpected Cmd.torque: %+v", cmd.Fields[0])
+	}
+	if cmd.Fields[1].Name != "enabled" || formatType(cmd.Fields[1].Type) != "bool" {
+		t.Fatalf("unexpected Cmd.enabled: %+v", cmd.Fields[1])
+	}
+
+	en := prog.Enums[0]
+	if en.Name != "SensorState" || len(en.Variants) != 3 {
+		t.Fatalf("unexpected enum: %+v", en)
+	}
+	if en.Variants[0].Name != "Idle" || en.Variants[0].Payload != nil {
+		t.Fatalf("unexpected Idle variant: %+v", en.Variants[0])
+	}
+	if en.Variants[1].Name != "Reading" || formatType(en.Variants[1].Payload) != "f32" {
+		t.Fatalf("unexpected Reading variant: %+v", en.Variants[1])
+	}
+	if en.Variants[2].Name != "Fault" || formatType(en.Variants[2].Payload) != "i32" {
+		t.Fatalf("unexpected Fault variant: %+v", en.Variants[2])
+	}
+
+	checkStmts := prog.Funcs[1].Body.Stmts
+	if got := formatExpr(checkStmts[0].(*ast.LetStmt).Init); got != "(. SensorState Idle)" {
+		t.Fatalf("unexpected unit variant expr: %s", got)
+	}
+	if got := formatExpr(checkStmts[1].(*ast.LetStmt).Init); got != "(mcall SensorState.Reading 3.3)" {
+		t.Fatalf("unexpected payload variant expr: %s", got)
+	}
+	if got := formatExpr(checkStmts[2].(*ast.LetStmt).Init); got != "(struct Pair {a: 1, b: 2})" {
+		t.Fatalf("unexpected struct lit: %s", got)
+	}
+	if got := formatExpr(checkStmts[3].(*ast.LetStmt).Init); got != "(. (struct Pair {a: 3, b: 4}) a)" {
+		t.Fatalf("unexpected field on struct lit: %s", got)
+	}
+}
+
+func TestParserHeaderStructLitDisambiguation(t *testing.T) {
+	src := `fn f(cmd: bool, s: i32) {
+	if cmd {
+		let a = 1
+	}
+	while cmd {
+		let b = 2
+	}
+	for i in start..end {
+		let c = i
+	}
+	match s {
+		_ => 0
+	}
+	if (Cmd { torque: 1.0 }).torque > 0.0 {
+		let d = 3
+	}
+	let x = Cmd { torque: 2.0 }
+}
+`
+	prog, diags := parseSrc(t, src)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics:\n%s", diags.FormatHuman(src))
+	}
+	stmts := prog.Funcs[0].Body.Stmts
+	if len(stmts) != 6 {
+		t.Fatalf("expected 6 stmts, got %d", len(stmts))
+	}
+	ifStmt := stmts[0].(*ast.IfStmt)
+	if _, ok := ifStmt.Cond.(*ast.IdentExpr); !ok {
+		t.Fatalf("expected IdentExpr in if cond, got %T", ifStmt.Cond)
+	}
+	whileStmt := stmts[1].(*ast.WhileStmt)
+	if _, ok := whileStmt.Cond.(*ast.IdentExpr); !ok {
+		t.Fatalf("expected IdentExpr in while cond, got %T", whileStmt.Cond)
+	}
+	forStmt := stmts[2].(*ast.ForStmt)
+	if _, ok := forStmt.Start.(*ast.IdentExpr); !ok {
+		t.Fatalf("expected IdentExpr in for start, got %T", forStmt.Start)
+	}
+	if _, ok := forStmt.End.(*ast.IdentExpr); !ok {
+		t.Fatalf("expected IdentExpr in for end, got %T", forStmt.End)
+	}
+	matchExpr := stmts[3].(*ast.ExprStmt).Value.(*ast.MatchExpr)
+	if _, ok := matchExpr.Subject.(*ast.IdentExpr); !ok {
+		t.Fatalf("expected IdentExpr in match subject, got %T", matchExpr.Subject)
+	}
+	ifParen := stmts[4].(*ast.IfStmt)
+	if got := formatExpr(ifParen.Cond); got != "(> (. (struct Cmd {torque: 1.0}) torque) 0.0)" {
+		t.Fatalf("unexpected parenthesized struct lit in if: %s", got)
+	}
+	letStruct := stmts[5].(*ast.LetStmt)
+	if got := formatExpr(letStruct.Init); got != "(struct Cmd {torque: 2.0})" {
+		t.Fatalf("unexpected struct lit in let: %s", got)
+	}
+}
+
+func TestParserArraysSlicesAndMutParams(t *testing.T) {
+	src := `fn sum_and_scale(mut xs: []i32, arr: [i32; 4], mat: [[i32; 3]; 2]) -> i32 {
+	let a = [1, 2, 3,]
+	let z = [0; 4]
+	let full = a[..]
+	let sub = a[1..3]
+	let n = full.len
+	return sub[0] + n
+}
+`
+	prog, diags := parseSrc(t, src)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics:\n%s", diags.FormatHuman(src))
+	}
+	fn := prog.Funcs[0]
+	if len(fn.Params) != 3 {
+		t.Fatalf("expected 3 params, got %d", len(fn.Params))
+	}
+	if !fn.Params[0].Mutable || fn.Params[0].Name != "xs" || formatType(fn.Params[0].Type) != "[]i32" {
+		t.Fatalf("unexpected mut slice param: %+v", fn.Params[0])
+	}
+	if fn.Params[1].Mutable || formatType(fn.Params[1].Type) != "[i32; 4]" {
+		t.Fatalf("unexpected array param: %+v", fn.Params[1])
+	}
+	if formatType(fn.Params[2].Type) != "[[i32; 3]; 2]" {
+		t.Fatalf("unexpected nested array param: %+v", fn.Params[2])
+	}
+
+	stmts := fn.Body.Stmts
+	if got := formatExpr(stmts[0].(*ast.LetStmt).Init); got != "[1, 2, 3]" {
+		t.Fatalf("unexpected array lit: %s", got)
+	}
+	if got := formatExpr(stmts[1].(*ast.LetStmt).Init); got != "[0; 4]" {
+		t.Fatalf("unexpected array repeat lit: %s", got)
+	}
+	if got := formatExpr(stmts[2].(*ast.LetStmt).Init); got != "(slice a ..)" {
+		t.Fatalf("unexpected full slice: %s", got)
+	}
+	if got := formatExpr(stmts[3].(*ast.LetStmt).Init); got != "(slice a 1..3)" {
+		t.Fatalf("unexpected range slice: %s", got)
+	}
+	if got := formatExpr(stmts[4].(*ast.LetStmt).Init); got != "(. full len)" {
+		t.Fatalf("unexpected len field expr: %s", got)
+	}
+}
+
+func TestParserArrayAndSliceErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{"empty_array", "fn f() {\n\tlet a = []\n}\n"},
+		{"half_open_start", "fn f(a: []i32) {\n\tlet s = a[1..]\n}\n"},
+		{"half_open_end", "fn f(a: []i32) {\n\tlet s = a[..3]\n}\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, diags := parseSrc(t, tc.src)
+			if !diags.HasErrors() {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestParserResultNestedAndTry(t *testing.T) {
+	src := `fn nested(a: Result<Result<i32, str>, i32>, b: Result<i32, Result<i32, str>>) -> Result<i32, str> {
+	let v = foo(a[i])?.field
+	return Ok(v)
+}
+`
+	prog, diags := parseSrc(t, src)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics:\n%s", diags.FormatHuman(src))
+	}
+	fn := prog.Funcs[0]
+	if got := formatType(fn.Params[0].Type); got != "Result<Result<i32, str>, i32>" {
+		t.Fatalf("unexpected param 0 type: %s", got)
+	}
+	if got := formatType(fn.Params[1].Type); got != "Result<i32, Result<i32, str>>" {
+		t.Fatalf("unexpected param 1 type: %s", got)
+	}
+	if got := formatType(fn.ReturnType); got != "Result<i32, str>" {
+		t.Fatalf("unexpected return type: %s", got)
+	}
+	if got := formatExpr(fn.Body.Stmts[0].(*ast.LetStmt).Init); got != "(. (? (call foo (index a i))) field)" {
+		t.Fatalf("unexpected try chain: %s", got)
+	}
+}
+
+func TestParserMatchExprAndPatterns(t *testing.T) {
+	src := `fn classify(s: SensorState, r: Result<i32, str>, b: bool) -> i32 {
+	let x = match s {
+		SensorState.Idle => 0
+		SensorState.Reading(v) => {
+			let scaled = v * 2.0
+			scaled as i32
+		},
+		_ => -1
+	}
+	let y = match r {
+		Ok(val) => val
+		Err(_) => {
+			log();
+		}
+	}
+	match b {
+		true => { return x }
+		false => { return 0 }
+	}
+	match b {
+		true => log(x)
+		false => log(0)
+	}
+	return y
+}
+`
+	prog, diags := parseSrc(t, src)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics:\n%s", diags.FormatHuman(src))
+	}
+	stmts := prog.Funcs[0].Body.Stmts
+
+	m1 := stmts[0].(*ast.LetStmt).Init.(*ast.MatchExpr)
+	if len(m1.Arms) != 3 {
+		t.Fatalf("expected 3 arms in m1, got %d", len(m1.Arms))
+	}
+	p0 := m1.Arms[0].Pattern
+	if p0.Kind != ast.PatternEnumVariant || p0.EnumName != "SensorState" || p0.Variant != "Idle" || p0.Binding != "" {
+		t.Fatalf("unexpected arm 0 pattern: %+v", p0)
+	}
+	if formatExpr(m1.Arms[0].Value) != "0" || m1.Arms[0].Block != nil {
+		t.Fatalf("unexpected arm 0 body: %+v", m1.Arms[0])
+	}
+	p1 := m1.Arms[1].Pattern
+	if p1.Kind != ast.PatternEnumVariant || p1.EnumName != "SensorState" || p1.Variant != "Reading" || p1.Binding != "v" {
+		t.Fatalf("unexpected arm 1 pattern: %+v", p1)
+	}
+	if m1.Arms[1].Block == nil || len(m1.Arms[1].Block.Stmts) != 1 || formatExpr(m1.Arms[1].Tail) != "(as scaled i32)" {
+		t.Fatalf("unexpected arm 1 block/tail: block=%v tail=%s", m1.Arms[1].Block, formatExpr(m1.Arms[1].Tail))
+	}
+	if m1.Arms[2].Pattern.Kind != ast.PatternWildcard || formatExpr(m1.Arms[2].Value) != "(-int 1)" {
+		t.Fatalf("unexpected arm 2: %+v", m1.Arms[2])
+	}
+
+	m2 := stmts[1].(*ast.LetStmt).Init.(*ast.MatchExpr)
+	if m2.Arms[0].Pattern.Kind != ast.PatternResultOk || m2.Arms[0].Pattern.Binding != "val" {
+		t.Fatalf("unexpected Ok pattern: %+v", m2.Arms[0].Pattern)
+	}
+	if m2.Arms[1].Pattern.Kind != ast.PatternResultErr || m2.Arms[1].Pattern.Binding != "" {
+		t.Fatalf("unexpected Err(_) pattern: %+v", m2.Arms[1].Pattern)
+	}
+	if m2.Arms[1].Block == nil || len(m2.Arms[1].Block.Stmts) != 1 || m2.Arms[1].Tail != nil {
+		t.Fatalf("explicit ';' should keep ExprStmt in block instead of Tail: block=%d tail=%v", len(m2.Arms[1].Block.Stmts), m2.Arms[1].Tail)
+	}
+
+	m3 := stmts[2].(*ast.ExprStmt).Value.(*ast.MatchExpr)
+	if m3.Arms[0].Pattern.Kind != ast.PatternBool || !m3.Arms[0].Pattern.BoolVal {
+		t.Fatalf("unexpected true pattern: %+v", m3.Arms[0].Pattern)
+	}
+	if m3.Arms[0].Block == nil || len(m3.Arms[0].Block.Stmts) != 1 || m3.Arms[0].Tail != nil {
+		t.Fatalf("unexpected block return arm: %+v", m3.Arms[0])
+	}
+	if _, ok := m3.Arms[0].Block.Stmts[0].(*ast.ReturnStmt); !ok {
+		t.Fatalf("expected ReturnStmt in true arm, got %T", m3.Arms[0].Block.Stmts[0])
+	}
+	if m3.Arms[1].Pattern.Kind != ast.PatternBool || m3.Arms[1].Pattern.BoolVal {
+		t.Fatalf("unexpected false pattern: %+v", m3.Arms[1].Pattern)
+	}
+	if m3.Arms[1].Block == nil || len(m3.Arms[1].Block.Stmts) != 1 || m3.Arms[1].Tail != nil {
+		t.Fatalf("unexpected block return arm: %+v", m3.Arms[1])
+	}
+	m4 := stmts[3].(*ast.ExprStmt).Value.(*ast.MatchExpr)
+	if formatExpr(m4.Arms[0].Value) != "(call log x)" || formatExpr(m4.Arms[1].Value) != "(call log 0)" {
+		t.Fatalf("unexpected stmt-position match expr arms: %s, %s", formatExpr(m4.Arms[0].Value), formatExpr(m4.Arms[1].Value))
+	}
+}
+
+func TestParserLValueAssignments(t *testing.T) {
+	src := `fn f() {
+	x = 1
+	cmd.torque = 2.0
+	a[i] = 3
+	a[i].field = v
+}
+`
+	prog, diags := parseSrc(t, src)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics:\n%s", diags.FormatHuman(src))
+	}
+	wants := []string{
+		"x",
+		"(. cmd torque)",
+		"(index a i)",
+		"(. (index a i) field)",
+	}
+	stmts := prog.Funcs[0].Body.Stmts
+	if len(stmts) != len(wants) {
+		t.Fatalf("expected %d stmts, got %d", len(wants), len(stmts))
+	}
+	for i, want := range wants {
+		asgn, ok := stmts[i].(*ast.AssignStmt)
+		if !ok {
+			t.Fatalf("stmt %d: expected AssignStmt, got %T", i, stmts[i])
+		}
+		if got := formatExpr(asgn.Target); got != want {
+			t.Fatalf("stmt %d target: got %s, want %s", i, got, want)
+		}
+	}
+}
+
+func TestParserRejectsInvalidAssignTargets(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{"call", "fn f() {\n\tfoo() = 1\n}\n"},
+		{"binary", "fn f() {\n\t(a + b) = 1\n}\n"},
+		{"slice", "fn f(a: []i32) {\n\ta[0..2] = 1\n}\n"},
+		{"try", "fn f() {\n\tr? = 1\n}\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, diags := parseSrc(t, tc.src)
+			if !hasDiagCode(diags, "E1106") {
+				t.Fatalf("expected E1106 for %s, got:\n%s", tc.name, diags.FormatHuman(tc.src))
+			}
+		})
 	}
 }
 
@@ -318,6 +769,9 @@ func TestParserOpeningBraceMustBeSameLine(t *testing.T) {
 		{"while", "fn f() {\n\twhile true\n\t{\n\t}\n}\n"},
 		{"for", "fn f() {\n\tfor i in 0..5\n\t{\n\t}\n}\n"},
 		{"else", "fn f() {\n\tif true {\n\t} else\n\t{\n\t}\n}\n"},
+		{"struct", "struct S\n{\n\tx: i32\n}\n"},
+		{"enum", "enum E\n{\n\tA\n}\n"},
+		{"match", "fn f(x: bool) {\n\tmatch x\n\t{\n\t\t_ => 0\n\t}\n}\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -392,7 +846,6 @@ fn good() -> i64 {
 	if len(diags.All()) < 2 {
 		t.Fatalf("expected multiple diagnostics, got:\n%s", diags.FormatHuman(src))
 	}
-	// Ensure recovery reaches `good`.
 	foundGood := false
 	for _, fn := range prog.Funcs {
 		if fn.Name == "good" {
