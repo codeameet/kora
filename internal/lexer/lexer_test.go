@@ -441,3 +441,123 @@ func TestLexerV03KeywordsAndNoASI(t *testing.T) {
 		t.Fatalf("expected two distinct Gt tokens for '>>', got %v and %v", tokens[9].Kind, tokens[10].Kind)
 	}
 }
+
+func TestLexerV04TokensAndNoASI(t *testing.T) {
+	src := "& | ^ ~ << >> @ extern\n&\n|\n^\n~\n<<\n@\nextern\na <= b"
+	var diags diag.Bag
+	tokens := Tokenize("v04.kora", src, &diags)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics: %+v", diags.All())
+	}
+
+	want := []Kind{
+		Amp, Pipe, Caret, Tilde, Shl, Gt, Gt, At, Extern,
+		Amp, Pipe, Caret, Tilde, Shl, At, Extern,
+		Ident, LtEq, Ident, Semi, EOF,
+	}
+	assertKinds(t, tokens, want)
+
+	if tokens[0].Kind.String() != "&" || tokens[1].Kind.String() != "|" || tokens[2].Kind.String() != "^" ||
+		tokens[3].Kind.String() != "~" || tokens[4].Kind.String() != "<<" || Shr.String() != ">>" ||
+		tokens[7].Kind.String() != "@" || tokens[8].Kind.String() != "extern" {
+		t.Fatalf("unexpected String() values on v0.4 tokens")
+	}
+	for _, k := range []Kind{Amp, Pipe, Caret, Tilde, Shl, Shr, At, Extern} {
+		if k.triggersASI() {
+			t.Fatalf("expected %v not to trigger ASI", k)
+		}
+	}
+	if tokens[5].Kind != Gt || tokens[6].Kind != Gt {
+		t.Fatalf("expected '>>' to lex as two Gt tokens, got %v and %v", tokens[5].Kind, tokens[6].Kind)
+	}
+	if tokens[5].Span.EndOffset != tokens[6].Span.Offset {
+		t.Fatalf("expected adjacent '>>' spans, got %+v and %+v", tokens[5].Span, tokens[6].Span)
+	}
+}
+
+func TestLexerV04IntBasesAndUnderscores(t *testing.T) {
+	validSrc := "0xFF 0X1a_2B 0x1f32 0b1010_0101 010 1_000_000 0xFFu8 0b1010_0101u8 1_000i32 0..5 0xFF.foo"
+	var diags diag.Bag
+	tokens := Tokenize("bases.kora", validSrc, &diags)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics: %+v", diags.All())
+	}
+
+	type wantTok struct {
+		kind   Kind
+		lexeme string
+		suffix string
+	}
+	wants := []wantTok{
+		{Int, "0xFF", ""},
+		{Int, "0X1a_2B", ""},
+		{Int, "0x1f32", ""},
+		{Int, "0b1010_0101", ""},
+		{Int, "010", ""},
+		{Int, "1_000_000", ""},
+		{Int, "0xFF", "u8"},
+		{Int, "0b1010_0101", "u8"},
+		{Int, "1_000", "i32"},
+		{Int, "0", ""},
+		{DotDot, "..", ""},
+		{Int, "5", ""},
+		{Int, "0xFF", ""},
+		{Dot, ".", ""},
+		{Ident, "foo", ""},
+		{Semi, "", ""},
+		{EOF, "", ""},
+	}
+	if len(tokens) != len(wants) {
+		t.Fatalf("token count mismatch: got %d, want %d (%v)", len(tokens), len(wants), tokenKinds(tokens))
+	}
+	for i, w := range wants {
+		if tokens[i].Kind != w.kind || tokens[i].Lexeme != w.lexeme || tokens[i].Suffix != w.suffix {
+			t.Fatalf("token[%d]: got {Kind:%v Lexeme:%q Suffix:%q}, want {Kind:%v Lexeme:%q Suffix:%q}",
+				i, tokens[i].Kind, tokens[i].Lexeme, tokens[i].Suffix, w.kind, w.lexeme, w.suffix)
+		}
+	}
+
+	// Ensure hex/bin dot is NOT consumed as a float literal.
+	for _, s := range []string{"0x1.5", "0b1.0"} {
+		var d diag.Bag
+		toks := Tokenize("dot.kora", s, &d)
+		if d.HasErrors() {
+			t.Fatalf("unexpected lexer error for %q: %+v", s, d.All())
+		}
+		if len(toks) < 3 || toks[0].Kind != Int || toks[1].Kind != Dot || toks[2].Kind != Int {
+			t.Fatalf("expected %q to lex as Int Dot Int, got %v", s, tokenKinds(toks))
+		}
+	}
+
+	invalidCases := []struct {
+		name string
+		src  string
+	}{
+		{"empty hex", "0x"},
+		{"empty bin", "0b"},
+		{"invalid bin digit", "0b2"},
+		{"invalid bin trailing digit", "0b102"},
+		{"invalid hex digits", "0xGG"},
+		{"invalid hex trailing digits", "0x1GG"},
+		{"float f32 suffix on bin", "0b1f32"},
+		{"float f64 suffix on bin", "0b1f64"},
+		{"trailing underscore hex", "0xFF_"},
+		{"trailing underscore bin", "0b10_"},
+		{"underscore before hex suffix", "0x10_u8"},
+		{"empty hex with underscore", "0x_"},
+		{"empty bin with underscore", "0b_"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var badDiags diag.Bag
+			Tokenize("bad_base.kora", tc.src, &badDiags)
+			all := badDiags.All()
+			if len(all) == 0 || all[0].Code != "E1005" {
+				t.Fatalf("expected E1005 for %q, got %+v", tc.src, all)
+			}
+			if all[0].Suggestion == "" {
+				t.Fatalf("expected non-empty suggestion for E1005 on %q", tc.src)
+			}
+		})
+	}
+}

@@ -236,7 +236,16 @@ func (l *lexer) scanIdent() {
 
 func (l *lexer) scanNumber() {
 	startLine, startCol, startOffset := l.line, l.col, l.pos
-	for l.pos < len(l.src) && isDigit(l.src[l.pos]) {
+	if l.src[l.pos] == '0' && (l.peek(1) == 'x' || l.peek(1) == 'X') {
+		l.scanPrefixedInt(startLine, startCol, startOffset, 16)
+		return
+	}
+	if l.src[l.pos] == '0' && (l.peek(1) == 'b' || l.peek(1) == 'B') {
+		l.scanPrefixedInt(startLine, startCol, startOffset, 2)
+		return
+	}
+
+	for l.pos < len(l.src) && (isDigit(l.src[l.pos]) || (l.src[l.pos] == '_' && isDigit(l.peek(1)))) {
 		l.pos++
 		l.col++
 	}
@@ -305,6 +314,96 @@ func (l *lexer) scanNumber() {
 	}
 	span := l.makeSpan(startLine, startCol, startOffset, l.pos)
 	l.emitWithSuffix(kind, lexeme, suffix, span)
+}
+
+func (l *lexer) scanPrefixedInt(startLine, startCol, startOffset, base int) {
+	baseName := "hexadecimal"
+	digitDesc := "hex digits 0-9, a-f, A-F"
+	if base == 2 {
+		baseName = "binary"
+		digitDesc = "binary digits 0-1"
+	}
+
+	// Consume "0x"/"0X" or "0b"/"0B".
+	l.pos += 2
+	l.col += 2
+
+	hasDigit := false
+	for l.pos < len(l.src) {
+		ch := l.src[l.pos]
+		if isBaseDigit(ch, base) {
+			hasDigit = true
+			l.pos++
+			l.col++
+			continue
+		}
+		if ch == '_' && isBaseDigit(l.peek(1), base) {
+			l.pos++
+			l.col++
+			continue
+		}
+		break
+	}
+
+	badDigits := false
+	if base == 2 && l.pos < len(l.src) && isDigit(l.src[l.pos]) {
+		badDigits = true
+		for l.pos < len(l.src) && (isDigit(l.src[l.pos]) || l.src[l.pos] == '_') {
+			l.pos++
+			l.col++
+		}
+	}
+
+	if !hasDigit || badDigits {
+		for l.pos < len(l.src) && isIdentPart(l.src[l.pos]) {
+			l.pos++
+			l.col++
+		}
+		lexeme := l.src[startOffset:l.pos]
+		span := l.makeSpan(startLine, startCol, startOffset, l.pos)
+		l.addError(
+			span,
+			"E1005",
+			fmt.Sprintf("invalid %s integer literal %q", baseName, lexeme),
+			fmt.Sprintf("follow the prefix with one or more %s", digitDesc),
+		)
+		l.emitWithSuffix(Int, lexeme, "", span)
+		return
+	}
+
+	lexeme := l.src[startOffset:l.pos]
+	suffix := ""
+	if l.pos < len(l.src) && isIdentStart(l.src[l.pos]) {
+		sufLine, sufCol, sufOffset := l.line, l.col, l.pos
+		for l.pos < len(l.src) && isIdentPart(l.src[l.pos]) {
+			l.pos++
+			l.col++
+		}
+		cand := l.src[sufOffset:l.pos]
+		if isIntSuffix(cand) {
+			suffix = cand
+		} else {
+			sufSpan := l.makeSpan(sufLine, sufCol, sufOffset, l.pos)
+			if isFloatSuffix(cand) {
+				l.addError(
+					sufSpan,
+					"E1005",
+					fmt.Sprintf("invalid numeric literal suffix %q on %s integer literal", cand, baseName),
+					"hexadecimal and binary literals only support integer suffixes i8..i64 and u8..u64",
+				)
+			} else {
+				l.addError(
+					sufSpan,
+					"E1005",
+					fmt.Sprintf("invalid numeric literal suffix %q", cand),
+					"supported integer suffixes are i8, i16, i32, i64, u8, u16, u32, and u64",
+				)
+			}
+		}
+	}
+
+	span := l.makeSpan(startLine, startCol, startOffset, l.pos)
+	l.emitWithSuffix(Int, lexeme, suffix, span)
 }
 
 func (l *lexer) scanString() {
@@ -493,6 +592,10 @@ func (l *lexer) scanPunct() {
 			l.pos += 2
 			l.col += 2
 			l.emit(LtEq, "<=", l.makeSpan(startLine, startCol, startOffset, l.pos))
+		} else if l.peek(1) == '<' {
+			l.pos += 2
+			l.col += 2
+			l.emit(Shl, "<<", l.makeSpan(startLine, startCol, startOffset, l.pos))
 		} else {
 			l.pos++
 			l.col++
@@ -508,6 +611,26 @@ func (l *lexer) scanPunct() {
 			l.col++
 			l.emit(Gt, ">", l.makeSpan(startLine, startCol, startOffset, l.pos))
 		}
+	case '&':
+		l.pos++
+		l.col++
+		l.emit(Amp, "&", l.makeSpan(startLine, startCol, startOffset, l.pos))
+	case '|':
+		l.pos++
+		l.col++
+		l.emit(Pipe, "|", l.makeSpan(startLine, startCol, startOffset, l.pos))
+	case '^':
+		l.pos++
+		l.col++
+		l.emit(Caret, "^", l.makeSpan(startLine, startCol, startOffset, l.pos))
+	case '~':
+		l.pos++
+		l.col++
+		l.emit(Tilde, "~", l.makeSpan(startLine, startCol, startOffset, l.pos))
+	case '@':
+		l.pos++
+		l.col++
+		l.emit(At, "@", l.makeSpan(startLine, startCol, startOffset, l.pos))
 	case '.':
 		if l.peek(1) == '.' {
 			l.pos += 2
@@ -537,6 +660,17 @@ func isIdentPart(ch byte) bool {
 
 func isDigit(ch byte) bool {
 	return ch >= '0' && ch <= '9'
+}
+
+func isHexDigit(ch byte) bool {
+	return isDigit(ch) || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+}
+
+func isBaseDigit(ch byte, base int) bool {
+	if base == 16 {
+		return isHexDigit(ch)
+	}
+	return ch == '0' || ch == '1'
 }
 
 func isIntSuffix(s string) bool {

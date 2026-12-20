@@ -1,4 +1,4 @@
-// Package parser implements a recursive-descent + Pratt parser for Kora v0.3.
+// Package parser implements a recursive-descent + Pratt parser for Kora v0.4.
 package parser
 
 import (
@@ -17,10 +17,14 @@ const (
 	precAnd        // and
 	precEq         // == !=
 	precRel        // < <= > >=
+	precBitOr      // |
+	precBitXor     // ^
+	precBitAnd     // &
+	precShift      // << >>
 	precAdd        // + -
 	precMul        // * / %
 	precAs         // as
-	precUnary      // unary -, not
+	precUnary      // unary -, not, ~
 )
 
 type parser struct {
@@ -97,7 +101,7 @@ func (p *parser) skipSemis() {
 }
 
 func isTopLevelStart(k lexer.Kind) bool {
-	return k == lexer.Fn || k == lexer.Struct || k == lexer.Enum
+	return k == lexer.Fn || k == lexer.Extern || k == lexer.At || k == lexer.Struct || k == lexer.Enum
 }
 
 func (p *parser) syncTopLevel() {
@@ -109,7 +113,7 @@ func (p *parser) syncTopLevel() {
 func (p *parser) syncStmt() {
 	for {
 		switch p.cur().Kind {
-		case lexer.EOF, lexer.RBrace, lexer.Fn, lexer.Struct, lexer.Enum:
+		case lexer.EOF, lexer.RBrace, lexer.Fn, lexer.Extern, lexer.At, lexer.Struct, lexer.Enum:
 			return
 		case lexer.Semi:
 			p.skipSemis()
@@ -209,33 +213,116 @@ func (p *parser) parseProgram() *ast.Program {
 	prog := &ast.Program{}
 	for {
 		p.skipSemis()
-		switch p.cur().Kind {
-		case lexer.EOF:
+		if p.cur().Kind == lexer.EOF {
 			return prog
+		}
+
+		var attrs []ast.Attr
+		var noHeap bool
+		var attrSpan diag.Span
+		if p.cur().Kind == lexer.At {
+			attrs, noHeap, attrSpan = p.parseAttrs()
+			p.skipSemis()
+		}
+
+		switch p.cur().Kind {
 		case lexer.Struct:
+			if len(attrs) > 0 {
+				p.error(
+					attrs[0].Span,
+					"E1102",
+					fmt.Sprintf("attribute '@%s' is not allowed on 'struct' declarations", attrs[0].Name),
+					"attributes are only supported on 'fn' and 'extern fn' declarations",
+				)
+			}
 			if sd := p.parseStructDecl(); sd != nil {
 				prog.Structs = append(prog.Structs, sd)
 			}
 		case lexer.Enum:
+			if len(attrs) > 0 {
+				p.error(
+					attrs[0].Span,
+					"E1102",
+					fmt.Sprintf("attribute '@%s' is not allowed on 'enum' declarations", attrs[0].Name),
+					"attributes are only supported on 'fn' and 'extern fn' declarations",
+				)
+			}
 			if ed := p.parseEnumDecl(); ed != nil {
 				prog.Enums = append(prog.Enums, ed)
 			}
+		case lexer.Extern:
+			if ex := p.parseExternFuncDecl(attrs, noHeap, attrSpan); ex != nil {
+				prog.Externs = append(prog.Externs, ex)
+			}
 		case lexer.Fn:
-			if fn := p.parseFuncDecl(); fn != nil {
+			if fn := p.parseFuncDecl(attrs, noHeap, attrSpan); fn != nil {
 				prog.Funcs = append(prog.Funcs, fn)
 			}
+		case lexer.EOF:
+			if len(attrs) > 0 {
+				p.error(
+					attrs[len(attrs)-1].Span,
+					"E1102",
+					"expected 'fn' or 'extern fn' declaration after attribute",
+					"place attributes immediately before a 'fn' or 'extern fn' declaration",
+				)
+			}
+			return prog
 		default:
 			tok := p.cur()
-			p.error(
-				tok.Span,
-				"E1101",
-				fmt.Sprintf("expected top-level 'fn', 'struct', or 'enum' declaration, got %s", tok.Kind.String()),
-				"move statements inside a 'fn' declaration",
-			)
+			if len(attrs) > 0 {
+				p.error(
+					tok.Span,
+					"E1102",
+					fmt.Sprintf("expected 'fn' or 'extern fn' declaration after attribute, got %s", tok.Kind.String()),
+					"place attributes immediately before a 'fn' or 'extern fn' declaration",
+				)
+			} else {
+				p.error(
+					tok.Span,
+					"E1101",
+					fmt.Sprintf("expected top-level 'fn', 'extern fn', 'struct', or 'enum' declaration, got %s", tok.Kind.String()),
+					"move statements inside a 'fn' declaration",
+				)
+			}
 			p.advance()
 			p.syncTopLevel()
 		}
 	}
+}
+
+func (p *parser) parseAttrs() ([]ast.Attr, bool, diag.Span) {
+	var attrs []ast.Attr
+	noHeap := false
+	var attrSpan diag.Span
+	for p.cur().Kind == lexer.At {
+		atTok := p.advance() // consume '@'
+		nameTok, ok := p.expect(lexer.Ident, "E1102", "expected attribute name after '@'", "write attributes as '@no_heap'")
+		if !ok {
+			p.skipSemis()
+			continue
+		}
+		sp := mergeSpan(atTok.Span, nameTok.Span)
+		attrs = append(attrs, ast.Attr{
+			Name: nameTok.Lexeme,
+			Span: sp,
+		})
+		if nameTok.Lexeme == "no_heap" {
+			if noHeap {
+				p.error(
+					sp,
+					"E2020",
+					"duplicate '@no_heap' attribute",
+					"remove the redundant '@no_heap' attribute",
+				)
+			} else {
+				noHeap = true
+				attrSpan = sp
+			}
+		}
+		p.skipSemis()
+	}
+	return attrs, noHeap, attrSpan
 }
 
 func (p *parser) parseStructDecl() *ast.StructDecl {
@@ -371,18 +458,9 @@ func (p *parser) parseEnumDecl() *ast.EnumDecl {
 	}
 }
 
-func (p *parser) parseFuncDecl() *ast.FuncDecl {
-	fnTok := p.advance() // consume 'fn'
-
-	nameTok, ok := p.expect(lexer.Ident, "E1102", "expected function name after 'fn'", "provide an identifier for the function name")
-	if !ok {
-		p.syncTopLevel()
-		return nil
-	}
-
+func (p *parser) parseFuncParams() ([]ast.Param, diag.Span, bool) {
 	if _, ok := p.expect(lexer.LParen, "E1102", "expected '(' after function name", "add '()' after the function name"); !ok {
-		p.syncTopLevel()
-		return nil
+		return nil, diag.Span{}, false
 	}
 
 	var params []ast.Param
@@ -443,7 +521,86 @@ func (p *parser) parseFuncDecl() *ast.FuncDecl {
 		}
 	}
 
-	p.expect(lexer.RParen, "E1102", "expected ')' after parameter list", "add a closing ')'")
+	rpTok, _ := p.expect(lexer.RParen, "E1102", "expected ')' after parameter list", "add a closing ')'")
+	return params, rpTok.Span, true
+}
+
+func (p *parser) parseExternFuncDecl(attrs []ast.Attr, noHeap bool, attrSpan diag.Span) *ast.ExternFuncDecl {
+	externTok := p.advance() // consume 'extern'
+	startSpan := externTok.Span
+	if len(attrs) > 0 {
+		startSpan = attrs[0].Span
+	}
+
+	if _, ok := p.expect(lexer.Fn, "E1102", "expected 'fn' after 'extern'", "declare foreign functions as 'extern fn name(params...) -> RetType'"); !ok {
+		p.syncTopLevel()
+		return nil
+	}
+
+	nameTok, ok := p.expect(lexer.Ident, "E1102", "expected function name after 'extern fn'", "provide an identifier for the extern function name")
+	if !ok {
+		p.syncTopLevel()
+		return nil
+	}
+
+	params, rpSpan, ok := p.parseFuncParams()
+	if !ok {
+		p.syncTopLevel()
+		return nil
+	}
+
+	var retType ast.TypeExpr
+	endSpan := rpSpan
+	if p.cur().Kind == lexer.Arrow {
+		p.advance()
+		retType = p.parseTypeExpr()
+		if retType != nil {
+			endSpan = retType.NodeSpan()
+		}
+	}
+
+	if p.cur().Kind == lexer.LBrace {
+		p.error(
+			p.cur().Span,
+			"E1102",
+			"extern function declaration cannot have a body",
+			"remove the '{ ... }' body from the 'extern fn' declaration",
+		)
+		body := p.parseBlock()
+		endSpan = body.Span
+	} else {
+		p.expectStmtEnd()
+	}
+
+	return &ast.ExternFuncDecl{
+		Name:       nameTok.Lexeme,
+		Params:     params,
+		ReturnType: retType,
+		Attrs:      attrs,
+		NoHeap:     noHeap,
+		AttrSpan:   attrSpan,
+		Span:       mergeSpan(startSpan, endSpan),
+	}
+}
+
+func (p *parser) parseFuncDecl(attrs []ast.Attr, noHeap bool, attrSpan diag.Span) *ast.FuncDecl {
+	fnTok := p.advance() // consume 'fn'
+	startSpan := fnTok.Span
+	if len(attrs) > 0 {
+		startSpan = attrs[0].Span
+	}
+
+	nameTok, ok := p.expect(lexer.Ident, "E1102", "expected function name after 'fn'", "provide an identifier for the function name")
+	if !ok {
+		p.syncTopLevel()
+		return nil
+	}
+
+	params, _, ok := p.parseFuncParams()
+	if !ok {
+		p.syncTopLevel()
+		return nil
+	}
 
 	var retType ast.TypeExpr
 	if p.cur().Kind == lexer.Arrow {
@@ -457,7 +614,10 @@ func (p *parser) parseFuncDecl() *ast.FuncDecl {
 		Params:     params,
 		ReturnType: retType,
 		Body:       body,
-		Span:       mergeSpan(fnTok.Span, body.Span),
+		Attrs:      attrs,
+		NoHeap:     noHeap,
+		AttrSpan:   attrSpan,
+		Span:       mergeSpan(startSpan, body.Span),
 	}
 }
 
@@ -897,6 +1057,14 @@ func infixPrec(kind lexer.Kind, stopAtRange bool) int {
 		return precEq
 	case lexer.Lt, lexer.LtEq, lexer.Gt, lexer.GtEq:
 		return precRel
+	case lexer.Pipe:
+		return precBitOr
+	case lexer.Caret:
+		return precBitXor
+	case lexer.Amp:
+		return precBitAnd
+	case lexer.Shl, lexer.Shr:
+		return precShift
 	case lexer.Plus, lexer.Minus:
 		return precAdd
 	case lexer.Star, lexer.Slash, lexer.Percent:
@@ -908,6 +1076,15 @@ func infixPrec(kind lexer.Kind, stopAtRange bool) int {
 	}
 }
 
+func (p *parser) curIsShr() bool {
+	t0 := p.cur()
+	if t0.Kind != lexer.Gt {
+		return false
+	}
+	t1 := p.peek(1)
+	return t1.Kind == lexer.Gt && t0.Span.EndOffset == t1.Span.Offset
+}
+
 func (p *parser) parseExpr(minPrec int, stopAtRange bool, allowStructLit bool) ast.Expr {
 	left := p.parsePrefix(stopAtRange, allowStructLit)
 	if left == nil {
@@ -916,12 +1093,17 @@ func (p *parser) parseExpr(minPrec int, stopAtRange bool, allowStructLit bool) a
 
 	for {
 		opTok := p.cur()
-		prec := infixPrec(opTok.Kind, stopAtRange)
+		isShr := p.curIsShr()
+		opKind := opTok.Kind
+		if isShr {
+			opKind = lexer.Shr
+		}
+		prec := infixPrec(opKind, stopAtRange)
 		if prec <= minPrec {
 			break
 		}
 
-		if opTok.Kind == lexer.DotDot {
+		if opKind == lexer.DotDot {
 			p.advance() // consume '..'
 			p.error(
 				opTok.Span,
@@ -933,7 +1115,7 @@ func (p *parser) parseExpr(minPrec int, stopAtRange bool, allowStructLit bool) a
 			continue
 		}
 
-		if opTok.Kind == lexer.As {
+		if opKind == lexer.As {
 			p.advance() // consume 'as'
 			target := p.parseTypeExpr()
 			span := mergeSpan(left.NodeSpan(), opTok.Span)
@@ -948,13 +1130,18 @@ func (p *parser) parseExpr(minPrec int, stopAtRange bool, allowStructLit bool) a
 			continue
 		}
 
-		p.advance() // consume binary operator
+		if isShr {
+			p.advance() // consume first '>'
+			p.advance() // consume second '>'
+		} else {
+			p.advance() // consume binary operator
+		}
 		right := p.parseExpr(prec, stopAtRange, allowStructLit)
 		if right == nil {
 			return left
 		}
 		left = &ast.BinaryExpr{
-			Op:    opTok.Kind,
+			Op:    opKind,
 			Left:  left,
 			Right: right,
 			Span:  mergeSpan(left.NodeSpan(), right.NodeSpan()),
@@ -998,6 +1185,17 @@ func (p *parser) parsePrefix(stopAtRange bool, allowStructLit bool) ast.Expr {
 		}
 		return &ast.UnaryExpr{
 			Op:      lexer.Not,
+			Operand: operand,
+			Span:    mergeSpan(tok.Span, operand.NodeSpan()),
+		}
+	case lexer.Tilde:
+		p.advance()
+		operand := p.parseExpr(precUnary, stopAtRange, allowStructLit)
+		if operand == nil {
+			return nil
+		}
+		return &ast.UnaryExpr{
+			Op:      lexer.Tilde,
 			Operand: operand,
 			Span:    mergeSpan(tok.Span, operand.NodeSpan()),
 		}

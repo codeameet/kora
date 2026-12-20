@@ -47,8 +47,20 @@ const (
 	Gt
 	GtEq
 
+	Amp
+	Pipe
+	Caret
+	Tilde
+	Shl
+	// Shr is a synthetic operator kind emitted only by the parser for adjacent
+	// ">>" tokens in binary expression position so the lexer keeps emitting Gt
+	// tokens for nested generic types such as List<List<int>>.
+	Shr
+	At
+
 	// Keywords.
 	Fn
+	Extern
 	Let
 	Mut
 	If
@@ -106,7 +118,15 @@ var kindNames = [...]string{
 	LtEq:     "<=",
 	Gt:       ">",
 	GtEq:     ">=",
+	Amp:      "&",
+	Pipe:     "|",
+	Caret:    "^",
+	Tilde:    "~",
+	Shl:      "<<",
+	Shr:      ">>",
+	At:       "@",
 	Fn:       "fn",
+	Extern:   "extern",
 	Let:      "let",
 	Mut:      "mut",
 	If:       "if",
@@ -159,6 +179,7 @@ type Token struct {
 
 var keywords = map[string]Kind{
 	"fn":       Fn,
+	"extern":   Extern,
 	"let":      Let,
 	"mut":      Mut,
 	"if":       If,

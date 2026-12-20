@@ -1183,3 +1183,146 @@ func TestParserArenaStmt(t *testing.T) {
 		t.Fatalf("expected E1103 suggestion mentioning same line, got:\n%s", badDiags.FormatHuman(badSrc))
 	}
 }
+
+func TestParserV04BitwiseAndShiftPrecedence(t *testing.T) {
+	cases := []struct {
+		expr string
+		want string
+	}{
+		{"1 | 2 ^ 3 & 4 << 1 == 5 and ~6 != 7", "(and (== (| 1 (^ 2 (& 3 (<< 4 1)))) 5) (!= (~ 6) 7))"},
+		{"a >> b >> c", "(>> (>> a b) c)"},
+		{"a >> 1 > 0", "(> (>> a 1) 0)"},
+		{"a & b + c << 2", "(& a (<< (+ b c) 2))"},
+		{"~0xFFu8", "(~ 0xFFu8)"},
+		{"-0x80i8", "(-int 0x80i8)"},
+		{"-0x8000000000000000", "(-int 0x8000000000000000)"},
+		{"-0b1000i8", "(-int 0b1000i8)"},
+		{"~a as u32", "(as (~ a) u32)"},
+		{"1 | 2 == 3", "(== (| 1 2) 3)"},
+		{"1 < 2 | 3", "(< 1 (| 2 3))"},
+		{"1 | 2 & 3 ^ 4", "(| 1 (^ (& 2 3) 4))"},
+	}
+	for _, tc := range cases {
+		src := fmt.Sprintf("fn f() {\n\tlet x = %s\n}\n", tc.expr)
+		prog, diags := parseSrc(t, src)
+		if diags.HasErrors() {
+			t.Fatalf("expr %q produced diagnostics:\n%s", tc.expr, diags.FormatHuman(src))
+		}
+		ls := prog.Funcs[0].Body.Stmts[0].(*ast.LetStmt)
+		if got := formatExpr(ls.Init); got != tc.want {
+			t.Errorf("expr %q:\n got: %s\nwant: %s", tc.expr, got, tc.want)
+		}
+	}
+
+	// Spaced '> >' must NOT parse as Shr.
+	badSrc := "fn f(a: i32, b: i32) {\n\tlet x = a > > b\n}\n"
+	_, badDiags := parseSrc(t, badSrc)
+	if !badDiags.HasErrors() {
+		t.Fatalf("expected parse error for spaced '> >'")
+	}
+
+	// Range with shift: 0..1 << 4 parses as 0..(1 << 4).
+	forSrc := "fn f() {\n\tfor i in 0..1 << 4 {\n\t}\n}\n"
+	forProg, forDiags := parseSrc(t, forSrc)
+	if forDiags.HasErrors() {
+		t.Fatalf("unexpected diagnostics for shift in for range:\n%s", forDiags.FormatHuman(forSrc))
+	}
+	fs := forProg.Funcs[0].Body.Stmts[0].(*ast.ForStmt)
+	if got := formatExpr(fs.Start); got != "0" {
+		t.Fatalf("for start: got %s, want 0", got)
+	}
+	if got := formatExpr(fs.End); got != "(<< 1 4)" {
+		t.Fatalf("for end: got %s, want (<< 1 4)", got)
+	}
+}
+
+func TestParserV04NestedGenericsStillWork(t *testing.T) {
+	src := `fn f(xs: List<List<i32>>, r: Result<i32, Result<i32, str>>) -> List<List<i32>> {
+	let ys = List<List<i32>>()
+	return ys
+}
+`
+	prog, diags := parseSrc(t, src)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics:\n%s", diags.FormatHuman(src))
+	}
+	fn := prog.Funcs[0]
+	if got := formatType(fn.Params[0].Type); got != "List<List<i32>>" {
+		t.Fatalf("param 0 type: got %q", got)
+	}
+	if got := formatType(fn.Params[1].Type); got != "Result<i32, Result<i32, str>>" {
+		t.Fatalf("param 1 type: got %q", got)
+	}
+	if got := formatType(fn.ReturnType); got != "List<List<i32>>" {
+		t.Fatalf("return type: got %q", got)
+	}
+}
+
+func TestParserV04ExternAndAttributes(t *testing.T) {
+	src := `@no_heap
+extern fn read_reg(addr: u32) -> u32
+extern fn write_reg(addr: u32, val: u32)
+
+@no_heap
+fn tick(dt: f64) -> f64 {
+	return dt
+}
+
+@unknown
+fn marked() {
+}
+
+@no_heap extern fn inline_ext() -> i32
+`
+	prog, diags := parseSrc(t, src)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected diagnostics:\n%s", diags.FormatHuman(src))
+	}
+	if len(prog.Externs) != 3 {
+		t.Fatalf("expected 3 externs, got %d", len(prog.Externs))
+	}
+	if prog.Externs[0].Name != "read_reg" || !prog.Externs[0].NoHeap || len(prog.Externs[0].Attrs) != 1 || prog.Externs[0].Attrs[0].Name != "no_heap" {
+		t.Fatalf("unexpected extern 0: %+v", prog.Externs[0])
+	}
+	if prog.Externs[1].Name != "write_reg" || prog.Externs[1].NoHeap || prog.Externs[1].ReturnType != nil || len(prog.Externs[1].Params) != 2 {
+		t.Fatalf("unexpected extern 1: %+v", prog.Externs[1])
+	}
+	if prog.Externs[2].Name != "inline_ext" || !prog.Externs[2].NoHeap || formatType(prog.Externs[2].ReturnType) != "i32" {
+		t.Fatalf("unexpected extern 2: %+v", prog.Externs[2])
+	}
+	if len(prog.Funcs) != 2 {
+		t.Fatalf("expected 2 funcs, got %d", len(prog.Funcs))
+	}
+	if !prog.Funcs[0].NoHeap || prog.Funcs[0].AttrSpan.Line != 5 || len(prog.Funcs[0].Attrs) != 1 {
+		t.Fatalf("unexpected func 0 attrs: %+v", prog.Funcs[0])
+	}
+	if prog.Funcs[1].NoHeap || len(prog.Funcs[1].Attrs) != 1 || prog.Funcs[1].Attrs[0].Name != "unknown" {
+		t.Fatalf("expected @unknown stored on func 1 Attrs without parser error: %+v", prog.Funcs[1])
+	}
+
+	// Reject extern fn with body.
+	bodySrc := "extern fn bad() -> i32 {\n\treturn 1\n}\n"
+	_, bodyDiags := parseSrc(t, bodySrc)
+	if !hasDiagCode(bodyDiags, "E1102") {
+		t.Fatalf("expected E1102 for extern fn with body, got:\n%s", bodyDiags.FormatHuman(bodySrc))
+	}
+
+	// Reject @attr before struct and enum.
+	structAttrSrc := "@no_heap\nstruct S { x: i32 }\n"
+	_, saDiags := parseSrc(t, structAttrSrc)
+	if !hasDiagCode(saDiags, "E1102") {
+		t.Fatalf("expected E1102 for @no_heap on struct, got:\n%s", saDiags.FormatHuman(structAttrSrc))
+	}
+	enumAttrSrc := "@no_heap\nenum E { A }\n"
+	_, eaDiags := parseSrc(t, enumAttrSrc)
+	if !hasDiagCode(eaDiags, "E1102") {
+		t.Fatalf("expected E1102 for @no_heap on enum, got:\n%s", eaDiags.FormatHuman(enumAttrSrc))
+	}
+
+	// Reject duplicate @no_heap.
+	dupSrc := "@no_heap\n@no_heap\nfn dup() {}\n"
+	_, dupDiags := parseSrc(t, dupSrc)
+	if !hasDiagCode(dupDiags, "E2020") {
+		t.Fatalf("expected E2020 for duplicate @no_heap, got:\n%s", dupDiags.FormatHuman(dupSrc))
+	}
+}

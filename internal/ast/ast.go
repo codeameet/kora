@@ -1,10 +1,42 @@
-// Package ast defines the Abstract Syntax Tree node types for Kora v0.3.
+// Package ast defines the Abstract Syntax Tree node types for Kora v0.4.
 package ast
 
 import (
+	"strconv"
+	"strings"
+
 	"kora/internal/diag"
 	"kora/internal/lexer"
 )
+
+// ParseIntRaw parses a raw integer literal lexeme (as stored in IntLit.Raw,
+// ArrayType.LenRaw, or ArrayRepeatLit.CountRaw) into a uint64.
+//
+// Underscore separators are stripped before parsing. Literals prefixed with
+// 0x/0X are parsed as base 16 and 0b/0B as base 2; all other literals are
+// parsed strictly as base 10 (never octal).
+func ParseIntRaw(raw string) (uint64, error) {
+	cleaned := strings.ReplaceAll(raw, "_", "")
+	if cleaned == "" {
+		return 0, strconv.ErrSyntax
+	}
+	base := 10
+	digits := cleaned
+	if len(cleaned) >= 2 && cleaned[0] == '0' {
+		switch cleaned[1] {
+		case 'x', 'X':
+			base = 16
+			digits = cleaned[2:]
+		case 'b', 'B':
+			base = 2
+			digits = cleaned[2:]
+		}
+	}
+	if digits == "" {
+		return 0, strconv.ErrSyntax
+	}
+	return strconv.ParseUint(digits, base, 64)
+}
 
 // Node is implemented by every AST node and exposes its exact source span.
 type Node interface {
@@ -33,6 +65,7 @@ type TypeExpr interface {
 type Program struct {
 	Structs []*StructDecl
 	Enums   []*EnumDecl
+	Externs []*ExternFuncDecl
 	Funcs   []*FuncDecl
 }
 
@@ -164,6 +197,30 @@ type Param struct {
 // NodeSpan returns the parameter's source span.
 func (p Param) NodeSpan() diag.Span { return p.Span }
 
+// Attr represents a declaration attribute such as @no_heap.
+type Attr struct {
+	Name string
+	Span diag.Span
+}
+
+// NodeSpan returns the attribute's source span.
+func (a Attr) NodeSpan() diag.Span { return a.Span }
+
+// ExternFuncDecl represents a top-level foreign function declaration:
+// [@no_heap] extern fn name(params...) [-> ReturnType].
+type ExternFuncDecl struct {
+	Name       string
+	Params     []Param
+	ReturnType TypeExpr
+	Attrs      []Attr
+	NoHeap     bool
+	AttrSpan   diag.Span
+	Span       diag.Span
+}
+
+// NodeSpan returns the extern function declaration's source span.
+func (d *ExternFuncDecl) NodeSpan() diag.Span { return d.Span }
+
 // FuncDecl represents a top-level function declaration.
 // A nil ReturnType denotes an implicit void return type.
 type FuncDecl struct {
@@ -171,6 +228,9 @@ type FuncDecl struct {
 	Params     []Param
 	ReturnType TypeExpr
 	Body       *BlockStmt
+	Attrs      []Attr
+	NoHeap     bool
+	AttrSpan   diag.Span
 	Span       diag.Span
 }
 
@@ -345,7 +405,7 @@ type IdentExpr struct {
 func (e *IdentExpr) NodeSpan() diag.Span { return e.Span }
 func (e *IdentExpr) exprNode()           {}
 
-// UnaryExpr represents a prefix unary expression (- or not).
+// UnaryExpr represents a prefix unary expression (-, not, or ~).
 type UnaryExpr struct {
 	Op      lexer.Kind
 	Operand Expr
