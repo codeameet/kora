@@ -1,6 +1,8 @@
 // Package checker performs semantic analysis, bidirectional type checking,
 // slice safety validation, match exhaustiveness checking, pass-mode &
-// exclusivity checks, move tracking, and arena escape analysis for Kora v0.3.
+// exclusivity checks, move tracking, arena escape analysis, @no_heap
+// enforcement, extern fn C ABI validation, bitwise/shift ops,
+// wrapping/saturating math, and MMIO builtins for Kora v0.4.
 package checker
 
 import (
@@ -21,7 +23,7 @@ type ParamInfo struct {
 	Mutable bool
 }
 
-// FuncSig describes a resolved top-level function signature.
+// FuncSig describes a resolved top-level function or extern function signature.
 // Params and ParamModes have identical lengths; ParamModes[i] records the
 // parameter passing mode (PassRead, PassMut, or PassTake).
 type FuncSig struct {
@@ -29,23 +31,34 @@ type FuncSig struct {
 	Params     []*types.Type
 	ParamModes []ast.PassMode
 	Return     *types.Type
+	NoHeap     bool
+	IsExtern   bool
 	Span       diag.Span
 }
 
-// Info holds resolved type information produced by Check.
+// CheckOptions configures optional semantic checking behavior.
+type CheckOptions struct {
+	Freestanding bool
+}
+
+// Info holds resolved type information produced by Check / CheckWithOptions.
 // VarTypes maps *ast.Param, *ast.LetStmt, *ast.ForStmt, and *ast.MatchArm
 // pointers to their resolved types.
+// Externs holds declared extern fn signatures (which are also present in Funcs
+// with IsExtern == true so call checking reuses the same path).
 type Info struct {
 	Registry         *types.Registry
 	ExprTypes        map[ast.Expr]*types.Type
 	VarTypes         map[ast.Node]*types.Type
 	Funcs            map[string]*FuncSig
+	Externs          map[string]*FuncSig
 	SliceAutoCoerce  map[ast.Expr]bool
 	RvalueSliceTemps map[ast.Expr]*types.Type
 	StringAutoBorrow map[ast.Expr]bool
 	ArenaOrigins     map[ast.Expr]*ast.ArenaStmt
 	MatchArmValues   map[*ast.MatchExpr]bool
 	UsesAlloc        bool
+	Freestanding     bool
 }
 
 type binding struct {
@@ -133,19 +146,27 @@ type checker struct {
 	arenaDepth map[ast.Expr]int
 }
 
-// Check type-checks prog using a three-pass semantic check (type declarations,
-// function signatures, function bodies) and records diagnostics in diags.
+// Check type-checks prog using default hosted options and records diagnostics in diags.
 func Check(prog *ast.Program, diags *diag.Bag) *Info {
+	return CheckWithOptions(prog, diags, CheckOptions{})
+}
+
+// CheckWithOptions type-checks prog using a three-pass semantic check (type
+// declarations, function & extern signatures, function bodies) configured by
+// opts, and records diagnostics in diags.
+func CheckWithOptions(prog *ast.Program, diags *diag.Bag, opts CheckOptions) *Info {
 	info := &Info{
 		Registry:         types.NewRegistry(),
 		ExprTypes:        make(map[ast.Expr]*types.Type),
 		VarTypes:         make(map[ast.Node]*types.Type),
 		Funcs:            make(map[string]*FuncSig),
+		Externs:          make(map[string]*FuncSig),
 		SliceAutoCoerce:  make(map[ast.Expr]bool),
 		RvalueSliceTemps: make(map[ast.Expr]*types.Type),
 		StringAutoBorrow: make(map[ast.Expr]bool),
 		ArenaOrigins:     make(map[ast.Expr]*ast.ArenaStmt),
 		MatchArmValues:   make(map[*ast.MatchExpr]bool),
+		Freestanding:     opts.Freestanding,
 	}
 	if prog == nil {
 		return info
@@ -159,8 +180,9 @@ func Check(prog *ast.Program, diags *diag.Bag) *Info {
 	// Pass 1: collect and validate struct/enum declarations and check cycles.
 	c.collectTypes(prog)
 
-	// Pass 2: collect top-level function signatures and validate main.
+	// Pass 2: collect top-level function and extern signatures and validate main.
 	entries := c.collectFuncs(prog)
+	c.collectExternFuncs(prog)
 	c.checkMain(prog)
 
 	// Pass 3: check function bodies.
@@ -197,11 +219,20 @@ func isReservedFuncName(name string) bool {
 		"List", "String", "Arena",
 		"push", "pop", "clear",
 		"to_string", "push_str", "clear_str",
-		"arena_reset", "arena_used", "arena_cap":
+		"arena_reset", "arena_used", "arena_cap",
+		"wrapping_add", "wrapping_sub", "wrapping_mul",
+		"saturating_add", "saturating_sub", "saturating_mul",
+		"mmio_read_u8", "mmio_write_u8",
+		"mmio_read_u16", "mmio_write_u16",
+		"mmio_read_u32", "mmio_write_u32":
 		return true
 	default:
 		return false
 	}
+}
+
+func (c *checker) inNoHeap() bool {
+	return c.curFunc != nil && c.curFunc.NoHeap
 }
 
 func (c *checker) markAllocIfNeeded(t *types.Type) {
@@ -643,8 +674,8 @@ func (c *checker) resolveType(te ast.TypeExpr, fallback diag.Span) *types.Type {
 }
 
 func (c *checker) parsePositiveLen(raw string, span diag.Span, what string) (int, bool) {
-	val, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || val < 1 || val > int64(math.MaxInt) {
+	val, err := ast.ParseIntRaw(raw)
+	if err != nil || val < 1 || val > uint64(math.MaxInt) {
 		c.error(
 			span,
 			"E2003",
@@ -656,7 +687,21 @@ func (c *checker) parsePositiveLen(raw string, span diag.Span, what string) (int
 	return int(val), true
 }
 
-// --- Pass 2: Function signatures ---
+// --- Pass 2: Function & extern signatures ---
+
+func (c *checker) checkAttrs(attrs []ast.Attr, declName string) {
+	for _, attr := range attrs {
+		if attr.Name != "no_heap" {
+			c.error(
+				attr.Span,
+				"E2020",
+				fmt.Sprintf("unknown attribute '@%s' on '%s'", attr.Name, declName),
+				"only '@no_heap' is supported in v0.4",
+			)
+		}
+		// Duplicate '@no_heap' is already reported by the parser with E2020.
+	}
+}
 
 func (c *checker) collectFuncs(prog *ast.Program) []funcEntry {
 	entries := make([]funcEntry, 0, len(prog.Funcs))
@@ -664,6 +709,7 @@ func (c *checker) collectFuncs(prog *ast.Program) []funcEntry {
 		if fn == nil {
 			continue
 		}
+		c.checkAttrs(fn.Attrs, fn.Name)
 		if isReservedFuncName(fn.Name) {
 			c.error(
 				fn.Span,
@@ -697,6 +743,14 @@ func (c *checker) collectFuncs(prog *ast.Program) []funcEntry {
 				)
 				pt = types.TypeUnknown
 			}
+			if fn.NoHeap && pt.Kind != types.Unknown && c.info.Registry.IsOwning(pt) {
+				c.error(
+					p.Span,
+					"E2020",
+					fmt.Sprintf("@no_heap function '%s' parameter '%s' cannot have owning type '%s'", fn.Name, p.Name, pt.String()),
+					"use a Copy type or remove '@no_heap' from this function",
+				)
+			}
 			c.markAllocIfNeeded(pt)
 			mode := p.Mode
 			if p.Mutable && mode == ast.PassRead {
@@ -719,6 +773,14 @@ func (c *checker) collectFuncs(prog *ast.Program) []funcEntry {
 				)
 				retType = types.TypeUnknown
 			}
+			if fn.NoHeap && retType.Kind != types.Unknown && c.info.Registry.IsOwning(retType) {
+				c.error(
+					fn.ReturnType.NodeSpan(),
+					"E2020",
+					fmt.Sprintf("@no_heap function '%s' cannot return owning type '%s'", fn.Name, retType.String()),
+					"return a Copy type or remove '@no_heap' from this function",
+				)
+			}
 			c.markAllocIfNeeded(retType)
 		}
 
@@ -727,6 +789,7 @@ func (c *checker) collectFuncs(prog *ast.Program) []funcEntry {
 			Params:     paramTypes,
 			ParamModes: paramModes,
 			Return:     retType,
+			NoHeap:     fn.NoHeap,
 			Span:       fn.Span,
 		}
 		c.info.Funcs[fn.Name] = sig
@@ -735,9 +798,156 @@ func (c *checker) collectFuncs(prog *ast.Program) []funcEntry {
 	return entries
 }
 
+// externValueTypeError returns "" if t is a C-ABI-safe numeric primitive, bool,
+// or Copy struct whose fields transitively satisfy the same rule. Otherwise it
+// returns a human-readable explanation of the offending type or nested field.
+func (c *checker) externValueTypeError(t *types.Type, visiting map[string]bool) string {
+	if t == nil || t.Kind == types.Unknown {
+		return ""
+	}
+	if t.IsNumeric() || t.Kind == types.Bool {
+		return ""
+	}
+	if t.Kind == types.Struct {
+		if visiting[t.Name] {
+			return ""
+		}
+		def, ok := c.info.Registry.LookupStruct(t.Name)
+		if !ok {
+			return ""
+		}
+		visiting[t.Name] = true
+		defer delete(visiting, t.Name)
+		for _, f := range def.Fields {
+			if reason := c.externValueTypeError(f.Type, visiting); reason != "" {
+				return fmt.Sprintf("struct '%s' field '%s' (%s)", t.Name, f.Name, reason)
+			}
+		}
+		return ""
+	}
+	return fmt.Sprintf("type '%s' is not C-ABI-safe", t.String())
+}
+
+func (c *checker) collectExternFuncs(prog *ast.Program) {
+	for _, ext := range prog.Externs {
+		if ext == nil {
+			continue
+		}
+		c.checkAttrs(ext.Attrs, ext.Name)
+		if ext.Name == "main" {
+			c.error(
+				ext.Span,
+				"E2002",
+				"cannot declare extern function 'main'",
+				"rename the extern function; 'main' is reserved for the Kora entry point",
+			)
+			continue
+		}
+		if isReservedFuncName(ext.Name) {
+			c.error(
+				ext.Span,
+				"E2002",
+				fmt.Sprintf("cannot redefine builtin or reserved function '%s'", ext.Name),
+				fmt.Sprintf("rename extern function '%s' to a non-reserved identifier", ext.Name),
+			)
+			continue
+		}
+		if _, exists := c.info.Funcs[ext.Name]; exists {
+			c.error(
+				ext.Span,
+				"E2002",
+				fmt.Sprintf("duplicate function declaration '%s'", ext.Name),
+				fmt.Sprintf("rename or remove the conflicting declaration of '%s'", ext.Name),
+			)
+			continue
+		}
+
+		paramTypes := make([]*types.Type, len(ext.Params))
+		paramModes := make([]ast.PassMode, len(ext.Params))
+		seenParams := make(map[string]bool, len(ext.Params))
+		for i := range ext.Params {
+			p := &ext.Params[i]
+			if seenParams[p.Name] {
+				c.error(
+					p.Span,
+					"E2002",
+					fmt.Sprintf("duplicate parameter '%s' in extern function '%s'", p.Name, ext.Name),
+					fmt.Sprintf("rename the duplicate parameter '%s'", p.Name),
+				)
+			}
+			seenParams[p.Name] = true
+			pt := c.resolveType(p.Type, p.Span)
+			if pt.Kind == types.Void {
+				c.error(
+					p.Span,
+					"E2003",
+					fmt.Sprintf("parameter '%s' cannot have type 'void'", p.Name),
+					"use a C-ABI-safe value type for extern function parameters",
+				)
+				pt = types.TypeUnknown
+			} else if pt.Kind != types.Unknown && pt.Kind != types.Str {
+				if reason := c.externValueTypeError(pt, make(map[string]bool)); reason != "" {
+					c.error(
+						p.Span,
+						"E2021",
+						fmt.Sprintf("extern function '%s' parameter '%s' is not C-ABI-safe: %s", ext.Name, p.Name, reason),
+						"extern fn parameters only allow numeric primitives, bool, str, and plain C-layout structs",
+					)
+				}
+			}
+			mode := p.Mode
+			if p.Mutable && mode == ast.PassRead {
+				mode = ast.PassMut
+			}
+			if mode == ast.PassMut || mode == ast.PassTake {
+				c.error(
+					p.Span,
+					"E2008",
+					fmt.Sprintf("extern function '%s' parameter '%s' cannot use '%s' pass mode in v0.4", ext.Name, p.Name, mode.String()),
+					"pass extern function parameters by value (omit 'mut' and 'take')",
+				)
+				mode = ast.PassRead
+			}
+			paramTypes[i] = pt
+			paramModes[i] = mode
+			c.info.VarTypes[p] = pt
+		}
+
+		retType := types.TypeVoid
+		if ext.ReturnType != nil {
+			retType = c.resolveType(ext.ReturnType, ext.Span)
+			if retType.Kind != types.Unknown && retType.Kind != types.Void {
+				if reason := c.externValueTypeError(retType, make(map[string]bool)); reason != "" {
+					c.error(
+						ext.ReturnType.NodeSpan(),
+						"E2021",
+						fmt.Sprintf("extern function '%s' return type is not C-ABI-safe: %s", ext.Name, reason),
+						"extern fn return types only allow void, numeric primitives, bool, and plain C-layout structs",
+					)
+				}
+			}
+		}
+
+		sig := &FuncSig{
+			Name:       ext.Name,
+			Params:     paramTypes,
+			ParamModes: paramModes,
+			Return:     retType,
+			NoHeap:     ext.NoHeap,
+			IsExtern:   true,
+			Span:       ext.Span,
+		}
+		c.info.Funcs[ext.Name] = sig
+		c.info.Externs[ext.Name] = sig
+	}
+}
+
 func (c *checker) checkMain(prog *ast.Program) {
 	mainSig, ok := c.info.Funcs["main"]
 	if !ok {
+		if c.info.Freestanding {
+			return
+		}
 		span := diag.Span{Line: 1, Col: 1}
 		if len(prog.Funcs) > 0 && prog.Funcs[0] != nil {
 			span.File = prog.Funcs[0].Span.File
@@ -933,6 +1143,14 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 			}
 		}
 		c.markAllocIfNeeded(varType)
+		if c.inNoHeap() && varType.Kind != types.Unknown && c.info.Registry.IsOwning(varType) {
+			c.error(
+				s.Span,
+				"E2020",
+				fmt.Sprintf("@no_heap function '%s' local variable '%s' cannot have owning type '%s'", c.curFunc.Name, s.Name, varType.String()),
+				"use a Copy type or remove '@no_heap' from this function",
+			)
+		}
 
 		if _, dup := c.scope.vars[s.Name]; dup {
 			c.error(
@@ -1138,6 +1356,14 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 		return flowResult{}
 
 	case *ast.ArenaStmt:
+		if c.inNoHeap() {
+			c.error(
+				s.Span,
+				"E2020",
+				fmt.Sprintf("@no_heap function '%s' cannot use an 'arena' block", c.curFunc.Name),
+				"remove the 'arena' block or remove '@no_heap' from this function",
+			)
+		}
 		c.info.UsesAlloc = true
 		poolRoot, poolType, addr := c.checkPlaceBase(s.Pool)
 		pushed := false
@@ -1796,6 +2022,11 @@ func isUnsuffixedNumLit(expr ast.Expr) bool {
 	}
 }
 
+func isUnsuffixedIntLit(expr ast.Expr) bool {
+	il, ok := expr.(*ast.IntLit)
+	return ok && il.Suffix == ""
+}
+
 func (c *checker) inferExpr(expr ast.Expr, expected *types.Type) *types.Type {
 	switch e := expr.(type) {
 	case *ast.IntLit:
@@ -1838,6 +2069,10 @@ func (c *checker) inferExpr(expr ast.Expr, expected *types.Type) *types.Type {
 			if expected != nil && expected.IsNumeric() {
 				opExpected = expected
 			}
+		case lexer.Tilde:
+			if expected != nil && expected.IsInt() {
+				opExpected = expected
+			}
 		case lexer.Not:
 			opExpected = types.TypeBool
 		}
@@ -1864,6 +2099,17 @@ func (c *checker) inferExpr(expr ast.Expr, expected *types.Type) *types.Type {
 				"E2004",
 				fmt.Sprintf("unary '-' requires a signed numeric operand, got '%s'", opType.String()),
 				"apply unary '-' only to signed integer or floating-point values",
+			)
+			return types.TypeUnknown
+		case lexer.Tilde:
+			if opType.IsInt() {
+				return opType
+			}
+			c.error(
+				e.Span,
+				"E2012",
+				fmt.Sprintf("unary '~' requires an integer operand, got '%s'", opType.String()),
+				"apply unary '~' only to integer values (i8..i64 or u8..u64)",
 			)
 			return types.TypeUnknown
 		case lexer.Not:
@@ -1982,6 +2228,14 @@ func (c *checker) inferExpr(expr ast.Expr, expected *types.Type) *types.Type {
 		return types.NewSlice(objType.Elem)
 
 	case *ast.ListNewExpr:
+		if c.inNoHeap() {
+			c.error(
+				e.Span,
+				"E2020",
+				fmt.Sprintf("@no_heap function '%s' cannot construct 'List<T>()'", c.curFunc.Name),
+				"remove the heap allocation or remove '@no_heap' from this function",
+			)
+		}
 		c.info.UsesAlloc = true
 		elem := c.resolveType(e.Elem, e.Span)
 		if elem.Kind == types.Void {
@@ -2033,7 +2287,7 @@ func (c *checker) checkIntLit(e *ast.IntLit, expected *types.Type) *types.Type {
 			return types.TypeUnknown
 		}
 		if st.IsFloat() {
-			raw := e.Raw
+			raw := strings.ReplaceAll(e.Raw, "_", "")
 			if e.Negated {
 				raw = "-" + raw
 			}
@@ -2085,7 +2339,7 @@ func (c *checker) checkIntRange(raw string, negated bool, target *types.Type, sp
 		case types.U64:
 			maxVal = math.MaxUint64
 		}
-		val, err := strconv.ParseUint(raw, 10, 64)
+		val, err := ast.ParseIntRaw(raw)
 		if err != nil || val > maxVal {
 			c.error(
 				span,
@@ -2125,7 +2379,7 @@ func (c *checker) checkIntRange(raw string, negated bool, target *types.Type, sp
 	if negated {
 		maxMag = minNeg
 	}
-	val, err := strconv.ParseUint(raw, 10, 64)
+	val, err := ast.ParseIntRaw(raw)
 	if err != nil || val > maxMag {
 		c.error(
 			span,
@@ -2179,6 +2433,25 @@ func (c *checker) checkBinaryExpr(e *ast.BinaryExpr, expected *types.Type) *type
 			lt = c.checkExpr(e.Left, nil)
 			var rexp *types.Type
 			if lt.IsNumeric() {
+				rexp = lt
+			}
+			rt = c.checkExpr(e.Right, rexp)
+		}
+	case lexer.Amp, lexer.Pipe, lexer.Caret, lexer.Shl, lexer.Shr:
+		if expected != nil && expected.IsInt() {
+			lt = c.checkExpr(e.Left, expected)
+			rt = c.checkExpr(e.Right, expected)
+		} else if isUnsuffixedIntLit(e.Left) && !isUnsuffixedIntLit(e.Right) {
+			rt = c.checkExpr(e.Right, nil)
+			var lexp *types.Type
+			if rt.IsInt() {
+				lexp = rt
+			}
+			lt = c.checkExpr(e.Left, lexp)
+		} else {
+			lt = c.checkExpr(e.Left, nil)
+			var rexp *types.Type
+			if lt.IsInt() {
 				rexp = lt
 			}
 			rt = c.checkExpr(e.Right, rexp)
@@ -2251,6 +2524,27 @@ func (c *checker) checkBinary(e *ast.BinaryExpr, lt, rt *types.Type) *types.Type
 			suggestion,
 		)
 		return types.TypeUnknown
+
+	case lexer.Amp, lexer.Pipe, lexer.Caret, lexer.Shl, lexer.Shr:
+		if !lt.Equal(rt) {
+			c.error(
+				e.Span,
+				"E2004",
+				fmt.Sprintf("mismatched operand types for '%s': '%s' and '%s'", e.Op.String(), lt.String(), rt.String()),
+				numericMismatchSuggestion(lt, rt),
+			)
+			return types.TypeUnknown
+		}
+		if !lt.IsInt() {
+			c.error(
+				e.Span,
+				"E2012",
+				fmt.Sprintf("operator '%s' is only supported for integer types, got '%s'", e.Op.String(), lt.String()),
+				"use integer operands (i8..i64 or u8..u64) for bitwise and shift operators",
+			)
+			return types.TypeUnknown
+		}
+		return lt
 
 	case lexer.EqEq, lexer.BangEq:
 		if !lt.Equal(rt) {
@@ -2369,6 +2663,14 @@ func (c *checker) checkCallExpr(e *ast.CallExpr, expected *types.Type) *types.Ty
 
 	// Built-in print / println (also accepts String via zero-copy auto-borrow to str).
 	if isPrintBuiltin(e.Callee) {
+		if c.info.Freestanding {
+			c.error(
+				e.Span,
+				"E2021",
+				"print/println are unavailable in freestanding mode",
+				"remove 'print'/'println' calls when compiling in freestanding mode",
+			)
+		}
 		argTypes := make([]*types.Type, len(e.Args))
 		for i, arg := range e.Args {
 			argTypes[i] = c.checkExpr(arg, nil)
@@ -2403,6 +2705,11 @@ func (c *checker) checkCallExpr(e *ast.CallExpr, expected *types.Type) *types.Ty
 		return ret
 	}
 
+	// v0.4 wrapping/saturating math and MMIO built-in functions (@no_heap-safe).
+	if ret, handled := c.checkV04BuiltinCall(e, expected); handled {
+		return ret
+	}
+
 	sig, ok := c.info.Funcs[e.Callee]
 	if !ok {
 		for _, arg := range e.Args {
@@ -2415,6 +2722,20 @@ func (c *checker) checkCallExpr(e *ast.CallExpr, expected *types.Type) *types.Ty
 			fmt.Sprintf("define 'fn %s(...)' before calling it", e.Callee),
 		)
 		return types.TypeUnknown
+	}
+	if c.inNoHeap() && !sig.NoHeap {
+		kind := "function"
+		hint := fmt.Sprintf("annotate '%s' with '@no_heap' or remove '@no_heap' from '%s'", e.Callee, c.curFunc.Name)
+		if sig.IsExtern {
+			kind = "extern function"
+			hint = fmt.Sprintf("annotate 'extern fn %s' with '@no_heap' if it does not allocate on the heap", e.Callee)
+		}
+		c.error(
+			e.Span,
+			"E2020",
+			fmt.Sprintf("@no_heap function '%s' cannot call non-@no_heap %s '%s'", c.curFunc.Name, kind, e.Callee),
+			hint,
+		)
 	}
 	if len(e.Args) != len(sig.Params) {
 		for _, arg := range e.Args {
@@ -2535,6 +2856,19 @@ func (c *checker) checkCallExpr(e *ast.CallExpr, expected *types.Type) *types.Ty
 }
 
 func (c *checker) checkV03BuiltinCall(e *ast.CallExpr) (*types.Type, bool) {
+	switch e.Callee {
+	case "String", "to_string", "push_str", "clear_str",
+		"push", "pop", "clear",
+		"Arena", "arena_reset", "arena_used", "arena_cap":
+		if c.inNoHeap() {
+			c.error(
+				e.Span,
+				"E2020",
+				fmt.Sprintf("@no_heap function '%s' cannot call heap builtin '%s'", c.curFunc.Name, e.Callee),
+				"remove the heap operation or remove '@no_heap' from this function",
+			)
+		}
+	}
 	switch e.Callee {
 	case "String":
 		c.info.UsesAlloc = true
@@ -2783,6 +3117,145 @@ func (c *checker) checkV03BuiltinCall(e *ast.CallExpr) (*types.Type, bool) {
 			c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'arena_cap': expected 'Arena', got '%s'", aType.String()), "pass an 'Arena'")
 		}
 		return types.TypeI64, true
+	}
+	return nil, false
+}
+
+func (c *checker) checkV04BuiltinCall(e *ast.CallExpr, expected *types.Type) (*types.Type, bool) {
+	switch e.Callee {
+	case "wrapping_add", "wrapping_sub", "wrapping_mul",
+		"saturating_add", "saturating_sub", "saturating_mul":
+		if len(e.Args) != 2 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(
+				e.Span,
+				"E2010",
+				fmt.Sprintf("builtin '%s' expects 2 arguments, got %d", e.Callee, len(e.Args)),
+				fmt.Sprintf("call '%s(a, b)' with two integer arguments of the same type", e.Callee),
+			)
+			if expected != nil && expected.IsInt() {
+				return expected, true
+			}
+			return types.TypeUnknown, true
+		}
+		var at, bt *types.Type
+		if expected != nil && expected.IsInt() {
+			at = c.checkExpr(e.Args[0], expected)
+			bt = c.checkExpr(e.Args[1], expected)
+		} else if isUnsuffixedIntLit(e.Args[0]) && !isUnsuffixedIntLit(e.Args[1]) {
+			bt = c.checkExpr(e.Args[1], nil)
+			var aexp *types.Type
+			if bt.IsInt() {
+				aexp = bt
+			}
+			at = c.checkExpr(e.Args[0], aexp)
+		} else {
+			at = c.checkExpr(e.Args[0], nil)
+			var bexp *types.Type
+			if at.IsInt() {
+				bexp = at
+			}
+			bt = c.checkExpr(e.Args[1], bexp)
+		}
+		if at.Kind == types.Unknown || bt.Kind == types.Unknown {
+			return types.TypeUnknown, true
+		}
+		if !at.Equal(bt) {
+			c.error(
+				e.Span,
+				"E2004",
+				fmt.Sprintf("mismatched argument types for '%s': '%s' and '%s'", e.Callee, at.String(), bt.String()),
+				numericMismatchSuggestion(at, bt),
+			)
+			return types.TypeUnknown, true
+		}
+		if !at.IsInt() {
+			c.error(
+				e.Span,
+				"E2012",
+				fmt.Sprintf("builtin '%s' requires integer operands, got '%s'", e.Callee, at.String()),
+				"use integer operands (i8..i64 or u8..u64)",
+			)
+			return types.TypeUnknown, true
+		}
+		return at, true
+
+	case "mmio_read_u8", "mmio_read_u16", "mmio_read_u32":
+		var retType *types.Type
+		switch e.Callee {
+		case "mmio_read_u8":
+			retType = types.TypeU8
+		case "mmio_read_u16":
+			retType = types.TypeU16
+		case "mmio_read_u32":
+			retType = types.TypeU32
+		}
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(
+				e.Span,
+				"E2010",
+				fmt.Sprintf("builtin '%s' expects 1 argument, got %d", e.Callee, len(e.Args)),
+				fmt.Sprintf("call '%s(addr)' with a 'u64' address", e.Callee),
+			)
+			return retType, true
+		}
+		addrType := c.checkExpr(e.Args[0], types.TypeU64)
+		if addrType.Kind != types.Unknown && addrType.Kind != types.U64 {
+			c.error(
+				e.Args[0].NodeSpan(),
+				"E2004",
+				fmt.Sprintf("argument 1 of '%s': expected 'u64', got '%s'", e.Callee, addrType.String()),
+				expectedMismatchSuggestion(types.TypeU64, addrType),
+			)
+		}
+		return retType, true
+
+	case "mmio_write_u8", "mmio_write_u16", "mmio_write_u32":
+		var valExpected *types.Type
+		switch e.Callee {
+		case "mmio_write_u8":
+			valExpected = types.TypeU8
+		case "mmio_write_u16":
+			valExpected = types.TypeU16
+		case "mmio_write_u32":
+			valExpected = types.TypeU32
+		}
+		if len(e.Args) != 2 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(
+				e.Span,
+				"E2010",
+				fmt.Sprintf("builtin '%s' expects 2 arguments, got %d", e.Callee, len(e.Args)),
+				fmt.Sprintf("call '%s(addr, val)' with a 'u64' address and '%s' value", e.Callee, valExpected.String()),
+			)
+			return types.TypeVoid, true
+		}
+		addrType := c.checkExpr(e.Args[0], types.TypeU64)
+		if addrType.Kind != types.Unknown && addrType.Kind != types.U64 {
+			c.error(
+				e.Args[0].NodeSpan(),
+				"E2004",
+				fmt.Sprintf("argument 1 of '%s': expected 'u64', got '%s'", e.Callee, addrType.String()),
+				expectedMismatchSuggestion(types.TypeU64, addrType),
+			)
+		}
+		valType := c.checkExpr(e.Args[1], valExpected)
+		if valType.Kind != types.Unknown && !valType.Equal(valExpected) {
+			c.error(
+				e.Args[1].NodeSpan(),
+				"E2004",
+				fmt.Sprintf("argument 2 of '%s': expected '%s', got '%s'", e.Callee, valExpected.String(), valType.String()),
+				expectedMismatchSuggestion(valExpected, valType),
+			)
+		}
+		return types.TypeVoid, true
 	}
 	return nil, false
 }

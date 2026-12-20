@@ -1845,3 +1845,394 @@ fn main() {
 		t.Errorf("expected push after inner 'if' slice goes out of scope to pass, got:\n%s", d8.FormatHuman(pinReleaseSrc))
 	}
 }
+
+// --- v0.4 tests ---
+
+func checkSourceWithOpts(t *testing.T, src string, opts CheckOptions) (*ast.Program, *Info, *diag.Bag) {
+	t.Helper()
+	var diags diag.Bag
+	prog := parser.Parse("test.kora", src, &diags)
+	if diags.HasErrors() {
+		t.Fatalf("unexpected parse errors:\n%s", diags.FormatHuman(src))
+	}
+	info := CheckWithOptions(prog, &diags, opts)
+	return prog, info, &diags
+}
+
+func TestV04HexBinUnderscoreAndBase10(t *testing.T) {
+	okSrc := `fn main() {
+	let a: u8 = 0xFF
+	let b: u8 = 0b1010_0101
+	let c = 010
+	let d: i8 = -0x80i8
+	let e: i64 = 1_000_000
+	let f: u64 = 0xFFFF_FFFF_FFFF_FFFF
+	let g: i64 = -0x8000_0000_0000_0000
+	let arr: [byte; 0x10] = [0; 0x10]
+	let rep = [0; 0b100]
+	let _eq = c == 10
+	println(arr.len + rep.len)
+}`
+	prog, info, diags := checkSource(t, okSrc)
+	if diags.HasErrors() {
+		t.Fatalf("expected valid hex/bin/underscore/base-10 literals, got:\n%s", diags.FormatHuman(okSrc))
+	}
+	if info.UsesAlloc {
+		t.Errorf("expected UsesAlloc == false")
+	}
+	stmts := prog.Funcs[0].Body.Stmts
+	arrVar := stmts[7].(*ast.LetStmt)
+	if got := info.VarTypes[arrVar]; !got.Equal(types.NewArray(types.TypeU8, 16)) {
+		t.Errorf("arr type = %s, want [u8; 16]", got)
+	}
+	repVar := stmts[8].(*ast.LetStmt)
+	if got := info.VarTypes[repVar]; !got.Equal(types.NewArray(types.TypeI64, 4)) {
+		t.Errorf("rep type = %s, want [i64; 4]", got)
+	}
+	if v, err := ast.ParseIntRaw("010"); err != nil || v != 10 {
+		t.Errorf("ParseIntRaw(\"010\") = (%d, %v), want (10, nil)", v, err)
+	}
+
+	// Out-of-range and invalid array length cases.
+	badSrc := `fn main() {
+	let a = 0x100u8
+	let b = 0b1_0000_0000u8
+	let c = -0x81i8
+	let d: i8 = 0x80
+	let e: [byte; 0x0] = [0; 0b0]
+}`
+	_, _, badDiags := checkSource(t, badSrc)
+	if n := countCode(badDiags, "E2009"); n != 4 {
+		t.Errorf("expected 4 E2009 out-of-range literal errors, got %d:\n%s", n, badDiags.FormatHuman(badSrc))
+	}
+	if n := countCode(badDiags, "E2003"); n < 2 {
+		t.Errorf("expected at least 2 E2003 zero-length array errors, got %d:\n%s", n, badDiags.FormatHuman(badSrc))
+	}
+}
+
+func TestV04BitwiseShiftsAndUnaryTilde(t *testing.T) {
+	okSrc := `fn main() {
+	let m: u8 = ~0x0F
+	let reg: u8 = 0xAA
+	let r1 = reg & 0x0F
+	let r2 = 0x0F | reg
+	let r3 = reg ^ 0xFF
+	let r4 = reg << 3
+	let r5 = reg >> 2
+	let x: u8 = 1 << 3
+	let shift_u8: u8 = 3
+	let y = 1 << shift_u8
+	let z: u8 = 0xFF & ~0x0F
+	let _ok = (r1 & r2 | r3 ^ r4 ^ r5 ^ x ^ y ^ z ^ m) == 0
+}`
+	prog, info, diags := checkSource(t, okSrc)
+	if diags.HasErrors() {
+		t.Fatalf("expected valid bitwise/shift expressions, got:\n%s", diags.FormatHuman(okSrc))
+	}
+	stmts := prog.Funcs[0].Body.Stmts
+	for _, idx := range []int{0, 2, 3, 4, 5, 6, 7, 9, 10} {
+		ls := stmts[idx].(*ast.LetStmt)
+		if got := info.VarTypes[ls]; !got.Equal(types.TypeU8) {
+			t.Errorf("stmt %d (%s) type = %s, want u8", idx, ls.Name, got)
+		}
+	}
+
+	badSrc := `fn main() {
+	let a = 1.5 & 2.5
+	let b = true | false
+	let c = true ^ false
+	let d = 1.0 << 1.0
+	let e = 1.0 >> 1.0
+	let f = ~1.5
+	let g = ~true
+	let h = "a" & "b"
+	let i = 1u8 & 1u16
+	let j = 1u8 << 1u16
+}`
+	_, _, badDiags := checkSource(t, badSrc)
+	if n := countCode(badDiags, "E2012"); n != 8 {
+		t.Errorf("expected 8 E2012 errors for non-integer bitwise/shift/tilde ops, got %d:\n%s", n, badDiags.FormatHuman(badSrc))
+	}
+	if n := countCode(badDiags, "E2004"); n != 2 {
+		t.Errorf("expected 2 E2004 errors for mismatched integer widths, got %d:\n%s", n, badDiags.FormatHuman(badSrc))
+	}
+}
+
+func TestV04WrappingSaturatingAndMMIO(t *testing.T) {
+	okSrc := `fn main() {
+	let y: u8 = wrapping_add(250, 10)
+	let y2: u8 = wrapping_sub(0, 1)
+	let y3: u8 = wrapping_mul(20, 20)
+	let s1 = saturating_sub(0u8, 5)
+	let x: u8 = 200
+	let s2 = saturating_add(x, 100)
+	let s3 = wrapping_add(1, x)
+	let s4 = saturating_mul(2, x)
+	let s5: i16 = wrapping_add(-32768, -1)
+	mmio_write_u8(0x40020000, 0xFF)
+	mmio_write_u16(0x40020000, 0x1234)
+	mmio_write_u32(0x40020000, 0x01)
+	let r8 = mmio_read_u8(0x40020000)
+	let r16 = mmio_read_u16(0x40020000)
+	let r32 = mmio_read_u32(0x40020000)
+	let _sum = (y as u64) + (y2 as u64) + (y3 as u64) + (s1 as u64) + (s2 as u64) + (s3 as u64) + (s4 as u64) + (s5 as u64) + (r8 as u64) + (r16 as u64) + (r32 as u64)
+}`
+	prog, info, diags := checkSource(t, okSrc)
+	if diags.HasErrors() {
+		t.Fatalf("expected valid wrapping/saturating/MMIO calls, got:\n%s", diags.FormatHuman(okSrc))
+	}
+	if info.UsesAlloc {
+		t.Errorf("expected UsesAlloc == false")
+	}
+	stmts := prog.Funcs[0].Body.Stmts
+	wantTypes := map[int]*types.Type{
+		0:  types.TypeU8,
+		1:  types.TypeU8,
+		2:  types.TypeU8,
+		3:  types.TypeU8,
+		5:  types.TypeU8,
+		6:  types.TypeU8,
+		7:  types.TypeU8,
+		8:  types.TypeI16,
+		12: types.TypeU8,
+		13: types.TypeU16,
+		14: types.TypeU32,
+	}
+	for idx, want := range wantTypes {
+		ls := stmts[idx].(*ast.LetStmt)
+		if got := info.VarTypes[ls]; !got.Equal(want) {
+			t.Errorf("stmt %d (%s) type = %s, want %s", idx, ls.Name, got, want)
+		}
+	}
+
+	badSrc := `fn wrapping_add(a: int, b: int) -> int { return a + b }
+fn mmio_read_u32(a: u64) -> u32 { return 0 }
+fn main() {
+	let a = wrapping_add(1.5, 2.5)
+	let b = saturating_sub(true, false)
+	let c = wrapping_mul(1u8, 2u16)
+	let d = wrapping_add(1)
+	let e = mmio_read_u16(1i32)
+	let f = mmio_read_u8(1, 2)
+	mmio_write_u8(1i32, 1u16)
+	mmio_write_u32(1)
+}`
+	_, _, badDiags := checkSource(t, badSrc)
+	if n := countCode(badDiags, "E2002"); n != 2 {
+		t.Errorf("expected 2 E2002 reserved builtin redefinition errors, got %d:\n%s", n, badDiags.FormatHuman(badSrc))
+	}
+	if n := countCode(badDiags, "E2012"); n != 2 {
+		t.Errorf("expected 2 E2012 non-integer errors, got %d:\n%s", n, badDiags.FormatHuman(badSrc))
+	}
+	if n := countCode(badDiags, "E2010"); n != 3 {
+		t.Errorf("expected 3 E2010 arity errors, got %d:\n%s", n, badDiags.FormatHuman(badSrc))
+	}
+	if n := countCode(badDiags, "E2004"); n != 4 {
+		t.Errorf("expected 4 E2004 type mismatch errors, got %d:\n%s", n, badDiags.FormatHuman(badSrc))
+	}
+}
+
+func TestV04NoHeapEnforcement(t *testing.T) {
+	okSrc := `@no_heap
+extern fn hal_kick(val: u32)
+
+@no_heap
+fn helper(a: u8, b: u8) -> u8 {
+	return wrapping_add(a & 0x0F, ~b)
+}
+
+@no_heap
+fn control_step() {
+	let x = helper(0x12, 0x0F)
+	let s = saturating_sub(x, 1)
+	mmio_write_u32(0x40020000, s as u32)
+	let v = mmio_read_u8(0x40020000)
+	hal_kick(v as u32)
+	println(v)
+}
+
+fn main() {
+	control_step()
+}`
+	_, info, diags := checkSource(t, okSrc)
+	if diags.HasErrors() {
+		t.Fatalf("expected valid @no_heap program (including hosted println), got:\n%s", diags.FormatHuman(okSrc))
+	}
+	if info.UsesAlloc {
+		t.Errorf("expected UsesAlloc == false for @no_heap program")
+	}
+
+	badSrc := `struct Boxed {
+	items: List<int>
+}
+
+fn heap_fn() {}
+extern fn ext_alloc(n: u32)
+
+@foo
+fn unknown_attr_fn() {}
+
+@bar
+extern fn unknown_attr_ext()
+
+@no_heap
+fn bad_sig(xs: List<int>, s: String, b: Boxed) -> String {
+	return s
+}
+
+@no_heap
+fn bad_body() {
+	let mut xs = List<int>()
+	let mut s = String()
+	let s2 = to_string("hi")
+	let mut p = Arena(64)
+	push(xs, 1)
+	let _v = pop(xs)
+	clear(xs)
+	push_str(s, "x")
+	clear_str(s)
+	arena_reset(p)
+	let _u = arena_used(p)
+	let _c = arena_cap(p)
+	arena p {
+		let _inner = 1
+	}
+	heap_fn()
+	ext_alloc(4)
+	println(s2)
+}
+
+fn main() {}`
+	_, _, badDiags := checkSource(t, badSrc)
+	if n := countCode(badDiags, "E2020"); n < 20 {
+		t.Errorf("expected >= 20 E2020 errors for @no_heap and unknown attrs, got %d:\n%s", n, badDiags.FormatHuman(badSrc))
+	}
+
+	// Ensure duplicate @no_heap is not double-reported by the checker.
+	dupSrc := `@no_heap
+@no_heap
+fn f() {}
+fn main() {}`
+	var dupDiags diag.Bag
+	dupProg := parser.Parse("dup.kora", dupSrc, &dupDiags)
+	Check(dupProg, &dupDiags)
+	if n := countCode(&dupDiags, "E2020"); n != 1 {
+		t.Errorf("expected exactly 1 E2020 for duplicate @no_heap (parser only), got %d:\n%s", n, dupDiags.FormatHuman(dupSrc))
+	}
+}
+
+func TestV04ExternFuncABIAndFreestandingMain(t *testing.T) {
+	okSrc := `struct Vec2 {
+	x: f32
+	y: f32
+}
+
+struct Pose {
+	pos: Vec2
+	yaw: f32
+	ok: bool
+}
+
+@no_heap
+extern fn c_step(p: Pose, label: str, n: u32) -> Pose
+
+@no_heap
+fn tick(p: Pose) -> Pose {
+	return c_step(p, "ok", 1)
+}`
+	_, info, diags := checkSourceWithOpts(t, okSrc, CheckOptions{Freestanding: true})
+	if diags.HasErrors() {
+		t.Fatalf("expected valid extern fn + missing main in freestanding mode, got:\n%s", diags.FormatHuman(okSrc))
+	}
+	if !info.Freestanding {
+		t.Errorf("expected info.Freestanding == true")
+	}
+	extSig, ok := info.Externs["c_step"]
+	if !ok {
+		t.Fatalf("expected c_step in info.Externs")
+	}
+	if !extSig.IsExtern || !extSig.NoHeap {
+		t.Errorf("expected c_step IsExtern=true NoHeap=true, got %+v", extSig)
+	}
+	if info.Funcs["c_step"] != extSig {
+		t.Errorf("expected info.Funcs[\"c_step\"] to match info.Externs[\"c_step\"]")
+	}
+
+	// Missing main in hosted mode still emits E2011.
+	_, _, hostedDiags := checkSource(t, okSrc)
+	if !hasCode(hostedDiags, "E2011") {
+		t.Errorf("expected E2011 for missing main in hosted mode, got:\n%s", hostedDiags.FormatHuman(okSrc))
+	}
+
+	// Invalid main signature is still diagnosed in freestanding mode.
+	badMainSrc := `fn main(x: int) -> int { return x }`
+	_, _, badMainDiags := checkSourceWithOpts(t, badMainSrc, CheckOptions{Freestanding: true})
+	if n := countCode(badMainDiags, "E2011"); n != 2 {
+		t.Errorf("expected 2 E2011 errors for invalid main signature in freestanding mode, got %d:\n%s", n, badMainDiags.FormatHuman(badMainSrc))
+	}
+
+	// Print/println rejected in freestanding mode.
+	printSrc := `fn f() {
+	print(1)
+	println("hi")
+}`
+	_, _, printDiags := checkSourceWithOpts(t, printSrc, CheckOptions{Freestanding: true})
+	if n := countCode(printDiags, "E2021"); n != 2 {
+		t.Errorf("expected 2 E2021 errors for print/println in freestanding mode, got %d:\n%s", n, printDiags.FormatHuman(printSrc))
+	}
+	if d, found := findDiag(printDiags, "E2021"); !found || !containsSubstr(d.Message, "print/println are unavailable in freestanding mode") {
+		t.Errorf("expected clear freestanding print/println message, got %+v", d)
+	}
+
+	// C ABI violations on extern fn.
+	badAbiSrc := `enum Mode {
+	Idle
+	Run
+}
+
+struct HasStr {
+	name: str
+}
+
+struct NestedStr {
+	inner: HasStr
+}
+
+struct HasArr {
+	buf: [u8; 4]
+}
+
+struct HasEnum {
+	mode: Mode
+}
+
+struct HasList {
+	xs: List<u8>
+}
+
+fn collide() {}
+
+extern fn main()
+extern fn collide()
+extern fn wrapping_add(a: u32, b: u32) -> u32
+extern fn ret_str() -> str
+extern fn mut_param(mut x: u32)
+extern fn take_param(take x: u32)
+extern fn nested_str_param(p: NestedStr)
+extern fn arr_param(p: HasArr)
+extern fn enum_param(p: HasEnum)
+extern fn list_ret() -> HasList
+extern fn res_ret() -> Result<u32, str>;
+
+fn main() {}`
+	_, _, abiDiags := checkSource(t, badAbiSrc)
+	if n := countCode(abiDiags, "E2002"); n != 3 {
+		t.Errorf("expected 3 E2002 errors (main/collide/reserved), got %d:\n%s", n, abiDiags.FormatHuman(badAbiSrc))
+	}
+	if n := countCode(abiDiags, "E2008"); n != 2 {
+		t.Errorf("expected 2 E2008 errors (mut/take params), got %d:\n%s", n, abiDiags.FormatHuman(badAbiSrc))
+	}
+	if n := countCode(abiDiags, "E2021"); n != 6 {
+		t.Errorf("expected 6 E2021 errors (ret_str, nested_str, arr, enum, list_ret, res_ret), got %d:\n%s", n, abiDiags.FormatHuman(badAbiSrc))
+	}
+}
