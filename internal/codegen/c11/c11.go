@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -23,71 +24,200 @@ var RuntimeHeader string
 // declarations, recursive drop helpers, forward function declarations,
 // function definitions, #line directives, and a C main entry point.
 func Emit(mod *ir.Module, sourceFile string) string {
+	var body strings.Builder
+	if mod != nil {
+		e := &emitter{
+			b:            &body,
+			sourceFile:   sourceFile,
+			registry:     mod.Registry,
+			emittedTypes: make(map[string]bool),
+			fwdDeclared:  make(map[string]bool),
+			visiting:     make(map[string]bool),
+			dropSeen:     make(map[string]bool),
+		}
+
+		// Emit composite type declarations (forward-declaring named structs and
+		// payload enums so recursive types like `struct Node { kids: List<Node> }`
+		// compile cleanly in ISO C11).
+		e.emitModuleTypes(mod)
+		if len(e.emittedTypes) > 0 {
+			body.WriteByte('\n')
+		}
+
+		// Emit unmangled C11 forward declarations for extern functions after types.
+		hasExtern := false
+		for _, ext := range mod.Externs {
+			if ext == nil {
+				continue
+			}
+			e.emitExternDecl(ext)
+			hasExtern = true
+		}
+		if hasExtern {
+			body.WriteByte('\n')
+		}
+
+		// Emit recursive drop helpers for owning composite types used by the module.
+		e.collectModuleDrops(mod)
+		e.emitModuleDrops()
+
+		// Forward declarations for all Kora functions.
+		for _, fn := range mod.Funcs {
+			if fn == nil {
+				continue
+			}
+			e.emitSignature(fn)
+			body.WriteString(";\n")
+		}
+		if len(mod.Funcs) > 0 {
+			body.WriteByte('\n')
+		}
+
+		// Function definitions.
+		hasMain := false
+		for _, fn := range mod.Funcs {
+			if fn == nil {
+				continue
+			}
+			if fn.Name == "main" {
+				hasMain = true
+			}
+			e.emitFunc(fn)
+			body.WriteByte('\n')
+		}
+
+		// Hosted entry point (omitted in freestanding builds or library modules without main).
+		if hasMain {
+			body.WriteString("#ifndef KORA_FREESTANDING\n")
+			body.WriteString("int main(void) {\n")
+			body.WriteString("    kora_fn_main();\n")
+			body.WriteString("    return 0;\n")
+			body.WriteString("}\n")
+			body.WriteString("#endif\n")
+		}
+	}
+
+	bodyStr := body.String()
 	var b strings.Builder
+	if mod != nil && mod.Freestanding {
+		b.WriteString("#ifndef KORA_FREESTANDING\n")
+		b.WriteString("#define KORA_FREESTANDING 1\n")
+		b.WriteString("#endif\n")
+	}
 	if mod != nil && mod.UsesAlloc {
 		b.WriteString("#define KORA_USE_ALLOC 1\n")
 	}
-	// When embedding kora_rt.h directly into a standalone single-.c translation
-	// unit, drop `static inline` so unused runtime helpers never trigger
-	// -Wunused-function under -Wall -Wextra -Werror without GCC extensions.
-	// kora_rt.h itself retains `static inline` for header inclusion.
-	b.WriteString(strings.ReplaceAll(RuntimeHeader, "static inline ", ""))
-	b.WriteByte('\n')
-
-	if mod == nil {
-		return b.String()
-	}
-
-	e := &emitter{
-		b:            &b,
-		sourceFile:   sourceFile,
-		registry:     mod.Registry,
-		emittedTypes: make(map[string]bool),
-		fwdDeclared:  make(map[string]bool),
-		visiting:     make(map[string]bool),
-		dropSeen:     make(map[string]bool),
-	}
-
-	// Emit composite type declarations (forward-declaring named structs and
-	// payload enums so recursive types like `struct Node { kids: List<Node> }`
-	// compile cleanly in ISO C11).
-	e.emitModuleTypes(mod)
-	if len(e.emittedTypes) > 0 {
+	// Preserve `static inline` linkage so linking multiple freestanding Kora .o
+	// files produces zero duplicate kora_* symbols, while emitting only the
+	// transitive closure of helpers referenced by bodyStr so Clang/GCC stay
+	// completely clean under -std=c11 -Wall -Wextra -Werror with zero extensions.
+	b.WriteString(filterRuntimeHeader(RuntimeHeader, bodyStr))
+	if bodyStr != "" {
 		b.WriteByte('\n')
+		b.WriteString(bodyStr)
 	}
-
-	// Emit recursive drop helpers for owning composite types used by the module.
-	e.collectModuleDrops(mod)
-	e.emitModuleDrops()
-
-	// Forward declarations for all Kora functions.
-	for _, fn := range mod.Funcs {
-		if fn == nil {
-			continue
-		}
-		e.emitSignature(fn)
-		b.WriteString(";\n")
-	}
-	if len(mod.Funcs) > 0 {
-		b.WriteByte('\n')
-	}
-
-	// Function definitions.
-	for _, fn := range mod.Funcs {
-		if fn == nil {
-			continue
-		}
-		e.emitFunc(fn)
-		b.WriteByte('\n')
-	}
-
-	// Hosted entry point.
-	b.WriteString("int main(void) {\n")
-	b.WriteString("    kora_fn_main();\n")
-	b.WriteString("    return 0;\n")
-	b.WriteString("}\n")
-
 	return b.String()
+}
+
+var (
+	reKoraIdent   = regexp.MustCompile(`\bkora_[A-Za-z0-9_]+\b`)
+	reInlineStart = regexp.MustCompile(`^static inline .*\b(kora_[A-Za-z0-9_]+)\s*\(`)
+)
+
+type rtChunk struct {
+	name   string // non-empty for static inline helper definitions
+	text   string
+	refs   []string
+	isFunc bool
+}
+
+func parseRuntimeChunks(hdr string) []rtChunk {
+	lines := strings.SplitAfter(hdr, "\n")
+	var chunks []rtChunk
+	var rawBuf strings.Builder
+	flushRaw := func() {
+		if rawBuf.Len() > 0 {
+			chunks = append(chunks, rtChunk{text: rawBuf.String()})
+			rawBuf.Reset()
+		}
+	}
+
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		m := reInlineStart.FindStringSubmatch(line)
+		if m == nil {
+			rawBuf.WriteString(line)
+			continue
+		}
+		flushRaw()
+		name := m[1]
+		var fnBuf strings.Builder
+		fnBuf.WriteString(line)
+		// Single-line helper closes on the same line; multi-line helper closes at column-0 `}`.
+		if !strings.Contains(line, "}") {
+			for i+1 < len(lines) {
+				i++
+				fnBuf.WriteString(lines[i])
+				trimmed := strings.TrimRight(lines[i], "\r\n")
+				if trimmed == "}" {
+					break
+				}
+			}
+		}
+		fnText := fnBuf.String()
+		var refs []string
+		for _, id := range reKoraIdent.FindAllString(fnText, -1) {
+			if id != name {
+				refs = append(refs, id)
+			}
+		}
+		chunks = append(chunks, rtChunk{
+			name:   name,
+			text:   fnText,
+			refs:   refs,
+			isFunc: true,
+		})
+	}
+	flushRaw()
+	return chunks
+}
+
+func filterRuntimeHeader(hdr, body string) string {
+	chunks := parseRuntimeChunks(hdr)
+	refsByName := make(map[string][]string)
+	for _, ch := range chunks {
+		if ch.isFunc && len(ch.refs) > 0 {
+			refsByName[ch.name] = append(refsByName[ch.name], ch.refs...)
+		}
+	}
+
+	used := make(map[string]bool)
+	var queue []string
+	enqueue := func(id string) {
+		if !used[id] {
+			used[id] = true
+			queue = append(queue, id)
+		}
+	}
+	for _, id := range reKoraIdent.FindAllString(body, -1) {
+		enqueue(id)
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, ref := range refsByName[cur] {
+			enqueue(ref)
+		}
+	}
+
+	var out strings.Builder
+	out.Grow(len(hdr))
+	for _, ch := range chunks {
+		if !ch.isFunc || used[ch.name] {
+			out.WriteString(ch.text)
+		}
+	}
+	return out.String()
 }
 
 type emitter struct {
@@ -154,6 +284,15 @@ func (e *emitter) emitModuleTypes(mod *ir.Module) {
 			case types.Enum:
 				e.emitTypeDecl(types.NewEnum(d.Enum.Name))
 			}
+		}
+	}
+	for _, ext := range mod.Externs {
+		if ext == nil {
+			continue
+		}
+		e.emitTypeDecl(ext.Return)
+		for _, pt := range ext.Params {
+			e.emitTypeDecl(pt)
 		}
 	}
 	for _, fn := range mod.Funcs {
@@ -617,6 +756,25 @@ func (e *emitter) emitParamDecl(p ir.Param) (string, bool) {
 	}
 }
 
+func (e *emitter) emitExternDecl(ext *ir.ExternFunc) {
+	e.b.WriteString("extern ")
+	e.b.WriteString(cType(ext.Return))
+	e.b.WriteByte(' ')
+	e.b.WriteString(ext.Name)
+	e.b.WriteByte('(')
+	if len(ext.Params) == 0 {
+		e.b.WriteString("void")
+	} else {
+		for i, pt := range ext.Params {
+			if i > 0 {
+				e.b.WriteString(", ")
+			}
+			e.b.WriteString(cExternType(pt))
+		}
+	}
+	e.b.WriteString(");\n")
+}
+
 func (e *emitter) emitSignature(fn *ir.Function) {
 	e.b.WriteString(cType(fn.Return))
 	e.b.WriteString(" kora_fn_")
@@ -845,7 +1003,7 @@ func (e *emitter) emitCallStmt(s *ir.CallStmt, indent int) {
 		e.emitIndent(indent + 3)
 		e.b.WriteString("if (kora_lp->data != NULL && kora_lp->len > 0) {\n")
 		e.emitIndent(indent + 4)
-		fmt.Fprintf(e.b, "memcpy(kora_nd, kora_lp->data, kora_checked_mul_size(kora_lp->len, sizeof(%s)));\n", elemCType)
+		fmt.Fprintf(e.b, "kora_memcpy(kora_nd, kora_lp->data, kora_checked_mul_size(kora_lp->len, sizeof(%s)));\n", elemCType)
 		e.emitIndent(indent + 3)
 		e.b.WriteString("}\n")
 		e.emitIndent(indent + 3)
@@ -1240,6 +1398,48 @@ func (e *emitter) emitValue(v ir.Value) {
 	case ir.OpNot:
 		fmt.Fprintf(e.b, "(!%s)", e.tempExpr(v.Left))
 
+	case ir.OpBitAnd:
+		fmt.Fprintf(e.b, "kora_%s_bitand(%s, %s)", v.Type.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
+
+	case ir.OpBitOr:
+		fmt.Fprintf(e.b, "kora_%s_bitor(%s, %s)", v.Type.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
+
+	case ir.OpBitXor:
+		fmt.Fprintf(e.b, "kora_%s_bitxor(%s, %s)", v.Type.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
+
+	case ir.OpBitNot:
+		fmt.Fprintf(e.b, "kora_%s_bitnot(%s)", v.Type.Kind.String(), e.tempExpr(v.Left))
+
+	case ir.OpShl:
+		fmt.Fprintf(e.b, "kora_%s_shl(%s, %s)", v.Type.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
+
+	case ir.OpShr:
+		fmt.Fprintf(e.b, "kora_%s_shr(%s, %s)", v.Type.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
+
+	case ir.OpWrappingAdd:
+		fmt.Fprintf(e.b, "kora_%s_wadd(%s, %s)", v.Type.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
+
+	case ir.OpWrappingSub:
+		fmt.Fprintf(e.b, "kora_%s_wsub(%s, %s)", v.Type.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
+
+	case ir.OpWrappingMul:
+		fmt.Fprintf(e.b, "kora_%s_wmul(%s, %s)", v.Type.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
+
+	case ir.OpSaturatingAdd:
+		fmt.Fprintf(e.b, "kora_%s_sadd(%s, %s)", v.Type.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
+
+	case ir.OpSaturatingSub:
+		fmt.Fprintf(e.b, "kora_%s_ssub(%s, %s)", v.Type.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
+
+	case ir.OpSaturatingMul:
+		fmt.Fprintf(e.b, "kora_%s_smul(%s, %s)", v.Type.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
+
+	case ir.OpMmioRead:
+		fmt.Fprintf(e.b, "kora_mmio_read_%s(%s)", v.Type.Kind.String(), e.tempExpr(v.Left))
+
+	case ir.OpMmioWrite:
+		fmt.Fprintf(e.b, "kora_mmio_write_%s(%s, %s)", v.SrcType.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
+
 	case ir.OpEq:
 		lt := e.tempTypes[v.Left]
 		if lt != nil && lt.Kind == types.Str {
@@ -1440,12 +1640,25 @@ func (e *emitter) emitValue(v ir.Value) {
 		}
 
 	case ir.OpCall:
-		e.b.WriteString("kora_fn_")
-		e.b.WriteString(v.Callee)
+		if v.IsExtern {
+			e.b.WriteString(v.Callee)
+		} else {
+			e.b.WriteString("kora_fn_")
+			e.b.WriteString(v.Callee)
+		}
 		e.b.WriteByte('(')
 		for i, arg := range v.Args {
 			if i > 0 {
 				e.b.WriteString(", ")
+			}
+			argType := e.tempTypes[arg]
+			if v.IsExtern {
+				if argType != nil && argType.Kind == types.Str {
+					fmt.Fprintf(e.b, "%s.data", e.tempExpr(arg))
+				} else {
+					e.b.WriteString(e.tempExpr(arg))
+				}
+				continue
 			}
 			if i < len(v.ArgHasPlace) && v.ArgHasPlace[i] {
 				placeExpr, _ := e.formatPlace(v.ArgPlaces[i])
@@ -1456,7 +1669,6 @@ func (e *emitter) emitValue(v ir.Value) {
 			if i < len(v.ArgModes) {
 				mode = v.ArgModes[i]
 			}
-			argType := e.tempTypes[arg]
 			if mode == ir.PassRead && e.isOwning(argType) {
 				e.b.WriteString(e.tempAddrExpr(arg))
 			} else if mode == ir.PassMut && (argType == nil || argType.Kind != types.Slice) {
@@ -1537,6 +1749,13 @@ func (e *emitter) emitPrint(prefix string, args []ir.TempID) {
 	default:
 		panic(fmt.Sprintf("c11: unsupported %s argument type %s", prefix, typ))
 	}
+}
+
+func cExternType(t *types.Type) string {
+	if t != nil && t.Kind == types.Str {
+		return "const char *"
+	}
+	return cType(t)
 }
 
 func cType(t *types.Type) string {
@@ -1652,11 +1871,11 @@ func formatFloat32(v float32) string {
 	f64 := float64(v)
 	switch {
 	case math.IsNaN(f64):
-		return "NAN"
+		return "((float)kora_nan_f64())"
 	case math.IsInf(f64, 1):
-		return "INFINITY"
+		return "((float)kora_inf_f64())"
 	case math.IsInf(f64, -1):
-		return "(-INFINITY)"
+		return "((float)(-kora_inf_f64()))"
 	case v == 0 && math.Signbit(f64):
 		return "-0.0f"
 	}
@@ -1670,11 +1889,11 @@ func formatFloat32(v float32) string {
 func formatFloat64(v float64) string {
 	switch {
 	case math.IsNaN(v):
-		return "NAN"
+		return "kora_nan_f64()"
 	case math.IsInf(v, 1):
-		return "INFINITY"
+		return "kora_inf_f64()"
 	case math.IsInf(v, -1):
-		return "(-INFINITY)"
+		return "(-kora_inf_f64())"
 	case v == 0 && math.Signbit(v):
 		return "-0.0"
 	}

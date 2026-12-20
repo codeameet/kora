@@ -2,16 +2,102 @@
 #define KORA_RT_H
 
 /* =========================================================================
- * Kora v0.3 Freestanding Core Runtime (Pure Portable ISO C11)
+ * Kora v0.4 Freestanding Core Runtime (Pure Portable ISO C11)
  * Zero GCC/Clang extensions, zero signed overflow or conversion UB.
  * Dynamic allocation (List, String, Arena) is gated behind KORA_USE_ALLOC.
  * ========================================================================= */
 
-#include <math.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#ifdef KORA_FREESTANDING
+_Static_assert(sizeof(double) == sizeof(uint64_t), "kora requires IEEE-754 64-bit double");
+
+static inline int kora_isnan(double x) {
+    union {
+        double f;
+        uint64_t u;
+    } v;
+    v.f = x;
+    return (v.u & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL;
+}
+
+static inline int kora_isinf(double x) {
+    union {
+        double f;
+        uint64_t u;
+    } v;
+    v.f = x;
+    return (v.u & 0x7FFFFFFFFFFFFFFFULL) == 0x7FF0000000000000ULL;
+}
+
+static inline double kora_nan_f64(void) {
+    union {
+        uint64_t u;
+        double f;
+    } v;
+    v.u = 0x7FF8000000000000ULL;
+    return v.f;
+}
+
+static inline double kora_inf_f64(void) {
+    union {
+        uint64_t u;
+        double f;
+    } v;
+    v.u = 0x7FF0000000000000ULL;
+    return v.f;
+}
+
+static inline int kora_memcmp(const void *a, const void *b, size_t n) {
+    const unsigned char *pa = (const unsigned char *)a;
+    const unsigned char *pb = (const unsigned char *)b;
+    for (size_t i = 0; i < n; i++) {
+        if (pa[i] != pb[i]) {
+            return (int)pa[i] - (int)pb[i];
+        }
+    }
+    return 0;
+}
+
+static inline void *kora_memcpy(void *dst, const void *src, size_t n) {
+    unsigned char *pd = (unsigned char *)dst;
+    const unsigned char *ps = (const unsigned char *)src;
+    for (size_t i = 0; i < n; i++) {
+        pd[i] = ps[i];
+    }
+    return dst;
+}
+#else
+#include <math.h>
 #include <string.h>
+
+static inline int kora_isnan(double x) {
+    return isnan(x);
+}
+
+static inline int kora_isinf(double x) {
+    return isinf(x);
+}
+
+static inline double kora_nan_f64(void) {
+    return (double)NAN;
+}
+
+static inline double kora_inf_f64(void) {
+    return (double)INFINITY;
+}
+
+static inline int kora_memcmp(const void *a, const void *b, size_t n) {
+    return memcmp(a, b, n);
+}
+
+static inline void *kora_memcpy(void *dst, const void *src, size_t n) {
+    return memcpy(dst, src, n);
+}
+#endif
 
 typedef struct {
     const char *data;
@@ -430,6 +516,520 @@ static inline uint64_t kora_u64_mod(uint64_t a, uint64_t b) {
 }
 
 /* =========================================================================
+ * Portable Two's-Complement Bit Reconstruction (Zero UB / Impl-Defined)
+ * ========================================================================= */
+
+static inline int8_t kora_u8_to_i8_bits(uint8_t u) {
+    return u <= 127u ? (int8_t)u : (int8_t)((int32_t)u - 256);
+}
+
+static inline int16_t kora_u16_to_i16_bits(uint16_t u) {
+    return u <= 32767u ? (int16_t)u : (int16_t)((int32_t)u - 65536);
+}
+
+static inline int32_t kora_u32_to_i32_bits(uint32_t u) {
+    return u <= 2147483647u ? (int32_t)u : (int32_t)((int64_t)u - 4294967296LL);
+}
+
+static inline int64_t kora_u64_to_i64_bits(uint64_t u) {
+    return u <= 9223372036854775807ULL ? (int64_t)u : -(int64_t)((uint64_t)(~u)) - 1LL;
+}
+
+/* =========================================================================
+ * Bitwise Operators & Safe Shifts (All Integer Widths)
+ * ========================================================================= */
+
+static inline uint8_t kora_u8_bitand(uint8_t a, uint8_t b) { return (uint8_t)((uint32_t)a & (uint32_t)b); }
+static inline uint8_t kora_u8_bitor(uint8_t a, uint8_t b) { return (uint8_t)((uint32_t)a | (uint32_t)b); }
+static inline uint8_t kora_u8_bitxor(uint8_t a, uint8_t b) { return (uint8_t)((uint32_t)a ^ (uint32_t)b); }
+static inline uint8_t kora_u8_bitnot(uint8_t a) { return (uint8_t)(~(uint32_t)a); }
+static inline uint8_t kora_u8_shl(uint8_t a, uint8_t b) {
+    if (b >= 8u) {
+        kora_trap("shift amount out of range");
+    }
+    return (uint8_t)((uint32_t)a << (unsigned)b);
+}
+static inline uint8_t kora_u8_shr(uint8_t a, uint8_t b) {
+    if (b >= 8u) {
+        kora_trap("shift amount out of range");
+    }
+    return (uint8_t)((uint32_t)a >> (unsigned)b);
+}
+
+static inline uint16_t kora_u16_bitand(uint16_t a, uint16_t b) { return (uint16_t)((uint32_t)a & (uint32_t)b); }
+static inline uint16_t kora_u16_bitor(uint16_t a, uint16_t b) { return (uint16_t)((uint32_t)a | (uint32_t)b); }
+static inline uint16_t kora_u16_bitxor(uint16_t a, uint16_t b) { return (uint16_t)((uint32_t)a ^ (uint32_t)b); }
+static inline uint16_t kora_u16_bitnot(uint16_t a) { return (uint16_t)(~(uint32_t)a); }
+static inline uint16_t kora_u16_shl(uint16_t a, uint16_t b) {
+    if (b >= 16u) {
+        kora_trap("shift amount out of range");
+    }
+    return (uint16_t)((uint32_t)a << (unsigned)b);
+}
+static inline uint16_t kora_u16_shr(uint16_t a, uint16_t b) {
+    if (b >= 16u) {
+        kora_trap("shift amount out of range");
+    }
+    return (uint16_t)((uint32_t)a >> (unsigned)b);
+}
+
+static inline uint32_t kora_u32_bitand(uint32_t a, uint32_t b) { return a & b; }
+static inline uint32_t kora_u32_bitor(uint32_t a, uint32_t b) { return a | b; }
+static inline uint32_t kora_u32_bitxor(uint32_t a, uint32_t b) { return a ^ b; }
+static inline uint32_t kora_u32_bitnot(uint32_t a) { return ~a; }
+static inline uint32_t kora_u32_shl(uint32_t a, uint32_t b) {
+    if (b >= 32u) {
+        kora_trap("shift amount out of range");
+    }
+    return a << (unsigned)b;
+}
+static inline uint32_t kora_u32_shr(uint32_t a, uint32_t b) {
+    if (b >= 32u) {
+        kora_trap("shift amount out of range");
+    }
+    return a >> (unsigned)b;
+}
+
+static inline uint64_t kora_u64_bitand(uint64_t a, uint64_t b) { return a & b; }
+static inline uint64_t kora_u64_bitor(uint64_t a, uint64_t b) { return a | b; }
+static inline uint64_t kora_u64_bitxor(uint64_t a, uint64_t b) { return a ^ b; }
+static inline uint64_t kora_u64_bitnot(uint64_t a) { return ~a; }
+static inline uint64_t kora_u64_shl(uint64_t a, uint64_t b) {
+    if (b >= 64ULL) {
+        kora_trap("shift amount out of range");
+    }
+    return a << (unsigned)b;
+}
+static inline uint64_t kora_u64_shr(uint64_t a, uint64_t b) {
+    if (b >= 64ULL) {
+        kora_trap("shift amount out of range");
+    }
+    return a >> (unsigned)b;
+}
+
+static inline int8_t kora_i8_bitand(int8_t a, int8_t b) {
+    return kora_u8_to_i8_bits(kora_u8_bitand((uint8_t)a, (uint8_t)b));
+}
+static inline int8_t kora_i8_bitor(int8_t a, int8_t b) {
+    return kora_u8_to_i8_bits(kora_u8_bitor((uint8_t)a, (uint8_t)b));
+}
+static inline int8_t kora_i8_bitxor(int8_t a, int8_t b) {
+    return kora_u8_to_i8_bits(kora_u8_bitxor((uint8_t)a, (uint8_t)b));
+}
+static inline int8_t kora_i8_bitnot(int8_t a) {
+    return kora_u8_to_i8_bits(kora_u8_bitnot((uint8_t)a));
+}
+static inline int8_t kora_i8_shl(int8_t a, int8_t b) {
+    if (b < 0 || b >= 8) {
+        kora_trap("shift amount out of range");
+    }
+    return kora_u8_to_i8_bits((uint8_t)((uint32_t)(uint8_t)a << (unsigned)b));
+}
+static inline int8_t kora_i8_shr(int8_t a, int8_t b) {
+    if (b < 0 || b >= 8) {
+        kora_trap("shift amount out of range");
+    }
+    if (b == 0 || a >= 0) {
+        return kora_u8_to_i8_bits((uint8_t)((uint32_t)(uint8_t)a >> (unsigned)b));
+    }
+    uint8_t mask = (uint8_t)((uint32_t)0xFFu << (unsigned)(8 - b));
+    return kora_u8_to_i8_bits((uint8_t)(((uint32_t)(uint8_t)a >> (unsigned)b) | (uint32_t)mask));
+}
+
+static inline int16_t kora_i16_bitand(int16_t a, int16_t b) {
+    return kora_u16_to_i16_bits(kora_u16_bitand((uint16_t)a, (uint16_t)b));
+}
+static inline int16_t kora_i16_bitor(int16_t a, int16_t b) {
+    return kora_u16_to_i16_bits(kora_u16_bitor((uint16_t)a, (uint16_t)b));
+}
+static inline int16_t kora_i16_bitxor(int16_t a, int16_t b) {
+    return kora_u16_to_i16_bits(kora_u16_bitxor((uint16_t)a, (uint16_t)b));
+}
+static inline int16_t kora_i16_bitnot(int16_t a) {
+    return kora_u16_to_i16_bits(kora_u16_bitnot((uint16_t)a));
+}
+static inline int16_t kora_i16_shl(int16_t a, int16_t b) {
+    if (b < 0 || b >= 16) {
+        kora_trap("shift amount out of range");
+    }
+    return kora_u16_to_i16_bits((uint16_t)((uint32_t)(uint16_t)a << (unsigned)b));
+}
+static inline int16_t kora_i16_shr(int16_t a, int16_t b) {
+    if (b < 0 || b >= 16) {
+        kora_trap("shift amount out of range");
+    }
+    if (b == 0 || a >= 0) {
+        return kora_u16_to_i16_bits((uint16_t)((uint32_t)(uint16_t)a >> (unsigned)b));
+    }
+    uint16_t mask = (uint16_t)((uint32_t)0xFFFFu << (unsigned)(16 - b));
+    return kora_u16_to_i16_bits((uint16_t)(((uint32_t)(uint16_t)a >> (unsigned)b) | (uint32_t)mask));
+}
+
+static inline int32_t kora_i32_bitand(int32_t a, int32_t b) {
+    return kora_u32_to_i32_bits((uint32_t)a & (uint32_t)b);
+}
+static inline int32_t kora_i32_bitor(int32_t a, int32_t b) {
+    return kora_u32_to_i32_bits((uint32_t)a | (uint32_t)b);
+}
+static inline int32_t kora_i32_bitxor(int32_t a, int32_t b) {
+    return kora_u32_to_i32_bits((uint32_t)a ^ (uint32_t)b);
+}
+static inline int32_t kora_i32_bitnot(int32_t a) {
+    return kora_u32_to_i32_bits(~(uint32_t)a);
+}
+static inline int32_t kora_i32_shl(int32_t a, int32_t b) {
+    if (b < 0 || b >= 32) {
+        kora_trap("shift amount out of range");
+    }
+    return kora_u32_to_i32_bits((uint32_t)a << (unsigned)b);
+}
+static inline int32_t kora_i32_shr(int32_t a, int32_t b) {
+    if (b < 0 || b >= 32) {
+        kora_trap("shift amount out of range");
+    }
+    if (b == 0 || a >= 0) {
+        return kora_u32_to_i32_bits((uint32_t)a >> (unsigned)b);
+    }
+    uint32_t mask = (~(uint32_t)0) << (unsigned)(32 - b);
+    return kora_u32_to_i32_bits(((uint32_t)a >> (unsigned)b) | mask);
+}
+
+static inline int64_t kora_i64_bitand(int64_t a, int64_t b) {
+    return kora_u64_to_i64_bits((uint64_t)a & (uint64_t)b);
+}
+static inline int64_t kora_i64_bitor(int64_t a, int64_t b) {
+    return kora_u64_to_i64_bits((uint64_t)a | (uint64_t)b);
+}
+static inline int64_t kora_i64_bitxor(int64_t a, int64_t b) {
+    return kora_u64_to_i64_bits((uint64_t)a ^ (uint64_t)b);
+}
+static inline int64_t kora_i64_bitnot(int64_t a) {
+    return kora_u64_to_i64_bits(~(uint64_t)a);
+}
+static inline int64_t kora_i64_shl(int64_t a, int64_t b) {
+    if (b < 0 || b >= 64) {
+        kora_trap("shift amount out of range");
+    }
+    return kora_u64_to_i64_bits((uint64_t)a << (unsigned)b);
+}
+static inline int64_t kora_i64_shr(int64_t a, int64_t b) {
+    if (b < 0 || b >= 64) {
+        kora_trap("shift amount out of range");
+    }
+    if (b == 0 || a >= 0) {
+        return kora_u64_to_i64_bits((uint64_t)a >> (unsigned)b);
+    }
+    uint64_t mask = (~(uint64_t)0) << (unsigned)(64 - b);
+    return kora_u64_to_i64_bits(((uint64_t)a >> (unsigned)b) | mask);
+}
+
+/* =========================================================================
+ * Wrapping Arithmetic (All Integer Widths, Exact Two's-Complement)
+ * ========================================================================= */
+
+static inline uint8_t kora_u8_wadd(uint8_t a, uint8_t b) { return (uint8_t)((uint32_t)a + (uint32_t)b); }
+static inline uint8_t kora_u8_wsub(uint8_t a, uint8_t b) { return (uint8_t)((uint32_t)a - (uint32_t)b); }
+static inline uint8_t kora_u8_wmul(uint8_t a, uint8_t b) { return (uint8_t)((uint32_t)a * (uint32_t)b); }
+
+static inline uint16_t kora_u16_wadd(uint16_t a, uint16_t b) { return (uint16_t)((uint32_t)a + (uint32_t)b); }
+static inline uint16_t kora_u16_wsub(uint16_t a, uint16_t b) { return (uint16_t)((uint32_t)a - (uint32_t)b); }
+static inline uint16_t kora_u16_wmul(uint16_t a, uint16_t b) { return (uint16_t)((uint32_t)a * (uint32_t)b); }
+
+static inline uint32_t kora_u32_wadd(uint32_t a, uint32_t b) { return (uint32_t)(a + b); }
+static inline uint32_t kora_u32_wsub(uint32_t a, uint32_t b) { return (uint32_t)(a - b); }
+static inline uint32_t kora_u32_wmul(uint32_t a, uint32_t b) { return (uint32_t)(a * b); }
+
+static inline uint64_t kora_u64_wadd(uint64_t a, uint64_t b) { return (uint64_t)(a + b); }
+static inline uint64_t kora_u64_wsub(uint64_t a, uint64_t b) { return (uint64_t)(a - b); }
+static inline uint64_t kora_u64_wmul(uint64_t a, uint64_t b) { return (uint64_t)(a * b); }
+
+static inline int8_t kora_i8_wadd(int8_t a, int8_t b) {
+    return kora_u8_to_i8_bits(kora_u8_wadd((uint8_t)a, (uint8_t)b));
+}
+static inline int8_t kora_i8_wsub(int8_t a, int8_t b) {
+    return kora_u8_to_i8_bits(kora_u8_wsub((uint8_t)a, (uint8_t)b));
+}
+static inline int8_t kora_i8_wmul(int8_t a, int8_t b) {
+    return kora_u8_to_i8_bits(kora_u8_wmul((uint8_t)a, (uint8_t)b));
+}
+
+static inline int16_t kora_i16_wadd(int16_t a, int16_t b) {
+    return kora_u16_to_i16_bits(kora_u16_wadd((uint16_t)a, (uint16_t)b));
+}
+static inline int16_t kora_i16_wsub(int16_t a, int16_t b) {
+    return kora_u16_to_i16_bits(kora_u16_wsub((uint16_t)a, (uint16_t)b));
+}
+static inline int16_t kora_i16_wmul(int16_t a, int16_t b) {
+    return kora_u16_to_i16_bits(kora_u16_wmul((uint16_t)a, (uint16_t)b));
+}
+
+static inline int32_t kora_i32_wadd(int32_t a, int32_t b) {
+    return kora_u32_to_i32_bits(kora_u32_wadd((uint32_t)a, (uint32_t)b));
+}
+static inline int32_t kora_i32_wsub(int32_t a, int32_t b) {
+    return kora_u32_to_i32_bits(kora_u32_wsub((uint32_t)a, (uint32_t)b));
+}
+static inline int32_t kora_i32_wmul(int32_t a, int32_t b) {
+    return kora_u32_to_i32_bits(kora_u32_wmul((uint32_t)a, (uint32_t)b));
+}
+
+static inline int64_t kora_i64_wadd(int64_t a, int64_t b) {
+    return kora_u64_to_i64_bits(kora_u64_wadd((uint64_t)a, (uint64_t)b));
+}
+static inline int64_t kora_i64_wsub(int64_t a, int64_t b) {
+    return kora_u64_to_i64_bits(kora_u64_wsub((uint64_t)a, (uint64_t)b));
+}
+static inline int64_t kora_i64_wmul(int64_t a, int64_t b) {
+    return kora_u64_to_i64_bits(kora_u64_wmul((uint64_t)a, (uint64_t)b));
+}
+
+/* =========================================================================
+ * Saturating Arithmetic (All Integer Widths, Clamped to [MIN, MAX])
+ * ========================================================================= */
+
+static inline uint8_t kora_u8_sadd(uint8_t a, uint8_t b) {
+    uint64_t r = (uint64_t)a + (uint64_t)b;
+    return r > UINT8_MAX ? (uint8_t)UINT8_MAX : (uint8_t)r;
+}
+static inline uint8_t kora_u8_ssub(uint8_t a, uint8_t b) {
+    return b > a ? (uint8_t)0 : (uint8_t)(a - b);
+}
+static inline uint8_t kora_u8_smul(uint8_t a, uint8_t b) {
+    uint64_t r = (uint64_t)a * (uint64_t)b;
+    return r > UINT8_MAX ? (uint8_t)UINT8_MAX : (uint8_t)r;
+}
+
+static inline uint16_t kora_u16_sadd(uint16_t a, uint16_t b) {
+    uint64_t r = (uint64_t)a + (uint64_t)b;
+    return r > UINT16_MAX ? (uint16_t)UINT16_MAX : (uint16_t)r;
+}
+static inline uint16_t kora_u16_ssub(uint16_t a, uint16_t b) {
+    return b > a ? (uint16_t)0 : (uint16_t)(a - b);
+}
+static inline uint16_t kora_u16_smul(uint16_t a, uint16_t b) {
+    uint64_t r = (uint64_t)a * (uint64_t)b;
+    return r > UINT16_MAX ? (uint16_t)UINT16_MAX : (uint16_t)r;
+}
+
+static inline uint32_t kora_u32_sadd(uint32_t a, uint32_t b) {
+    uint64_t r = (uint64_t)a + (uint64_t)b;
+    return r > UINT32_MAX ? UINT32_MAX : (uint32_t)r;
+}
+static inline uint32_t kora_u32_ssub(uint32_t a, uint32_t b) {
+    return b > a ? 0u : (uint32_t)(a - b);
+}
+static inline uint32_t kora_u32_smul(uint32_t a, uint32_t b) {
+    uint64_t r = (uint64_t)a * (uint64_t)b;
+    return r > UINT32_MAX ? UINT32_MAX : (uint32_t)r;
+}
+
+static inline uint64_t kora_u64_sadd(uint64_t a, uint64_t b) {
+    if (b > UINT64_MAX - a) {
+        return UINT64_MAX;
+    }
+    return a + b;
+}
+static inline uint64_t kora_u64_ssub(uint64_t a, uint64_t b) {
+    if (b > a) {
+        return 0ULL;
+    }
+    return a - b;
+}
+static inline uint64_t kora_u64_smul(uint64_t a, uint64_t b) {
+    if (a != 0ULL && b > UINT64_MAX / a) {
+        return UINT64_MAX;
+    }
+    return a * b;
+}
+
+static inline int8_t kora_i8_sadd(int8_t a, int8_t b) {
+    int64_t r = (int64_t)a + (int64_t)b;
+    if (r > INT8_MAX) {
+        return INT8_MAX;
+    }
+    if (r < INT8_MIN) {
+        return INT8_MIN;
+    }
+    return (int8_t)r;
+}
+static inline int8_t kora_i8_ssub(int8_t a, int8_t b) {
+    int64_t r = (int64_t)a - (int64_t)b;
+    if (r > INT8_MAX) {
+        return INT8_MAX;
+    }
+    if (r < INT8_MIN) {
+        return INT8_MIN;
+    }
+    return (int8_t)r;
+}
+static inline int8_t kora_i8_smul(int8_t a, int8_t b) {
+    int64_t r = (int64_t)a * (int64_t)b;
+    if (r > INT8_MAX) {
+        return INT8_MAX;
+    }
+    if (r < INT8_MIN) {
+        return INT8_MIN;
+    }
+    return (int8_t)r;
+}
+
+static inline int16_t kora_i16_sadd(int16_t a, int16_t b) {
+    int64_t r = (int64_t)a + (int64_t)b;
+    if (r > INT16_MAX) {
+        return INT16_MAX;
+    }
+    if (r < INT16_MIN) {
+        return INT16_MIN;
+    }
+    return (int16_t)r;
+}
+static inline int16_t kora_i16_ssub(int16_t a, int16_t b) {
+    int64_t r = (int64_t)a - (int64_t)b;
+    if (r > INT16_MAX) {
+        return INT16_MAX;
+    }
+    if (r < INT16_MIN) {
+        return INT16_MIN;
+    }
+    return (int16_t)r;
+}
+static inline int16_t kora_i16_smul(int16_t a, int16_t b) {
+    int64_t r = (int64_t)a * (int64_t)b;
+    if (r > INT16_MAX) {
+        return INT16_MAX;
+    }
+    if (r < INT16_MIN) {
+        return INT16_MIN;
+    }
+    return (int16_t)r;
+}
+
+static inline int32_t kora_i32_sadd(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a + (int64_t)b;
+    if (r > INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (r < INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (int32_t)r;
+}
+static inline int32_t kora_i32_ssub(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a - (int64_t)b;
+    if (r > INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (r < INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (int32_t)r;
+}
+static inline int32_t kora_i32_smul(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a * (int64_t)b;
+    if (r > INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (r < INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (int32_t)r;
+}
+
+static inline int64_t kora_i64_sadd(int64_t a, int64_t b) {
+    if (b > 0 && a > INT64_MAX - b) {
+        return INT64_MAX;
+    }
+    if (b < 0 && a < INT64_MIN - b) {
+        return INT64_MIN;
+    }
+    return a + b;
+}
+static inline int64_t kora_i64_ssub(int64_t a, int64_t b) {
+    if (b < 0 && a > INT64_MAX + b) {
+        return INT64_MAX;
+    }
+    if (b > 0 && a < INT64_MIN + b) {
+        return INT64_MIN;
+    }
+    return a - b;
+}
+static inline int64_t kora_i64_smul(int64_t a, int64_t b) {
+    if (a == 0 || b == 0) {
+        return 0;
+    }
+    if (a > 0) {
+        if (b > 0) {
+            if (a > INT64_MAX / b) {
+                return INT64_MAX;
+            }
+        } else {
+            if (b < INT64_MIN / a) {
+                return INT64_MIN;
+            }
+        }
+    } else {
+        if (b > 0) {
+            if (a < INT64_MIN / b) {
+                return INT64_MIN;
+            }
+        } else {
+            if (a < INT64_MAX / b) {
+                return INT64_MAX;
+            }
+        }
+    }
+    return a * b;
+}
+
+/* =========================================================================
+ * Safe Volatile MMIO Register Accessors (Null & Alignment Checked)
+ * ========================================================================= */
+
+static inline void kora_mmio_check_addr(uint64_t addr, uint64_t align) {
+    if (addr == 0ULL) {
+        kora_trap("null mmio address");
+    }
+#if UINTPTR_MAX < UINT64_MAX
+    if (addr > (uint64_t)UINTPTR_MAX) {
+        kora_trap("mmio address out of range");
+    }
+#endif
+    if (align > 1ULL && (addr & (align - 1ULL)) != 0ULL) {
+        kora_trap("unaligned mmio address");
+    }
+}
+
+static inline uint8_t kora_mmio_read_u8(uint64_t addr) {
+    kora_mmio_check_addr(addr, 1ULL);
+    return *(volatile uint8_t *)(uintptr_t)addr;
+}
+
+static inline void kora_mmio_write_u8(uint64_t addr, uint8_t val) {
+    kora_mmio_check_addr(addr, 1ULL);
+    *(volatile uint8_t *)(uintptr_t)addr = val;
+}
+
+static inline uint16_t kora_mmio_read_u16(uint64_t addr) {
+    kora_mmio_check_addr(addr, 2ULL);
+    return *(volatile uint16_t *)(uintptr_t)addr;
+}
+
+static inline void kora_mmio_write_u16(uint64_t addr, uint16_t val) {
+    kora_mmio_check_addr(addr, 2ULL);
+    *(volatile uint16_t *)(uintptr_t)addr = val;
+}
+
+static inline uint32_t kora_mmio_read_u32(uint64_t addr) {
+    kora_mmio_check_addr(addr, 4ULL);
+    return *(volatile uint32_t *)(uintptr_t)addr;
+}
+
+static inline void kora_mmio_write_u32(uint64_t addr, uint32_t val) {
+    kora_mmio_check_addr(addr, 4ULL);
+    *(volatile uint32_t *)(uintptr_t)addr = val;
+}
+
+/* =========================================================================
  * Bounds Checks (arrays and slices)
  * ========================================================================= */
 
@@ -553,56 +1153,56 @@ static inline uint32_t kora_u64_to_u32(uint64_t x) {
  * ========================================================================= */
 
 static inline int8_t kora_f64_to_i8(double x) {
-    if (isnan(x) || isinf(x) || x < -128.0 || x > 127.0) {
+    if (kora_isnan(x) || kora_isinf(x) || x < -128.0 || x > 127.0) {
         kora_trap("float to i8 conversion out of range");
     }
     return (int8_t)x;
 }
 
 static inline int16_t kora_f64_to_i16(double x) {
-    if (isnan(x) || isinf(x) || x < -32768.0 || x > 32767.0) {
+    if (kora_isnan(x) || kora_isinf(x) || x < -32768.0 || x > 32767.0) {
         kora_trap("float to i16 conversion out of range");
     }
     return (int16_t)x;
 }
 
 static inline int32_t kora_f64_to_i32(double x) {
-    if (isnan(x) || isinf(x) || x < -2147483648.0 || x > 2147483647.0) {
+    if (kora_isnan(x) || kora_isinf(x) || x < -2147483648.0 || x > 2147483647.0) {
         kora_trap("float to i32 conversion out of range");
     }
     return (int32_t)x;
 }
 
 static inline int64_t kora_f64_to_i64(double x) {
-    if (isnan(x) || isinf(x) || x < -9223372036854775808.0 || x >= 9223372036854775808.0) {
+    if (kora_isnan(x) || kora_isinf(x) || x < -9223372036854775808.0 || x >= 9223372036854775808.0) {
         kora_trap("float to i64 conversion out of range");
     }
     return (int64_t)x;
 }
 
 static inline uint8_t kora_f64_to_u8(double x) {
-    if (isnan(x) || isinf(x) || x < 0.0 || x > 255.0) {
+    if (kora_isnan(x) || kora_isinf(x) || x < 0.0 || x > 255.0) {
         kora_trap("float to u8 conversion out of range");
     }
     return (uint8_t)x;
 }
 
 static inline uint16_t kora_f64_to_u16(double x) {
-    if (isnan(x) || isinf(x) || x < 0.0 || x > 65535.0) {
+    if (kora_isnan(x) || kora_isinf(x) || x < 0.0 || x > 65535.0) {
         kora_trap("float to u16 conversion out of range");
     }
     return (uint16_t)x;
 }
 
 static inline uint32_t kora_f64_to_u32(double x) {
-    if (isnan(x) || isinf(x) || x < 0.0 || x > 4294967295.0) {
+    if (kora_isnan(x) || kora_isinf(x) || x < 0.0 || x > 4294967295.0) {
         kora_trap("float to u32 conversion out of range");
     }
     return (uint32_t)x;
 }
 
 static inline uint64_t kora_f64_to_u64(double x) {
-    if (isnan(x) || isinf(x) || x < 0.0 || x >= 18446744073709551616.0) {
+    if (kora_isnan(x) || kora_isinf(x) || x < 0.0 || x >= 18446744073709551616.0) {
         kora_trap("float to u64 conversion out of range");
     }
     return (uint64_t)x;
@@ -615,7 +1215,7 @@ static inline bool kora_str_eq(kora_str a, kora_str b) {
     if (a.len == 0) {
         return true;
     }
-    return memcmp(a.data, b.data, a.len) == 0;
+    return kora_memcmp(a.data, b.data, a.len) == 0;
 }
 
 /* =========================================================================
@@ -735,7 +1335,7 @@ static inline void kora_string_reserve(kora_string *s, size_t needed) {
     if (s->arena != NULL) {
         char *new_data = (char *)kora_arena_alloc_bytes(s->arena, new_cap);
         if (s->data != NULL && s->len > 0) {
-            memcpy(new_data, s->data, s->len);
+            kora_memcpy(new_data, s->data, s->len);
         }
         s->data = new_data;
         s->cap = new_cap;
@@ -751,7 +1351,7 @@ static inline kora_string kora_string_from_str(kora_str view, kora_arena *arena)
         return s;
     }
     kora_string_reserve(&s, view.len);
-    memcpy(s.data, view.data, view.len);
+    kora_memcpy(s.data, view.data, view.len);
     s.data[view.len] = '\0';
     s.len = view.len;
     return s;
@@ -766,7 +1366,7 @@ static inline void kora_string_push_str(kora_string *dst, kora_str part) {
     }
     size_t new_len = dst->len + part.len;
     kora_string_reserve(dst, new_len);
-    memcpy(dst->data + dst->len, part.data, part.len);
+    kora_memcpy(dst->data + dst->len, part.data, part.len);
     dst->len = new_len;
     dst->data[new_len] = '\0';
 }
@@ -792,7 +1392,7 @@ static inline bool kora_string_eq(kora_string a, kora_string b) {
     if (a.len == 0) {
         return true;
     }
-    return memcmp(a.data, b.data, a.len) == 0;
+    return kora_memcmp(a.data, b.data, a.len) == 0;
 }
 
 static inline void kora_drop_String(kora_string *s) {

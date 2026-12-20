@@ -719,16 +719,16 @@ int main(void) {
     /* Float -> Int raw bound traps */
     EXPECT_TRAP("f->u8 -0.5", kora_f64_to_u8(-0.5));
     EXPECT_TRAP("f->u8 255.9", kora_f64_to_u8(255.9));
-    EXPECT_TRAP("f->u8 NaN", kora_f64_to_u8(NAN));
-    EXPECT_TRAP("f->u8 +Inf", kora_f64_to_u8(INFINITY));
+    EXPECT_TRAP("f->u8 NaN", kora_f64_to_u8(kora_nan_f64()));
+    EXPECT_TRAP("f->u8 +Inf", kora_f64_to_u8(kora_inf_f64()));
     EXPECT_TRAP("f->u16 -0.1", kora_f64_to_u16(-0.1));
     EXPECT_TRAP("f->u16 65535.5", kora_f64_to_u16(65535.5));
     EXPECT_TRAP("f->u32 -0.5", kora_f64_to_u32(-0.5));
     EXPECT_TRAP("f->u32 4294967295.5", kora_f64_to_u32(4294967295.5));
     EXPECT_TRAP("f->u64 -0.5", kora_f64_to_u64(-0.5));
     EXPECT_TRAP("f->u64 2^64", kora_f64_to_u64(18446744073709551616.0));
-    EXPECT_TRAP("f->u64 NaN", kora_f64_to_u64(NAN));
-    EXPECT_TRAP("f->u64 +Inf", kora_f64_to_u64(INFINITY));
+    EXPECT_TRAP("f->u64 NaN", kora_f64_to_u64(kora_nan_f64()));
+    EXPECT_TRAP("f->u64 +Inf", kora_f64_to_u64(kora_inf_f64()));
     EXPECT_TRAP("f->i8 -128.5", kora_f64_to_i8(-128.5));
     EXPECT_TRAP("f->i8 127.5", kora_f64_to_i8(127.5));
     EXPECT_TRAP("f->i16 -32768.5", kora_f64_to_i16(-32768.5));
@@ -737,9 +737,9 @@ int main(void) {
     EXPECT_TRAP("f->i32 2147483647.5", kora_f64_to_i32(2147483647.5));
     EXPECT_TRAP("f->i64 +2^63", kora_f64_to_i64(9223372036854775808.0));
     EXPECT_TRAP("f->i64 -2^63-2048", kora_f64_to_i64(-9223372036854775808.0 - 2048.0));
-    EXPECT_TRAP("f->i64 NaN", kora_f64_to_i64(NAN));
-    EXPECT_TRAP("f->i64 +Inf", kora_f64_to_i64(INFINITY));
-    EXPECT_TRAP("f->i64 -Inf", kora_f64_to_i64(-INFINITY));
+    EXPECT_TRAP("f->i64 NaN", kora_f64_to_i64(kora_nan_f64()));
+    EXPECT_TRAP("f->i64 +Inf", kora_f64_to_i64(kora_inf_f64()));
+    EXPECT_TRAP("f->i64 -Inf", kora_f64_to_i64(-kora_inf_f64()));
 
     /* Bounds traps */
     EXPECT_TRAP("idx -1", kora_check_index(-1, 3));
@@ -1196,13 +1196,10 @@ func TestV03V02ProgramHasNoUseAlloc(t *testing.T) {
 		t.Fatalf("v02_freestanding.kora must not emit #define KORA_USE_ALLOC")
 	}
 	// Verify freestanding link succeeds with ZERO allocator hooks (only kora_trap + kora_write_bytes).
-	mainIdx := strings.LastIndex(cSrc, "int main(void) {")
-	if mainIdx < 0 {
-		t.Fatalf("could not locate generated int main(void)")
-	}
+	// Because KORA_FREESTANDING omits the generated hosted int main(void), cSrc embeds directly.
 	fsHarness := `#define KORA_FREESTANDING 1
 #include <stdlib.h>
-` + cSrc[:mainIdx] + `
+` + cSrc + `
 _Noreturn void kora_trap(const char *msg) { (void)msg; exit(1); }
 void kora_write_bytes(const char *ptr, size_t len) { (void)ptr; (void)len; }
 int main(void) {
@@ -1221,6 +1218,7 @@ func TestV03ArenaOOMAndSizeOverflowTraps(t *testing.T) {
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static jmp_buf trap_env;
 static const char *last_msg = NULL;
@@ -1657,13 +1655,7 @@ fn main() {
 	if !strings.Contains(cSrc, "#define KORA_USE_ALLOC 1") {
 		t.Fatalf("expected #define KORA_USE_ALLOC 1 in emitted C")
 	}
-	// Strip generated `int main(void) { ... }` so our freestanding tracking harness owns main().
-	mainIdx := strings.LastIndex(cSrc, "int main(void) {")
-	if mainIdx < 0 {
-		t.Fatalf("could not locate generated int main(void)")
-	}
-	cBody := cSrc[:mainIdx]
-
+	// KORA_FREESTANDING omits the generated hosted int main(void), so our tracking harness owns main().
 	harness := `#define KORA_FREESTANDING 1
 #include <assert.h>
 #include <stdio.h>
@@ -1759,7 +1751,7 @@ void kora_free(void *ptr) {
     free(ptr);
 }
 
-` + cBody + `
+` + cSrc + `
 int main(void) {
     kora_fn_main();
     if (g_alloc_count == 0) {
@@ -1778,5 +1770,558 @@ int main(void) {
 	stdout, _ := zigCompileAndRun(t, "v03_leak_free", map[string]string{"out.c": harness})
 	if strings.TrimSpace(stdout) != "leak-free" {
 		t.Fatalf("unexpected output: %q", stdout)
+	}
+}
+
+func TestV04BitwiseShiftsWrappingSaturating(t *testing.T) {
+	// 1. Exhaustive pure freestanding C11 runtime tests including OOB shift traps.
+	harness := `#define KORA_FREESTANDING 1
+#include "kora_rt.h"
+#include <assert.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <string.h>
+
+static jmp_buf trap_env;
+static const char *last_msg = NULL;
+
+_Noreturn void kora_trap(const char *msg) {
+    last_msg = msg;
+    longjmp(trap_env, 1);
+}
+
+void kora_write_bytes(const char *ptr, size_t len) {
+    (void)ptr;
+    (void)len;
+}
+
+#define EXPECT_TRAP(label, expr, want) do { \
+    last_msg = NULL; \
+    if (setjmp(trap_env) == 0) { \
+        volatile uint64_t _r = (uint64_t)(expr); \
+        (void)_r; \
+        fprintf(stderr, "EXPECTED TRAP FAILED: %s\n", label); \
+        return 1; \
+    } \
+    assert(last_msg != NULL && strstr(last_msg, want) != NULL); \
+} while (0)
+
+int main(void) {
+    /* Freestanding NaN/Inf/memcmp/memcpy fallbacks */
+    assert(kora_isnan(kora_nan_f64()));
+    assert(!kora_isinf(kora_nan_f64()));
+    assert(kora_isinf(kora_inf_f64()));
+    assert(kora_isinf(-kora_inf_f64()));
+    assert(!kora_isnan(kora_inf_f64()));
+    assert(!kora_isnan(0.0));
+    assert(!kora_isinf(0.0));
+    char src_buf[4] = { 'k', 'o', 'r', 'a' };
+    char dst_buf[4] = { 0, 0, 0, 0 };
+    kora_memcpy(dst_buf, src_buf, 4);
+    assert(kora_memcmp(dst_buf, src_buf, 4) == 0);
+    dst_buf[3] = 'b';
+    assert(kora_memcmp(dst_buf, src_buf, 4) > 0);
+    assert(kora_memcmp(src_buf, dst_buf, 4) < 0);
+    assert(kora_memcmp(NULL, NULL, 0) == 0);
+    kora_memcpy(NULL, NULL, 0);
+
+    /* Bitwise &, |, ^, ~ across all widths */
+    assert(kora_u8_bitand(0xF0u, 0x3Cu) == 0x30u);
+    assert(kora_u8_bitor(0xF0u, 0x0Fu) == 0xFFu);
+    assert(kora_u8_bitxor(0xAAu, 0xFFu) == 0x55u);
+    assert(kora_u8_bitnot(0x0Fu) == 0xF0u);
+    assert(kora_u8_bitnot(0u) == 0xFFu);
+
+    assert(kora_u16_bitand(0xFF00u, 0x0FF0u) == 0x0F00u);
+    assert(kora_u16_bitor(0x1200u, 0x0034u) == 0x1234u);
+    assert(kora_u16_bitxor(0xFFFFu, 0x0F0Fu) == 0xF0F0u);
+    assert(kora_u16_bitnot(0x00FFu) == 0xFF00u);
+
+    assert(kora_u32_bitnot(0x0F0F0F0Fu) == 0xF0F0F0F0u);
+    assert(kora_u64_bitnot(0x0000FFFF0000FFFFULL) == 0xFFFF0000FFFF0000ULL);
+
+    assert(kora_i8_bitnot(0) == -1);
+    assert(kora_i8_bitnot(-1) == 0);
+    assert(kora_i8_bitnot(127) == -128);
+    assert(kora_i8_bitnot(-128) == 127);
+    assert(kora_i8_bitand(-1, 0x55) == 0x55);
+    assert(kora_i8_bitor(-128, 1) == -127);
+    assert(kora_i8_bitxor(-1, -1) == 0);
+
+    assert(kora_i16_bitnot(-32768) == 32767);
+    assert(kora_i32_bitnot(INT32_MIN) == INT32_MAX);
+    assert(kora_i64_bitnot(INT64_MIN) == INT64_MAX);
+    assert(kora_i64_bitnot(INT64_MAX) == INT64_MIN);
+
+    /* Portable two's-complement reconstruction */
+    assert(kora_u8_to_i8_bits(0x80u) == -128);
+    assert(kora_u16_to_i16_bits(0x8000u) == -32768);
+    assert(kora_u32_to_i32_bits(0x80000000u) == INT32_MIN);
+    assert(kora_u64_to_i64_bits(0x8000000000000000ULL) == INT64_MIN);
+
+    /* Shifts: logical unsigned, arithmetic signed */
+    assert(kora_u8_shl(1u, 7u) == 128u);
+    assert(kora_u8_shl(0xFFu, 4u) == 0xF0u);
+    assert(kora_u8_shr(0x80u, 7u) == 1u);
+    assert(kora_u8_shr(0xF0u, 0u) == 0xF0u);
+    assert(kora_u16_shl(1u, 15u) == 0x8000u);
+    assert(kora_u16_shr(0x8000u, 15u) == 1u);
+    assert(kora_u32_shl(1u, 31u) == 0x80000000u);
+    assert(kora_u32_shr(0x80000000u, 31u) == 1u);
+    assert(kora_u64_shl(1ULL, 63ULL) == 0x8000000000000000ULL);
+    assert(kora_u64_shr(0x8000000000000000ULL, 63ULL) == 1ULL);
+
+    assert(kora_i8_shl(1, 7) == -128);
+    assert(kora_i8_shr(-128, 0) == -128);
+    assert(kora_i8_shr(-128, 1) == -64);
+    assert(kora_i8_shr(-128, 7) == -1);
+    assert(kora_i8_shr(-1, 3) == -1);
+    assert(kora_i8_shr(64, 2) == 16);
+
+    assert(kora_i16_shl(1, 15) == -32768);
+    assert(kora_i16_shr(-32768, 0) == -32768);
+    assert(kora_i16_shr(-32768, 15) == -1);
+
+    assert(kora_i32_shl(1, 31) == INT32_MIN);
+    assert(kora_i32_shr(INT32_MIN, 0) == INT32_MIN);
+    assert(kora_i32_shr(INT32_MIN, 31) == -1);
+
+    assert(kora_i64_shl(1LL, 63LL) == INT64_MIN);
+    assert(kora_i64_shr(INT64_MIN, 0LL) == INT64_MIN);
+    assert(kora_i64_shr(INT64_MIN, 1LL) == -4611686018427387904LL);
+    assert(kora_i64_shr(INT64_MIN, 63LL) == -1LL);
+    assert(kora_i64_shr(-16LL, 2LL) == -4LL);
+
+    /* Shift OOB traps */
+    EXPECT_TRAP("u8 shl 8", kora_u8_shl(1u, 8u), "shift amount");
+    EXPECT_TRAP("u8 shr 8", kora_u8_shr(1u, 8u), "shift amount");
+    EXPECT_TRAP("i8 shl -1", kora_i8_shl(1, -1), "shift amount");
+    EXPECT_TRAP("i8 shl 8", kora_i8_shl(1, 8), "shift amount");
+    EXPECT_TRAP("i8 shr -1", kora_i8_shr(-1, -1), "shift amount");
+    EXPECT_TRAP("i8 shr 8", kora_i8_shr(-1, 8), "shift amount");
+    EXPECT_TRAP("u16 shl 16", kora_u16_shl(1u, 16u), "shift amount");
+    EXPECT_TRAP("i16 shr -1", kora_i16_shr(1, -1), "shift amount");
+    EXPECT_TRAP("u32 shr 32", kora_u32_shr(1u, 32u), "shift amount");
+    EXPECT_TRAP("i32 shl 32", kora_i32_shl(1, 32), "shift amount");
+    EXPECT_TRAP("u64 shl 64", kora_u64_shl(1ULL, 64ULL), "shift amount");
+    EXPECT_TRAP("i64 shl -1", kora_i64_shl(1LL, -1LL), "shift amount");
+    EXPECT_TRAP("i64 shl 64", kora_i64_shl(1LL, 64LL), "shift amount");
+    EXPECT_TRAP("i64 shr -1", kora_i64_shr(-1LL, -1LL), "shift amount");
+    EXPECT_TRAP("i64 shr 64", kora_i64_shr(-1LL, 64LL), "shift amount");
+
+    /* Wrapping arithmetic */
+    assert(kora_u8_wadd(250u, 10u) == 4u);
+    assert(kora_u8_wsub(4u, 10u) == 250u);
+    assert(kora_u8_wmul(16u, 16u) == 0u);
+    assert(kora_u16_wmul(65535u, 65535u) == 1u);
+    assert(kora_u32_wadd(UINT32_MAX, 1u) == 0u);
+    assert(kora_u64_wsub(0ULL, 1ULL) == UINT64_MAX);
+    assert(kora_i8_wadd(127, 1) == -128);
+    assert(kora_i8_wsub(-128, 1) == 127);
+    assert(kora_i8_wmul(-128, -1) == -128);
+    assert(kora_i16_wadd(32767, 1) == -32768);
+    assert(kora_i32_wsub(INT32_MIN, 1) == INT32_MAX);
+    assert(kora_i64_wadd(INT64_MAX, 1LL) == INT64_MIN);
+    assert(kora_i64_wsub(INT64_MIN, 1LL) == INT64_MAX);
+    assert(kora_i64_wmul(INT64_MIN, -1LL) == INT64_MIN);
+
+    /* Saturating arithmetic */
+    assert(kora_u8_sadd(250u, 10u) == 255u);
+    assert(kora_u8_ssub(0u, 5u) == 0u);
+    assert(kora_u8_smul(20u, 20u) == 255u);
+    assert(kora_u16_sadd(65530u, 100u) == 65535u);
+    assert(kora_u32_ssub(10u, 20u) == 0u);
+    assert(kora_u64_sadd(UINT64_MAX - 2ULL, 10ULL) == UINT64_MAX);
+    assert(kora_u64_ssub(5ULL, 10ULL) == 0ULL);
+    assert(kora_u64_smul(UINT64_MAX, 2ULL) == UINT64_MAX);
+    assert(kora_i8_sadd(120, 20) == 127);
+    assert(kora_i8_ssub(-120, 20) == -128);
+    assert(kora_i8_smul(16, 16) == 127);
+    assert(kora_i8_smul(-16, 16) == -128);
+    assert(kora_i16_sadd(32760, 100) == 32767);
+    assert(kora_i32_ssub(INT32_MIN, 1) == INT32_MIN);
+    assert(kora_i64_sadd(INT64_MAX, 1LL) == INT64_MAX);
+    assert(kora_i64_ssub(INT64_MIN, 1LL) == INT64_MIN);
+    assert(kora_i64_ssub(INT64_MAX, -1LL) == INT64_MAX);
+    assert(kora_i64_smul(INT64_MIN, -1LL) == INT64_MAX);
+    assert(kora_i64_smul(INT64_MIN, 2LL) == INT64_MIN);
+    assert(kora_i64_smul(INT64_MAX, 2LL) == INT64_MAX);
+    assert(kora_i64_smul(INT64_MAX, -2LL) == INT64_MIN);
+
+    puts("ok");
+    return 0;
+}
+`
+	stdout, _ := zigCompileAndRun(t, "v04_rt_bit_dsp", map[string]string{
+		"kora_rt.h": RuntimeHeader,
+		"test.c":    harness,
+	})
+	if strings.TrimSpace(stdout) != "ok" {
+		t.Fatalf("unexpected output: %q", stdout)
+	}
+
+	// 2. End-to-end Kora source exercising 0x/0b/_, bitwise, shifts, wrapping_*, saturating_*.
+	koraSrc := `fn main() {
+    let a: u8 = 0b1111_0000
+    let b: u8 = 0x3C
+    println(a & b)
+    println(a | 0x0F)
+    println(a ^ 0xFF)
+    println(~a)
+    let neg: i8 = -128
+    println(neg >> 7)
+    let wa: u8 = wrapping_add(250, 10)
+    let sa: u8 = saturating_add(250, 10)
+    let ss: u8 = saturating_sub(0, 5)
+    println(wa)
+    println(sa)
+    println(ss)
+    let wm: i8 = wrapping_add(127, 1)
+    let sm: i64 = saturating_sub(-9223372036854775808, 1)
+    println(wm)
+    println(sm)
+}
+`
+	_, cSrc := compileKoraToC(t, "v04_ops.kora", koraSrc)
+	out, _ := zigCompileAndRun(t, "v04_ops_e2e", map[string]string{"out.c": cSrc})
+	if runtime.GOOS == "windows" {
+		out = strings.ReplaceAll(out, "\r\n", "\n")
+	}
+	want := "48\n255\n15\n15\n-1\n4\n255\n0\n-128\n-9223372036854775808\n"
+	if out != want {
+		t.Fatalf("unexpected stdout:\ngot:  %q\nwant: %q", out, want)
+	}
+}
+
+func TestV04MMIOAndExternFFI(t *testing.T) {
+	// 1. Direct freestanding MMIO trap + read/write verification.
+	mmioHarness := `#define KORA_FREESTANDING 1
+#include "kora_rt.h"
+#include <assert.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <string.h>
+
+static jmp_buf trap_env;
+static const char *last_msg = NULL;
+
+_Noreturn void kora_trap(const char *msg) {
+    last_msg = msg;
+    longjmp(trap_env, 1);
+}
+
+void kora_write_bytes(const char *ptr, size_t len) {
+    (void)ptr;
+    (void)len;
+}
+
+#define EXPECT_TRAP_VOID(label, stmt, want) do { \
+    last_msg = NULL; \
+    if (setjmp(trap_env) == 0) { \
+        stmt; \
+        fprintf(stderr, "EXPECTED TRAP FAILED: %s\n", label); \
+        return 1; \
+    } \
+    assert(last_msg != NULL && strstr(last_msg, want) != NULL); \
+} while (0)
+
+int main(void) {
+    _Alignas(4) volatile uint32_t reg32 = 0;
+    uint64_t base = (uint64_t)(uintptr_t)&reg32;
+
+    kora_mmio_write_u32(base, 0xDEADBEEFu);
+    assert(kora_mmio_read_u32(base) == 0xDEADBEEFu);
+
+    kora_mmio_write_u16(base, 0x1234u);
+    assert(kora_mmio_read_u16(base) == 0x1234u);
+
+    kora_mmio_write_u8(base + 1ULL, 0xABu);
+    assert(kora_mmio_read_u8(base + 1ULL) == 0xABu);
+
+    EXPECT_TRAP_VOID("null read u8", (void)kora_mmio_read_u8(0ULL), "null mmio");
+    EXPECT_TRAP_VOID("null write u32", kora_mmio_write_u32(0ULL, 1u), "null mmio");
+    EXPECT_TRAP_VOID("unaligned read u16", (void)kora_mmio_read_u16(base + 1ULL), "unaligned");
+    EXPECT_TRAP_VOID("unaligned write u16", kora_mmio_write_u16(base + 1ULL, 1u), "unaligned");
+    EXPECT_TRAP_VOID("unaligned read u32", (void)kora_mmio_read_u32(base + 2ULL), "unaligned");
+    EXPECT_TRAP_VOID("unaligned write u32", kora_mmio_write_u32(base + 1ULL, 1u), "unaligned");
+
+    puts("ok");
+    return 0;
+}
+`
+	stdout, _ := zigCompileAndRun(t, "v04_mmio_traps", map[string]string{
+		"kora_rt.h": RuntimeHeader,
+		"test.c":    mmioHarness,
+	})
+	if strings.TrimSpace(stdout) != "ok" {
+		t.Fatalf("unexpected output: %q", stdout)
+	}
+
+	// 2. End-to-end Kora extern fn (str -> const char *, Copy C-layout struct) + MMIO linked with sim_hal.c.
+	koraSrc := `struct Vec2 {
+    x: i32
+    y: i32
+}
+
+@no_heap
+extern fn sim_reg_addr() -> u64
+
+@no_heap
+extern fn sim_log_str(tag: str) -> i32
+
+@no_heap
+extern fn sim_dot(a: Vec2, b: Vec2) -> i32
+
+fn main() {
+    let addr = sim_reg_addr()
+    mmio_write_u32(addr, 0xCAFE_BABE)
+    println(mmio_read_u32(addr))
+    let a = Vec2 { x: 3, y: 4 }
+    let b = Vec2 { x: 5, y: 6 }
+    println(sim_dot(a, b))
+    println(sim_log_str("motor_ok"))
+}
+`
+	_, cSrc := compileKoraToC(t, "v04_ffi.kora", koraSrc)
+
+	// Confirm extern declaration is unmangled and emitted after Vec2 typedef.
+	idxVec2 := strings.Index(cSrc, "} kora_struct_Vec2;")
+	idxExt := strings.Index(cSrc, "extern int32_t sim_dot(kora_struct_Vec2, kora_struct_Vec2);")
+	if idxVec2 < 0 || idxExt < 0 || idxExt < idxVec2 {
+		t.Fatalf("expected unmangled extern sim_dot after Vec2 typedef (vec2=%d ext=%d)", idxVec2, idxExt)
+	}
+	if !strings.Contains(cSrc, "extern int32_t sim_log_str(const char *);") {
+		t.Fatalf("expected extern sim_log_str(const char *), got:\n%s", cSrc)
+	}
+	if strings.Contains(cSrc, "kora_fn_sim_dot") || strings.Contains(cSrc, "kora_fn_sim_reg_addr") {
+		t.Fatalf("extern calls must not have kora_fn_ prefix")
+	}
+
+	simHal := `#include <stdint.h>
+#include <string.h>
+
+typedef struct {
+    int32_t x;
+    int32_t y;
+} Vec2C;
+
+static volatile uint32_t g_reg = 0;
+
+uint64_t sim_reg_addr(void) {
+    return (uint64_t)(uintptr_t)&g_reg;
+}
+
+int32_t sim_log_str(const char *tag) {
+    return (int32_t)strlen(tag);
+}
+
+int32_t sim_dot(Vec2C a, Vec2C b) {
+    return a.x * b.x + a.y * b.y;
+}
+`
+	out, _ := zigCompileAndRun(t, "v04_ffi_mmio", map[string]string{
+		"out.c":     cSrc,
+		"sim_hal.c": simHal,
+	})
+	if runtime.GOOS == "windows" {
+		out = strings.ReplaceAll(out, "\r\n", "\n")
+	}
+	want := "3405691582\n39\n8\n"
+	if out != want {
+		t.Fatalf("unexpected stdout:\ngot:  %q\nwant: %q", out, want)
+	}
+}
+
+func TestV04TrueBareMetalCrossCompile(t *testing.T) {
+	// Library/firmware module A (NO fn main()) with @no_heap, structs, enums,
+	// bitwise, shifts, wrapping_*, saturating_*, mmio_*, f64->i64 cast, str == str.
+	modA := &ir.Module{
+		Freestanding: true,
+		Registry:     types.NewRegistry(),
+	}
+	regT := types.NewStruct("RegCfg")
+	modA.Registry.DefineStruct(&types.StructDef{
+		Name: "RegCfg",
+		Fields: []types.StructField{
+			{Name: "addr", Type: types.TypeU64},
+			{Name: "mask", Type: types.TypeU32},
+		},
+	})
+	modeT := types.NewEnum("CtrlMode")
+	modA.Registry.DefineEnum(&types.EnumDef{
+		Name: "CtrlMode",
+		Variants: []types.EnumVariant{
+			{Name: "Idle", Tag: 0},
+			{Name: "Pwm", Tag: 1},
+		},
+	})
+	modA.Funcs = []*ir.Function{
+		{
+			Name:   "ctrl_step",
+			NoHeap: true,
+			Params: []ir.Param{
+				{ID: 1, Name: "cfg", Type: regT, Mode: ir.PassRead},
+				{ID: 2, Name: "gain", Type: types.TypeF64, Mode: ir.PassRead},
+				{ID: 3, Name: "name", Type: types.TypeStr, Mode: ir.PassRead},
+			},
+			Locals: []ir.Local{
+				{ID: 4, Type: types.TypeU64},
+				{ID: 5, Type: types.TypeU32},
+				{ID: 6, Type: types.TypeU32},
+				{ID: 7, Type: types.TypeU32},
+				{ID: 8, Type: types.TypeI64},
+				{ID: 9, Type: types.TypeI8},
+				{ID: 10, Type: types.TypeI8},
+				{ID: 11, Type: types.TypeI8},
+				{ID: 12, Type: modeT},
+				{ID: 13, Type: types.TypeStr},
+				{ID: 14, Type: types.TypeBool},
+				{ID: 15, Type: types.TypeF64},
+			},
+			Return: types.TypeU32,
+			Body: &ir.Block{
+				Stmts: []ir.Stmt{
+					&ir.AssignStmt{Target: 4, Value: ir.Value{Op: ir.OpFieldGet, Type: types.TypeU64, Left: 1, FieldName: "addr"}},
+					&ir.AssignStmt{Target: 5, Value: ir.Value{Op: ir.OpFieldGet, Type: types.TypeU32, Left: 1, FieldName: "mask"}},
+					&ir.AssignStmt{Target: 6, Value: ir.Value{Op: ir.OpMmioRead, Type: types.TypeU32, Left: 4}},
+					&ir.AssignStmt{Target: 7, Value: ir.Value{Op: ir.OpBitAnd, Type: types.TypeU32, Left: 6, Right: 5}},
+					&ir.AssignStmt{Target: 7, Value: ir.Value{Op: ir.OpBitNot, Type: types.TypeU32, Left: 7}},
+					&ir.AssignStmt{Target: 7, Value: ir.Value{Op: ir.OpWrappingAdd, Type: types.TypeU32, Left: 7, Right: 5}},
+					&ir.AssignStmt{Target: 7, Value: ir.Value{Op: ir.OpSaturatingAdd, Type: types.TypeU32, Left: 7, Right: 5}},
+					&ir.AssignStmt{Target: 15, Value: ir.Value{Op: ir.OpConstFloat, Type: types.TypeF64, FloatVal: math.NaN()}},
+					&ir.AssignStmt{Target: 8, Value: ir.Value{Op: ir.OpCast, Type: types.TypeI64, SrcType: types.TypeF64, Left: 2}},
+					&ir.AssignStmt{Target: 9, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI8, IntVal: -16}},
+					&ir.AssignStmt{Target: 10, Value: ir.Value{Op: ir.OpConstInt, Type: types.TypeI8, IntVal: 2}},
+					&ir.AssignStmt{Target: 11, Value: ir.Value{Op: ir.OpShr, Type: types.TypeI8, Left: 9, Right: 10}},
+					&ir.AssignStmt{Target: 12, Value: ir.Value{Op: ir.OpEnumLit, Type: modeT, Tag: 1}},
+					&ir.AssignStmt{Target: 13, Value: ir.Value{Op: ir.OpConstStr, Type: types.TypeStr, StrVal: "pwm"}},
+					&ir.AssignStmt{Target: 14, Value: ir.Value{Op: ir.OpEq, Type: types.TypeBool, Left: 3, Right: 13}},
+					&ir.IfStmt{
+						Cond: 14,
+						Then: &ir.Block{
+							Stmts: []ir.Stmt{
+								&ir.CallStmt{Value: ir.Value{Op: ir.OpMmioWrite, Type: types.TypeVoid, SrcType: types.TypeU32, Left: 4, Right: 7}},
+							},
+						},
+					},
+					&ir.ReturnStmt{HasValue: true, Value: 7},
+				},
+			},
+		},
+	}
+
+	cSrcA := Emit(modA, "ctrl.kora")
+	if strings.Contains(cSrcA, "int main(void)") {
+		t.Fatalf("library module without fn main() must not emit int main(void)")
+	}
+	if !strings.Contains(cSrcA, "#define KORA_FREESTANDING 1") {
+		t.Fatalf("expected #define KORA_FREESTANDING 1 for freestanding module")
+	}
+
+	// Second freestanding module B to prove linking two freestanding .o files has zero duplicate kora_* symbols.
+	modB := &ir.Module{
+		Freestanding: true,
+		Funcs: []*ir.Function{
+			{
+				Name:   "aux_mix",
+				NoHeap: true,
+				Params: []ir.Param{
+					{ID: 1, Name: "x", Type: types.TypeU32, Mode: ir.PassRead},
+					{ID: 2, Name: "y", Type: types.TypeU32, Mode: ir.PassRead},
+				},
+				Locals: []ir.Local{
+					{ID: 3, Type: types.TypeU32},
+				},
+				Return: types.TypeU32,
+				Body: &ir.Block{
+					Stmts: []ir.Stmt{
+						&ir.AssignStmt{Target: 3, Value: ir.Value{Op: ir.OpBitAnd, Type: types.TypeU32, Left: 1, Right: 2}},
+						&ir.AssignStmt{Target: 3, Value: ir.Value{Op: ir.OpWrappingMul, Type: types.TypeU32, Left: 3, Right: 2}},
+						&ir.ReturnStmt{HasValue: true, Value: 3},
+					},
+				},
+			},
+		},
+	}
+	cSrcB := Emit(modB, "helper.kora")
+
+	dir := t.TempDir()
+	pathA := filepath.Join(dir, "ctrl.c")
+	pathB := filepath.Join(dir, "helper.c")
+	if err := os.WriteFile(pathA, []byte(cSrcA), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pathB, []byte(cSrcB), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cross-compile module A hosted for aarch64-linux-gnu.
+	arm64Obj := filepath.Join(dir, "ctrl_arm64.o")
+	modAHosted := *modA
+	modAHosted.Freestanding = false
+	pathAHosted := filepath.Join(dir, "ctrl_hosted.c")
+	if err := os.WriteFile(pathAHosted, []byte(Emit(&modAHosted, "ctrl.kora")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(zigBin, "cc", "-target", "aarch64-linux-gnu", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", pathAHosted, "-o", arm64Obj)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("aarch64-linux-gnu compile failed (%v):\n%s", err, string(out))
+	}
+
+	// Minimal freestanding stub providing platform hooks and calling both modules
+	// so the linker must retain both object files and fail on any duplicate kora_* symbol.
+	stubSrc := `#include <stddef.h>
+#include <stdint.h>
+typedef struct { uint64_t f_addr; uint32_t f_mask; } kora_struct_RegCfg_stub;
+typedef struct { const char *data; size_t len; } kora_str_stub;
+extern uint32_t kora_fn_ctrl_step(kora_struct_RegCfg_stub, double, kora_str_stub);
+extern uint32_t kora_fn_aux_mix(uint32_t, uint32_t);
+
+_Noreturn void kora_trap(const char *msg) {
+    (void)msg;
+    for (;;) {}
+}
+
+void kora_write_bytes(const char *ptr, size_t len) {
+    (void)ptr;
+    (void)len;
+}
+
+uint32_t _start(void) {
+    kora_struct_RegCfg_stub cfg = { 0x40000000ULL, 0xFFu };
+    kora_str_stub s = { "pwm", 3 };
+    return kora_fn_ctrl_step(cfg, 1.0, s) + kora_fn_aux_mix(3u, 5u);
+}
+`
+	stubPath := filepath.Join(dir, "stub.c")
+	if err := os.WriteFile(stubPath, []byte(stubSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cross-compile both modules for true bare-metal freestanding targets and link them together.
+	for _, target := range []string{"thumb-freestanding-none", "riscv32-freestanding-none"} {
+		t.Run(target, func(t *testing.T) {
+			objA := filepath.Join(dir, target+"_a.o")
+			objB := filepath.Join(dir, target+"_b.o")
+			objStub := filepath.Join(dir, target+"_stub.o")
+			linked := filepath.Join(dir, target+"_linked.elf")
+
+			c1 := exec.Command(zigBin, "cc", "-target", target, "-std=c11", "-O2", "-fno-sanitize=undefined", "-DKORA_FREESTANDING", "-Wall", "-Wextra", "-Werror", "-c", pathA, "-o", objA)
+			if out, err := c1.CombinedOutput(); err != nil {
+				t.Fatalf("%s module A compile failed (%v):\n%s", target, err, string(out))
+			}
+			c2 := exec.Command(zigBin, "cc", "-target", target, "-std=c11", "-O2", "-fno-sanitize=undefined", "-DKORA_FREESTANDING", "-Wall", "-Wextra", "-Werror", "-c", pathB, "-o", objB)
+			if out, err := c2.CombinedOutput(); err != nil {
+				t.Fatalf("%s module B compile failed (%v):\n%s", target, err, string(out))
+			}
+			cs := exec.Command(zigBin, "cc", "-target", target, "-std=c11", "-O2", "-fno-sanitize=undefined", "-Wall", "-Wextra", "-Werror", "-c", stubPath, "-o", objStub)
+			if out, err := cs.CombinedOutput(); err != nil {
+				t.Fatalf("%s stub compile failed (%v):\n%s", target, err, string(out))
+			}
+			link := exec.Command(zigBin, "cc", "-target", target, "-O2", "-Wl,--entry=_start", objStub, objA, objB, "-o", linked)
+			if out, err := link.CombinedOutput(); err != nil {
+				t.Fatalf("%s link two freestanding objects failed (%v):\n%s", target, err, string(out))
+			}
+		})
 	}
 }
