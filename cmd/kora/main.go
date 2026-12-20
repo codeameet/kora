@@ -1,4 +1,4 @@
-// Command kora is the CLI for the Kora v0.1 compiler.
+// Command kora is the CLI for the Kora compiler.
 package main
 
 import (
@@ -10,9 +10,21 @@ import (
 	"runtime"
 	"strings"
 
+	"kora/internal/checker"
 	"kora/internal/codegen/c11"
 	"kora/internal/driver"
 )
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	*s = append(*s, val)
+	return nil
+}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -44,23 +56,30 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "usage: kora <command> [options] <file.kora>")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "commands:")
-	fmt.Fprintln(w, "  check <file.kora> [--format=json]   parse and type-check a Kora file")
-	fmt.Fprintln(w, "  emit-c <file.kora> [-o out.c]       emit standalone ISO C11 code")
-	fmt.Fprintln(w, "  build <file.kora> [-o out.exe]      compile a Kora file to a native binary")
-	fmt.Fprintln(w, "  run <file.kora>                     compile and run a Kora file")
+	fmt.Fprintln(w, "  check <file.kora> [--format=json] [--freestanding]")
+	fmt.Fprintln(w, "      parse and type-check a Kora file")
+	fmt.Fprintln(w, "  emit-c <file.kora> [-o out.c] [--freestanding]")
+	fmt.Fprintln(w, "      emit standalone ISO C11 code")
+	fmt.Fprintln(w, "  build <file.kora> [-o out] [--target=<alias>] [--freestanding] [--link=<path>]...")
+	fmt.Fprintln(w, "      compile a Kora file to a native binary or freestanding object")
+	fmt.Fprintln(w, "  run <file.kora> [--link=<path>]...")
+	fmt.Fprintln(w, "      compile and run a Kora file on the host")
+	fmt.Fprintln(w, "")
+	fmt.Fprintf(w, "supported targets: %s\n", strings.Join(driver.SupportedTargets(), ", "))
 }
 
 func cmdCheck(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	format := fs.String("format", "human", "output format: human or json")
+	freestanding := fs.Bool("freestanding", false, "check in freestanding mode (no main required)")
 
 	pos, err := parseInterleaved(fs, args)
 	if err != nil {
 		return 1
 	}
 	if len(pos) != 1 {
-		fmt.Fprintln(stderr, "usage: kora check <file.kora> [--format=json]")
+		fmt.Fprintln(stderr, "usage: kora check <file.kora> [--format=json] [--freestanding]")
 		return 1
 	}
 	if *format != "human" && *format != "json" {
@@ -68,7 +87,9 @@ func cmdCheck(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	_, src, diags, err := driver.CheckFile(pos[0])
+	_, src, diags, err := driver.CheckFileWithOptions(pos[0], checker.CheckOptions{
+		Freestanding: *freestanding,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "kora: %v\n", err)
 		return 1
@@ -98,18 +119,21 @@ func cmdEmitC(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("emit-c", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	outPath := fs.String("o", "", "output C file path (defaults to stdout)")
+	freestanding := fs.Bool("freestanding", false, "emit freestanding ISO C11 code")
 
 	pos, err := parseInterleaved(fs, args)
 	if err != nil {
 		return 1
 	}
 	if len(pos) != 1 {
-		fmt.Fprintln(stderr, "usage: kora emit-c <file.kora> [-o out.c]")
+		fmt.Fprintln(stderr, "usage: kora emit-c <file.kora> [-o out.c] [--freestanding]")
 		return 1
 	}
 
 	file := pos[0]
-	mod, src, diags, err := driver.CheckFile(file)
+	mod, src, diags, err := driver.CheckFileWithOptions(file, checker.CheckOptions{
+		Freestanding: *freestanding,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "kora: %v\n", err)
 		return 1
@@ -137,19 +161,38 @@ func cmdEmitC(args []string, stdout, stderr io.Writer) int {
 func cmdBuild(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	outPath := fs.String("o", "", "output executable path")
+	outPath := fs.String("o", "", "output path")
+	target := fs.String("target", "", "cross-compile target alias")
+	freestanding := fs.Bool("freestanding", false, "compile as a freestanding object file")
+	var links stringSliceFlag
+	fs.Var(&links, "link", "additional C, object, or archive file to link (repeatable)")
 
 	pos, err := parseInterleaved(fs, args)
 	if err != nil {
 		return 1
 	}
 	if len(pos) != 1 {
-		fmt.Fprintln(stderr, "usage: kora build <file.kora> [-o out.exe]")
+		fmt.Fprintln(stderr, "usage: kora build <file.kora> [-o out] [--target=<alias>] [--freestanding] [--link=<path>]...")
 		return 1
 	}
 
+	effectiveFreestanding := *freestanding
+	var spec driver.TargetSpec
+	if *target != "" {
+		spec, err = driver.ResolveTarget(*target)
+		if err != nil {
+			fmt.Fprintf(stderr, "kora: %v\n", err)
+			return 1
+		}
+		if spec.Freestanding {
+			effectiveFreestanding = true
+		}
+	}
+
 	file := pos[0]
-	mod, src, diags, err := driver.CheckFile(file)
+	mod, src, diags, err := driver.CheckFileWithOptions(file, checker.CheckOptions{
+		Freestanding: effectiveFreestanding,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "kora: %v\n", err)
 		return 1
@@ -159,19 +202,29 @@ func cmdBuild(args []string, stderr io.Writer) int {
 		return 1
 	}
 
-	cc, err := driver.FindCC()
+	var cc driver.Compiler
+	if *target != "" {
+		cc, err = driver.FindZigCC()
+	} else {
+		cc, err = driver.FindCC()
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "kora: %v\n", err)
 		return 1
 	}
 
-	target := *outPath
-	if target == "" {
-		target = defaultBuildOutput(file)
+	output := *outPath
+	if output == "" {
+		output = defaultBuildOutput(file, *target, effectiveFreestanding)
 	}
 
 	cSource := c11.Emit(mod, file)
-	if err := driver.BuildC(cSource, target, cc); err != nil {
+	opts := driver.BuildOptions{
+		Target:       *target,
+		Freestanding: *freestanding,
+		Links:        []string(links),
+	}
+	if err := driver.BuildCWithOptions(cSource, output, cc, opts); err != nil {
 		fmt.Fprintf(stderr, "kora: %v\n", err)
 		return 1
 	}
@@ -181,17 +234,26 @@ func cmdBuild(args []string, stderr io.Writer) int {
 func cmdRun(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	target := fs.String("target", "", "unsupported for run; use kora build --target=<alias>")
+	freestanding := fs.Bool("freestanding", false, "unsupported for run; use kora build --freestanding")
+	var links stringSliceFlag
+	fs.Var(&links, "link", "additional C, object, or archive file to link (repeatable)")
 
 	pos, err := parseInterleaved(fs, args)
 	if err != nil {
 		return 1
 	}
 	if len(pos) != 1 {
-		fmt.Fprintln(stderr, "usage: kora run <file.kora>")
+		fmt.Fprintln(stderr, "usage: kora run <file.kora> [--link=<path>]...")
 		return 1
 	}
 
-	code, err := driver.RunFile(pos[0], stdout, stderr)
+	opts := driver.BuildOptions{
+		Target:       *target,
+		Freestanding: *freestanding,
+		Links:        []string(links),
+	}
+	code, err := driver.RunFileWithOptions(pos[0], stdout, stderr, opts)
 	if err != nil {
 		fmt.Fprintf(stderr, "kora: %v\n", err)
 		return 1
@@ -199,11 +261,22 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	return code
 }
 
-func defaultBuildOutput(srcPath string) string {
+func defaultBuildOutput(srcPath string, target string, freestanding bool) string {
 	base := filepath.Base(srcPath)
 	stem := strings.TrimSuffix(base, filepath.Ext(base))
 	if stem == "" {
 		stem = base
+	}
+	if target != "" {
+		if spec, err := driver.ResolveTarget(target); err == nil {
+			if freestanding || spec.Freestanding {
+				return stem + ".o"
+			}
+			return stem + spec.DefaultExt
+		}
+	}
+	if freestanding {
+		return stem + ".o"
 	}
 	if runtime.GOOS == "windows" {
 		return stem + ".exe"
