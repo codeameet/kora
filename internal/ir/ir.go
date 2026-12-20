@@ -145,6 +145,20 @@ const (
 	OpSliceFromList
 	OpMove
 	OpAddrOf
+	OpBitAnd
+	OpBitOr
+	OpBitXor
+	OpBitNot
+	OpShl
+	OpShr
+	OpWrappingAdd
+	OpWrappingSub
+	OpWrappingMul
+	OpSaturatingAdd
+	OpSaturatingSub
+	OpSaturatingMul
+	OpMmioRead
+	OpMmioWrite
 )
 
 var opNames = [...]string{
@@ -201,6 +215,20 @@ var opNames = [...]string{
 	OpSliceFromList:  "slice_from_list",
 	OpMove:           "move",
 	OpAddrOf:         "addr_of",
+	OpBitAnd:         "bit_and",
+	OpBitOr:          "bit_or",
+	OpBitXor:         "bit_xor",
+	OpBitNot:         "bit_not",
+	OpShl:            "shl",
+	OpShr:            "shr",
+	OpWrappingAdd:    "wrapping_add",
+	OpWrappingSub:    "wrapping_sub",
+	OpWrappingMul:    "wrapping_mul",
+	OpSaturatingAdd:  "saturating_add",
+	OpSaturatingSub:  "saturating_sub",
+	OpSaturatingMul:  "saturating_mul",
+	OpMmioRead:       "mmio_read",
+	OpMmioWrite:      "mmio_write",
 }
 
 // String returns a human-readable name for the IR op.
@@ -235,6 +263,7 @@ type Value struct {
 	HasBounds   bool     // OpSliceFromArr, OpSliceFromSlice, OpSliceFromList (Args = [startT, endT])
 	HasPlace    bool     // true when SrcPlace holds addressable storage (slice, list, string, arena, len, field_get, addr_of)
 	SrcPlace    Place    // source storage when HasPlace is true
+	IsExtern    bool     // OpCall: true when calling an extern fn
 }
 
 // Stmt is implemented by every IR statement node.
@@ -385,6 +414,15 @@ type ArenaRestoreStmt struct {
 func (s *ArenaRestoreStmt) stmtNode()           {}
 func (s *ArenaRestoreStmt) NodeSpan() diag.Span { return s.Span }
 
+// ExternFunc represents a declared foreign C-ABI function in the lowered IR.
+type ExternFunc struct {
+	Name   string
+	Params []*types.Type
+	Return *types.Type
+	NoHeap bool
+	Span   diag.Span
+}
+
 // Function is a lowered function definition with all locals registered flat.
 type Function struct {
 	Name   string
@@ -392,12 +430,15 @@ type Function struct {
 	Locals []Local
 	Return *types.Type
 	Body   *Block
+	NoHeap bool
 	Span   diag.Span
 }
 
 // Module is the top-level lowered IR program.
 type Module struct {
-	Registry  *types.Registry
-	Funcs     []*Function
-	UsesAlloc bool
+	Registry     *types.Registry
+	Externs      []*ExternFunc
+	Funcs        []*Function
+	UsesAlloc    bool
+	Freestanding bool
 }

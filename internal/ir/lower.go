@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 
 	"kora/internal/ast"
 	"kora/internal/checker"
@@ -20,6 +21,29 @@ func Lower(prog *ast.Program, info *checker.Info) *Module {
 	}
 	mod.Registry = info.Registry
 	mod.UsesAlloc = info.UsesAlloc
+	mod.Freestanding = info.Freestanding
+	mod.Externs = make([]*ExternFunc, 0, len(prog.Externs))
+	for _, ext := range prog.Externs {
+		if ext == nil {
+			continue
+		}
+		ef := &ExternFunc{
+			Name:   ext.Name,
+			Return: types.TypeVoid,
+			NoHeap: ext.NoHeap,
+			Span:   ext.Span,
+		}
+		if sig, ok := info.Externs[ext.Name]; ok && sig != nil {
+			if len(sig.Params) > 0 {
+				ef.Params = append([]*types.Type(nil), sig.Params...)
+			}
+			if sig.Return != nil {
+				ef.Return = sig.Return
+			}
+			ef.NoHeap = sig.NoHeap
+		}
+		mod.Externs = append(mod.Externs, ef)
+	}
 	l := &lowerer{
 		info:        info,
 		arenaScopes: make(map[*ast.ArenaStmt]*arenaScopeInfo),
@@ -336,6 +360,7 @@ func (l *lowerer) lowerFunc(decl *ast.FuncDecl) *Function {
 		Name:   decl.Name,
 		Params: make([]Param, 0, len(decl.Params)),
 		Return: retType,
+		NoHeap: decl.NoHeap,
 		Span:   decl.Span,
 	}
 	l.fn = fn
@@ -1133,6 +1158,8 @@ func (l *lowerer) lowerExpr(out *Block, expr ast.Expr) TempID {
 			op = OpNeg
 		case lexer.Not:
 			op = OpNot
+		case lexer.Tilde:
+			op = OpBitNot
 		default:
 			panic(fmt.Sprintf("ir: unsupported unary op %v", e.Op))
 		}
@@ -1383,11 +1410,14 @@ func (l *lowerer) lowerExpr(out *Block, expr ast.Expr) TempID {
 		if typ != nil && typ.Kind == types.Array {
 			count = int64(typ.Len)
 		} else {
-			n, err := strconv.ParseInt(e.CountRaw, 10, 64)
+			n, err := ast.ParseIntRaw(e.CountRaw)
 			if err != nil {
 				panic(fmt.Sprintf("ir: invalid array repeat count %q: %v", e.CountRaw, err))
 			}
-			count = n
+			if n > math.MaxInt64 {
+				panic(fmt.Sprintf("ir: array repeat count %q overflows int64", e.CountRaw))
+			}
+			count = int64(n)
 		}
 		t := l.newStmtTemp(typ)
 		l.emit(out, &AssignStmt{
@@ -1438,7 +1468,7 @@ func (l *lowerer) lowerIntLit(out *Block, e *ast.IntLit, typ *types.Type) TempID
 		typ = types.TypeI64
 	}
 	if typ.IsFloat() || e.Suffix == "f32" || e.Suffix == "f64" {
-		raw := e.Raw
+		raw := strings.ReplaceAll(e.Raw, "_", "")
 		if e.Negated {
 			raw = "-" + raw
 		}
@@ -1466,7 +1496,7 @@ func (l *lowerer) lowerIntLit(out *Block, e *ast.IntLit, typ *types.Type) TempID
 		return t
 	}
 	if typ.IsUnsignedInt() {
-		u, err := strconv.ParseUint(e.Raw, 10, 64)
+		u, err := ast.ParseIntRaw(e.Raw)
 		if err != nil {
 			panic(fmt.Sprintf("ir: invalid unsigned int literal %q: %v", e.Raw, err))
 		}
@@ -2130,6 +2160,69 @@ func (l *lowerer) lowerCallValue(out *Block, e *ast.CallExpr) (Value, []TempID) 
 			val.Left = l.lowerExpr(out, e.Args[0])
 		}
 		return val, nil
+
+	case "wrapping_add", "wrapping_sub", "wrapping_mul",
+		"saturating_add", "saturating_sub", "saturating_mul":
+		leftT := l.lowerExpr(out, e.Args[0])
+		rightT := l.lowerExpr(out, e.Args[1])
+		var op Op
+		switch e.Callee {
+		case "wrapping_add":
+			op = OpWrappingAdd
+		case "wrapping_sub":
+			op = OpWrappingSub
+		case "wrapping_mul":
+			op = OpWrappingMul
+		case "saturating_add":
+			op = OpSaturatingAdd
+		case "saturating_sub":
+			op = OpSaturatingSub
+		case "saturating_mul":
+			op = OpSaturatingMul
+		}
+		return Value{
+			Op:    op,
+			Type:  retType,
+			Left:  leftT,
+			Right: rightT,
+		}, nil
+
+	case "mmio_read_u8", "mmio_read_u16", "mmio_read_u32":
+		addrT := l.lowerExpr(out, e.Args[0])
+		var widthType *types.Type
+		switch e.Callee {
+		case "mmio_read_u8":
+			widthType = types.TypeU8
+		case "mmio_read_u16":
+			widthType = types.TypeU16
+		case "mmio_read_u32":
+			widthType = types.TypeU32
+		}
+		return Value{
+			Op:   OpMmioRead,
+			Type: widthType,
+			Left: addrT,
+		}, nil
+
+	case "mmio_write_u8", "mmio_write_u16", "mmio_write_u32":
+		addrT := l.lowerExpr(out, e.Args[0])
+		valT := l.lowerExpr(out, e.Args[1])
+		var widthType *types.Type
+		switch e.Callee {
+		case "mmio_write_u8":
+			widthType = types.TypeU8
+		case "mmio_write_u16":
+			widthType = types.TypeU16
+		case "mmio_write_u32":
+			widthType = types.TypeU32
+		}
+		return Value{
+			Op:      OpMmioWrite,
+			Type:    types.TypeVoid,
+			SrcType: widthType,
+			Left:    addrT,
+			Right:   valT,
+		}, nil
 	}
 
 	sig := l.info.Funcs[e.Callee]
@@ -2184,6 +2277,7 @@ func (l *lowerer) lowerCallValue(out *Block, e *ast.CallExpr) (Value, []TempID) 
 		Callee:   e.Callee,
 		Args:     args,
 		ArgModes: argModes,
+		IsExtern: sig != nil && sig.IsExtern,
 	}
 	if hasAnyPlace {
 		val.ArgPlaces = argPlaces
@@ -2193,7 +2287,7 @@ func (l *lowerer) lowerCallValue(out *Block, e *ast.CallExpr) (Value, []TempID) 
 }
 
 func parseIntLit(e *ast.IntLit) int64 {
-	u, err := strconv.ParseUint(e.Raw, 10, 64)
+	u, err := ast.ParseIntRaw(e.Raw)
 	if err != nil {
 		panic(fmt.Sprintf("ir: invalid int literal %q: %v", e.Raw, err))
 	}
@@ -2230,6 +2324,16 @@ func binaryOp(op lexer.Kind) Op {
 		return OpGt
 	case lexer.GtEq:
 		return OpGe
+	case lexer.Amp:
+		return OpBitAnd
+	case lexer.Pipe:
+		return OpBitOr
+	case lexer.Caret:
+		return OpBitXor
+	case lexer.Shl:
+		return OpShl
+	case lexer.Shr:
+		return OpShr
 	default:
 		panic(fmt.Sprintf("ir: unsupported binary op %v", op))
 	}

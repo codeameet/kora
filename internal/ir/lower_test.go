@@ -2050,3 +2050,327 @@ fn main() {}
 		t.Fatalf("test_owning_arr_len_uses_place: expected OpLen with HasPlace=true for h.arr.len")
 	}
 }
+
+// --- v0.4 Tests ---
+
+func lowerSourceWithOptions(t *testing.T, src string, opts checker.CheckOptions) *ir.Module {
+	t.Helper()
+	diags := &diag.Bag{}
+	prog := parser.Parse("test.kora", src, diags)
+	if diags.HasErrors() {
+		t.Fatalf("parse errors:\n%s", diags.FormatHuman(src))
+	}
+	info := checker.CheckWithOptions(prog, diags, opts)
+	if diags.HasErrors() {
+		t.Fatalf("check errors:\n%s", diags.FormatHuman(src))
+	}
+	return ir.Lower(prog, info)
+}
+
+func TestLowerV04HexBinBitwiseAndShifts(t *testing.T) {
+	src := `
+fn main() {
+	let a: u8 = 0xFF
+	let b: u8 = 0b1010_0101
+	let c: i64 = 010
+	let d: i8 = -0x80i8
+	let e: i64 = -0x8000_0000_0000_0000
+	let f: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+	let g: f64 = 1_000f64
+	let buf: [byte; 0x10] = [0; 0x10]
+	let rep: [i32; 4] = [0; 0b100]
+	let r_and: u8 = a & b
+	let r_or: u8 = a | b
+	let r_xor: u8 = a ^ b
+	let r_not: u8 = ~a
+	let r_shl: u8 = b << 2
+	let r_shr: u8 = b >> 1
+}
+`
+	mod := lowerSource(t, src)
+	mainFn := findFunc(t, mod, "main")
+	assertNoZeroTemp(t, "main", mainFn.Body)
+
+	var (
+		hasHexU8, hasBinU8, hasBase10, hasNegI8, hasMinI64, hasMaxU64, hasFloatUnderscore bool
+		hasBufArr, hasRepArr                                                               bool
+		hasBitAnd, hasBitOr, hasBitXor, hasBitNot, hasShl, hasShr                          bool
+	)
+	for _, as := range collectAssigns(mainFn.Body) {
+		v := as.Value
+		switch v.Op {
+		case ir.OpConstInt:
+			if v.Type.Equal(types.TypeU8) && v.UintVal == 0xFF {
+				hasHexU8 = true
+			}
+			if v.Type.Equal(types.TypeU8) && v.UintVal == 0b10100101 {
+				hasBinU8 = true
+			}
+			if v.Type.Equal(types.TypeI64) && v.IntVal == 10 {
+				hasBase10 = true
+			}
+			if v.Type.Equal(types.TypeI8) && v.IntVal == -128 {
+				hasNegI8 = true
+			}
+			if v.Type.Equal(types.TypeI64) && v.IntVal == math.MinInt64 {
+				hasMinI64 = true
+			}
+			if v.Type.Equal(types.TypeU64) && v.UintVal == math.MaxUint64 {
+				hasMaxU64 = true
+			}
+		case ir.OpConstFloat:
+			if v.Type.Equal(types.TypeF64) && v.FloatVal == 1000.0 {
+				hasFloatUnderscore = true
+			}
+		case ir.OpArrayRepeat:
+			if v.Type.Equal(types.NewArray(types.TypeU8, 16)) && v.IntVal == 16 {
+				hasBufArr = true
+			}
+			if v.Type.Equal(types.NewArray(types.TypeI32, 4)) && v.IntVal == 4 {
+				hasRepArr = true
+			}
+		case ir.OpBitAnd:
+			hasBitAnd = v.Type.Equal(types.TypeU8) && v.Left != 0 && v.Right != 0
+		case ir.OpBitOr:
+			hasBitOr = v.Type.Equal(types.TypeU8) && v.Left != 0 && v.Right != 0
+		case ir.OpBitXor:
+			hasBitXor = v.Type.Equal(types.TypeU8) && v.Left != 0 && v.Right != 0
+		case ir.OpBitNot:
+			hasBitNot = v.Type.Equal(types.TypeU8) && v.Left != 0
+		case ir.OpShl:
+			hasShl = v.Type.Equal(types.TypeU8) && v.Left != 0 && v.Right != 0
+		case ir.OpShr:
+			hasShr = v.Type.Equal(types.TypeU8) && v.Left != 0 && v.Right != 0
+		}
+	}
+
+	if !hasHexU8 || !hasBinU8 || !hasBase10 || !hasNegI8 || !hasMinI64 || !hasMaxU64 || !hasFloatUnderscore {
+		t.Fatalf("missing expected constants: hexU8=%v binU8=%v base10=%v negI8=%v minI64=%v maxU64=%v float_=%v",
+			hasHexU8, hasBinU8, hasBase10, hasNegI8, hasMinI64, hasMaxU64, hasFloatUnderscore)
+	}
+	if !hasBufArr || !hasRepArr {
+		t.Fatalf("missing expected array repeats: buf16=%v rep4=%v", hasBufArr, hasRepArr)
+	}
+	if !hasBitAnd || !hasBitOr || !hasBitXor || !hasBitNot || !hasShl || !hasShr {
+		t.Fatalf("missing expected bitwise/shift ops: and=%v or=%v xor=%v not=%v shl=%v shr=%v",
+			hasBitAnd, hasBitOr, hasBitXor, hasBitNot, hasShl, hasShr)
+	}
+}
+
+func TestLowerV04WrappingSaturatingAndMMIO(t *testing.T) {
+	src := `
+fn main() {
+	let x: u8 = 250
+	let y: u8 = 10
+	let wa: u8 = wrapping_add(x, y)
+	let ws: u8 = wrapping_sub(x, y)
+	let wm: u8 = wrapping_mul(x, y)
+	let sa: u8 = saturating_add(x, y)
+	let ss: u8 = saturating_sub(x, y)
+	let sm: u8 = saturating_mul(x, y)
+	let addr: u64 = 0x4000_0000
+	let r8: u8 = mmio_read_u8(addr)
+	let r16: u16 = mmio_read_u16(addr)
+	let r32: u32 = mmio_read_u32(addr)
+	mmio_write_u8(addr, r8)
+	mmio_write_u16(addr, r16)
+	mmio_write_u32(addr, r32)
+	let flag: bool = true
+	match flag {
+		true => mmio_write_u8(addr, 1),
+		false => mmio_write_u8(addr, 0),
+	}
+}
+`
+	mod := lowerSource(t, src)
+	mainFn := findFunc(t, mod, "main")
+	assertNoZeroTemp(t, "main", mainFn.Body)
+
+	addrLocal := findLocalByName(t, mainFn, "addr")
+
+	gotOps := make(map[ir.Op]int)
+	var readU8, readU16, readU32 bool
+	for _, as := range collectAssigns(mainFn.Body) {
+		v := as.Value
+		switch v.Op {
+		case ir.OpWrappingAdd, ir.OpWrappingSub, ir.OpWrappingMul,
+			ir.OpSaturatingAdd, ir.OpSaturatingSub, ir.OpSaturatingMul:
+			if !v.Type.Equal(types.TypeU8) || v.Left == 0 || v.Right == 0 {
+				t.Fatalf("unexpected %s value: %+v", v.Op, v)
+			}
+			gotOps[v.Op]++
+		case ir.OpMmioRead:
+			if v.Left != addrLocal.ID {
+				t.Fatalf("expected mmio_read addr %d, got %d", addrLocal.ID, v.Left)
+			}
+			switch {
+			case v.Type.Equal(types.TypeU8):
+				readU8 = true
+			case v.Type.Equal(types.TypeU16):
+				readU16 = true
+			case v.Type.Equal(types.TypeU32):
+				readU32 = true
+			default:
+				t.Fatalf("unexpected mmio_read type: %v", v.Type)
+			}
+		}
+	}
+	for _, op := range []ir.Op{
+		ir.OpWrappingAdd, ir.OpWrappingSub, ir.OpWrappingMul,
+		ir.OpSaturatingAdd, ir.OpSaturatingSub, ir.OpSaturatingMul,
+	} {
+		if gotOps[op] != 1 {
+			t.Fatalf("expected 1 %s op, got %d", op, gotOps[op])
+		}
+	}
+	if !readU8 || !readU16 || !readU32 {
+		t.Fatalf("missing mmio_read ops: u8=%v u16=%v u32=%v", readU8, readU16, readU32)
+	}
+
+	var writeU8Count, writeU16Count, writeU32Count int
+	var walk func(b *ir.Block)
+	walk = func(b *ir.Block) {
+		if b == nil {
+			return
+		}
+		for _, stmt := range b.Stmts {
+			switch s := stmt.(type) {
+			case *ir.Block:
+				walk(s)
+			case *ir.IfStmt:
+				walk(s.Then)
+				walk(s.Else)
+			case *ir.CallStmt:
+				if s.Value.Op != ir.OpMmioWrite {
+					continue
+				}
+				if !s.Value.Type.Equal(types.TypeVoid) {
+					t.Fatalf("expected mmio_write Type void, got %v", s.Value.Type)
+				}
+				if s.Value.Left != addrLocal.ID || s.Value.Right == 0 {
+					t.Fatalf("unexpected mmio_write operands: left=%d right=%d", s.Value.Left, s.Value.Right)
+				}
+				switch {
+				case s.Value.SrcType.Equal(types.TypeU8):
+					writeU8Count++
+				case s.Value.SrcType.Equal(types.TypeU16):
+					writeU16Count++
+				case s.Value.SrcType.Equal(types.TypeU32):
+					writeU32Count++
+				default:
+					t.Fatalf("unexpected mmio_write SrcType: %v", s.Value.SrcType)
+				}
+			}
+		}
+	}
+	walk(mainFn.Body)
+	if writeU8Count != 3 || writeU16Count != 1 || writeU32Count != 1 {
+		t.Fatalf("unexpected mmio_write counts: u8=%d u16=%d u32=%d (want 3,1,1)",
+			writeU8Count, writeU16Count, writeU32Count)
+	}
+}
+
+func TestLowerV04ExternsNoHeapAndFreestanding(t *testing.T) {
+	freeSrc := `
+@no_heap
+extern fn hal_delay_us(us: u32)
+
+@no_heap
+extern fn hal_read_reg(addr: u64) -> u32
+
+@no_heap
+fn pulse(pin: u64) {
+	let v: u32 = hal_read_reg(pin)
+	hal_delay_us(v)
+}
+`
+	freeMod := lowerSourceWithOptions(t, freeSrc, checker.CheckOptions{Freestanding: true})
+	if !freeMod.Freestanding {
+		t.Fatalf("expected Module.Freestanding == true")
+	}
+	if len(freeMod.Externs) != 2 {
+		t.Fatalf("expected 2 Module.Externs, got %d", len(freeMod.Externs))
+	}
+	ext0 := freeMod.Externs[0]
+	if ext0.Name != "hal_delay_us" || !ext0.NoHeap || len(ext0.Params) != 1 || !ext0.Params[0].Equal(types.TypeU32) || !ext0.Return.Equal(types.TypeVoid) {
+		t.Fatalf("unexpected Externs[0]: %+v", ext0)
+	}
+	ext1 := freeMod.Externs[1]
+	if ext1.Name != "hal_read_reg" || !ext1.NoHeap || len(ext1.Params) != 1 || !ext1.Params[0].Equal(types.TypeU64) || !ext1.Return.Equal(types.TypeU32) {
+		t.Fatalf("unexpected Externs[1]: %+v", ext1)
+	}
+	pulseFn := findFunc(t, freeMod, "pulse")
+	if !pulseFn.NoHeap {
+		t.Fatalf("expected pulseFn.NoHeap == true")
+	}
+	var sawReadExtern, sawDelayExtern bool
+	for _, stmt := range pulseFn.Body.Stmts {
+		switch s := stmt.(type) {
+		case *ir.AssignStmt:
+			if s.Value.Op == ir.OpCall && s.Value.Callee == "hal_read_reg" && s.Value.IsExtern {
+				sawReadExtern = true
+			}
+		case *ir.CallStmt:
+			if s.Value.Op == ir.OpCall && s.Value.Callee == "hal_delay_us" && s.Value.IsExtern {
+				sawDelayExtern = true
+			}
+		}
+	}
+	if !sawReadExtern || !sawDelayExtern {
+		t.Fatalf("expected IsExtern=true on extern calls: read=%v delay=%v", sawReadExtern, sawDelayExtern)
+	}
+
+	hostedSrc := `
+extern fn c_puts(msg: str) -> i32
+
+fn helper(x: i32) -> i32 {
+	return x + 1
+}
+
+fn main() {
+	let s = to_string("hello")
+	let _n = c_puts(s)
+	let _m = helper(1)
+}
+`
+	hostedMod := lowerSource(t, hostedSrc)
+	if hostedMod.Freestanding {
+		t.Fatalf("expected Module.Freestanding == false in hosted mode")
+	}
+	if len(hostedMod.Externs) != 1 || hostedMod.Externs[0].Name != "c_puts" || hostedMod.Externs[0].NoHeap {
+		t.Fatalf("unexpected hosted Externs: %+v", hostedMod.Externs)
+	}
+	if !hostedMod.Externs[0].Params[0].Equal(types.TypeStr) || !hostedMod.Externs[0].Return.Equal(types.TypeI32) {
+		t.Fatalf("unexpected c_puts signature: %+v", hostedMod.Externs[0])
+	}
+	mainFn := findFunc(t, hostedMod, "main")
+	if mainFn.NoHeap {
+		t.Fatalf("expected mainFn.NoHeap == false")
+	}
+	sLocal := findLocalByName(t, mainFn, "s")
+	var viewTemp ir.TempID
+	var sawExtCall, sawInternalCall bool
+	for _, as := range collectAssigns(mainFn.Body) {
+		if as.Value.Op == ir.OpStringView && as.Value.HasPlace && as.Value.SrcPlace.Root == sLocal.ID {
+			viewTemp = as.Target
+		}
+		if as.Value.Op == ir.OpCall && as.Value.Callee == "c_puts" {
+			if !as.Value.IsExtern {
+				t.Fatalf("expected c_puts call to have IsExtern=true")
+			}
+			if viewTemp == 0 || len(as.Value.Args) != 1 || as.Value.Args[0] != viewTemp {
+				t.Fatalf("expected c_puts to receive OpStringView temp %d, got args=%v", viewTemp, as.Value.Args)
+			}
+			sawExtCall = true
+		}
+		if as.Value.Op == ir.OpCall && as.Value.Callee == "helper" {
+			if as.Value.IsExtern {
+				t.Fatalf("expected internal helper call to have IsExtern=false")
+			}
+			sawInternalCall = true
+		}
+	}
+	if viewTemp == 0 || !sawExtCall || !sawInternalCall {
+		t.Fatalf("missing expected calls/view: viewTemp=%d ext=%v internal=%v", viewTemp, sawExtCall, sawInternalCall)
+	}
+}
