@@ -1,0 +1,683 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Kora Programming Language — Tutorial (v1.3)</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #0b1220;
+      --surface: #111a2e;
+      --surface-2: #17233d;
+      --border: #243356;
+      --text: #e6edf7;
+      --muted: #9fb0cc;
+      --cyan: #38bdf8;
+      --coral: #fb923c;
+      --gold: #facc15;
+      --green: #4ade80;
+      --code-bg: #070d18;
+      --radius: 12px;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, "Cascadia Code", "Fira Code", Consolas, monospace;
+    }
+
+    [data-theme="light"] {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-2: #f1f5f9;
+      --border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --cyan: #0284c7;
+      --coral: #ea580c;
+      --gold: #ca8a04;
+      --green: #16a34a;
+      --code-bg: #0f172a;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+
+    header.topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 0.75rem 1.25rem;
+      background: color-mix(in srgb, var(--surface) 92%, transparent);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      font-weight: 800;
+      font-size: 1.1rem;
+      letter-spacing: -0.02em;
+    }
+
+    .brand-dot {
+      width: 12px;
+      height: 12px;
+      border-radius: 4px;
+      background: linear-gradient(135deg, var(--cyan), var(--coral), var(--gold));
+      display: inline-block;
+    }
+
+    .badge {
+      font-size: 0.75rem;
+      font-weight: 700;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--cyan) 18%, transparent);
+      color: var(--cyan);
+      border: 1px solid color-mix(in srgb, var(--cyan) 35%, transparent);
+    }
+
+    .theme-btn {
+      font: inherit;
+      font-size: 0.85rem;
+      font-weight: 600;
+      padding: 0.4rem 0.8rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .theme-btn:hover { border-color: var(--cyan); }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 260px minmax(0, 1fr);
+      max-width: 1280px;
+      margin: 0 auto;
+      gap: 2rem;
+      padding: 1.5rem 1.25rem 4rem;
+    }
+
+    nav.toc {
+      position: sticky;
+      top: 4.5rem;
+      align-self: start;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1rem;
+      max-height: calc(100vh - 5.5rem);
+      overflow-y: auto;
+    }
+
+    nav.toc h2 {
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin: 0 0 0.65rem;
+    }
+
+    nav.toc a {
+      display: block;
+      padding: 0.32rem 0.55rem;
+      border-radius: 6px;
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 0.9rem;
+    }
+
+    nav.toc a:hover, nav.toc a.active {
+      color: var(--cyan);
+      background: color-mix(in srgb, var(--cyan) 12%, transparent);
+    }
+
+    main { min-width: 0; }
+
+    .hero {
+      background: linear-gradient(135deg,
+        color-mix(in srgb, var(--cyan) 16%, var(--surface)),
+        color-mix(in srgb, var(--coral) 12%, var(--surface)));
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 2rem 1.75rem;
+      margin-bottom: 2rem;
+    }
+
+    .hero h1 {
+      margin: 0 0 0.6rem;
+      font-size: clamp(1.75rem, 3.2vw, 2.5rem);
+      line-height: 1.15;
+      letter-spacing: -0.03em;
+    }
+
+    .hero p {
+      margin: 0;
+      color: var(--muted);
+      max-width: 66ch;
+      font-size: 1.02rem;
+    }
+
+    .pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-top: 1.1rem;
+    }
+
+    .pill {
+      font-size: 0.8rem;
+      font-weight: 600;
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+
+    section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.5rem 1.65rem;
+      margin-bottom: 1.5rem;
+      scroll-margin-top: 5rem;
+    }
+
+    section h2 {
+      margin: 0 0 0.75rem;
+      font-size: 1.35rem;
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+    }
+
+    .sec-num {
+      display: inline-grid;
+      place-items: center;
+      width: 1.75rem;
+      height: 1.75rem;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      font-weight: 800;
+      background: linear-gradient(135deg, var(--cyan), var(--coral));
+      color: #0b1220;
+      flex-shrink: 0;
+    }
+
+    h3 {
+      margin: 1.25rem 0 0.45rem;
+      font-size: 1.02rem;
+      color: var(--gold);
+    }
+
+    [data-theme="light"] h3 { color: #b45309; }
+
+    p { margin: 0.5rem 0 0.85rem; }
+
+    ul { margin: 0.4rem 0 0.85rem; padding-left: 1.25rem; }
+    li { margin: 0.25rem 0; }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.88em;
+      padding: 0.12rem 0.35rem;
+      border-radius: 5px;
+      background: var(--surface-2);
+      color: var(--cyan);
+    }
+
+    .code-wrap {
+      position: relative;
+      margin: 0.85rem 0 1rem;
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: var(--code-bg);
+    }
+
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0.38rem 0.8rem;
+      background: #0d1629;
+      border-bottom: 1px solid #1e2d4d;
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      color: #94a3b8;
+    }
+
+    .copy-btn {
+      font: inherit;
+      font-size: 0.72rem;
+      padding: 0.18rem 0.55rem;
+      border-radius: 6px;
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: #e2e8f0;
+      cursor: pointer;
+    }
+
+    .copy-btn:hover { border-color: #38bdf8; color: #38bdf8; }
+
+    pre {
+      margin: 0;
+      padding: 0.95rem 1.05rem;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 0.86rem;
+      line-height: 1.55;
+      color: #e2e8f0;
+    }
+
+    pre code {
+      background: transparent;
+      color: inherit;
+      padding: 0;
+      font-size: inherit;
+    }
+
+    .table-wrap { overflow-x: auto; margin: 0.75rem 0; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.55rem 0.7rem;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      color: var(--muted);
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+
+    .tip {
+      border-left: 3px solid var(--coral);
+      background: color-mix(in srgb, var(--coral) 10%, var(--surface-2));
+      padding: 0.7rem 0.95rem;
+      border-radius: 0 8px 8px 0;
+      font-size: 0.92rem;
+      margin: 0.85rem 0;
+    }
+
+    footer {
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.85rem;
+      padding: 1.5rem 0 0;
+    }
+
+    @media (max-width: 860px) {
+      .layout { grid-template-columns: 1fr; }
+      nav.toc { position: static; max-height: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span>Kora Tutorial</span>
+      <span class="badge">v1.3.0</span>
+    </div>
+    <button class="theme-btn" id="themeToggle" type="button">Light Mode</button>
+  </header>
+
+  <div class="layout">
+    <nav class="toc" aria-label="Tutorial contents">
+      <h2>Contents</h2>
+      <a href="#build">1. Build &amp; Run</a>
+      <a href="#basics">2. Hello World &amp; Types</a>
+      <a href="#control">3. Control Flow</a>
+      <a href="#data">4. Structs, Enums &amp; Result</a>
+      <a href="#memory">5. Zero-GC Memory &amp; DSA</a>
+      <a href="#robotics">6. Robotics &amp; Bare-Metal</a>
+      <a href="#concurrency">7. Concurrency</a>
+      <a href="#contracts">8. Contracts</a>
+      <a href="#ai">9. Tensors, @kernel &amp; MLIR</a>
+      <a href="#stdlib">10. Practical Stdlib</a>
+      <a href="#projects">11. Projects &amp; Tests</a>
+    </nav>
+
+    <main>
+      <div class="hero">
+        <h1>Learn Kora — from Hello World to Robotics &amp; AI</h1>
+        <p>Readable like Python. Fast like C11. Zero garbage collector pauses. Compiles via a permanent <strong>Go → Typed IR → portable ISO C11 → zig cc</strong> pipeline, with optional textual MLIR export.</p>
+        <div class="pills">
+          <span class="pill">Zero-GC Memory</span>
+          <span class="pill">@no_heap Bare-Metal</span>
+          <span class="pill">spawn / join</span>
+          <span class="pill">requires / ensures</span>
+          <span class="pill">Tensor&lt;T&gt; SIMD</span>
+          <span class="pill">kora emit-mlir</span>
+        </div>
+      </div>
+
+      <section id="build">
+        <h2><span class="sec-num">1</span> Build &amp; Run</h2>
+        <p>Kora's compiler uses only the Go standard library and targets <code>zig cc</code> for native compilation and cross-compiling.</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>powershell</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code># Build the compiler
+go build -o kora.exe ./cmd/kora
+
+# Run a Kora file
+.\kora.exe run hello.kora
+
+# Type-check with AI-friendly JSON diagnostics
+.\kora.exe check hello.kora --format=json
+
+# Format canonically
+.\kora.exe fmt -w hello.kora
+
+# Build a native binary
+.\kora.exe build hello.kora -o hello.exe</code></pre>
+        </div>
+      </section>
+
+      <section id="basics">
+        <h2><span class="sec-num">2</span> Hello World, Variables &amp; Types</h2>
+        <div class="code-wrap">
+          <div class="code-head"><span>kora</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>fn main() {
+    let name = "Kora"           // immutable by default
+    let mut count: int = 0      // 'int' is alias for i64
+    let pi: float = 3.14159     // 'float' is alias for f64
+    let flag: byte = 0xFF       // 'byte' is alias for u8
+
+    count = count + 1
+    println(name)
+    println(count)
+    println(pi)
+    println(flag)
+}</code></pre>
+        </div>
+        <ul>
+          <li><strong>Signed integers:</strong> <code>i8</code>, <code>i16</code>, <code>i32</code>, <code>i64</code> (<code>int</code>)</li>
+          <li><strong>Unsigned integers:</strong> <code>u8</code> (<code>byte</code>), <code>u16</code>, <code>u32</code>, <code>u64</code></li>
+          <li><strong>Floats:</strong> <code>f32</code>, <code>f64</code> (<code>float</code>)</li>
+          <li><strong>Other:</strong> <code>bool</code>, <code>str</code> (borrowed slice), <code>String</code> (owned heap string)</li>
+        </ul>
+      </section>
+
+      <section id="control">
+        <h2><span class="sec-num">3</span> Control Flow</h2>
+        <p>Readable boolean operators (<code>and</code>, <code>or</code>, <code>not</code>), half-open ranges (<code>0..5</code>), and wildcard loops (<code>for _ in ...</code>):</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>kora</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>fn main() {
+    let x = 7
+    if x > 5 and x < 10 {
+        println("between 5 and 10")
+    } else {
+        println("other")
+    }
+
+    for i in 0..5 {
+        println(i)
+    }
+
+    let mut ticks = 0
+    for _ in 0..3 {
+        ticks = ticks + 1
+    }
+    println(ticks)
+}</code></pre>
+        </div>
+      </section>
+
+      <section id="data">
+        <h2><span class="sec-num">4</span> Structs, Enums, <code>match</code> &amp; <code>Result&lt;T, E&gt;</code></h2>
+        <p>No classes or inheritance — Kora uses data-oriented structs, enums, exhaustive pattern matching, and <code>?</code> error propagation.</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>kora</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>struct Vec2 {
+    x: f64
+    y: f64
+}
+
+enum Mode {
+    Idle
+    Running(i64)
+}
+
+fn safe_div(a: i64, b: i64) -> Result&lt;i64, str&gt; {
+    if b == 0 {
+        return Err("division by zero")
+    }
+    return Ok(a / b)
+}
+
+fn main() {
+    let p = Vec2 { x: 1.0, y: 2.0 }
+    println(p.x + p.y)
+
+    let m = Mode.Running(42)
+    match m {
+        Mode.Idle => println("idle")
+        Mode.Running(speed) => println(speed)
+    }
+
+    match safe_div(10, 2) {
+        Ok(val) => println(val)
+        Err(msg) => println(msg)
+    }
+}</code></pre>
+        </div>
+      </section>
+
+      <section id="memory">
+        <h2><span class="sec-num">5</span> Zero-GC Memory &amp; Collections</h2>
+        <p>Owning values are dropped deterministically at scope exit — no garbage collector pauses and no manual <code>free()</code>. Parameter pass modes are <code>read</code> (default immutable borrow), <code>mut</code> (exclusive mutable borrow), and <code>take</code> (transfer ownership).</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>kora</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>fn main() {
+    let mut xs = List&lt;i64&gt;()
+    push(xs, 10)
+    push(xs, 20)
+    push(xs, 5)
+    sort(xs)                  // zero-alloc in-place sort
+    println(xs.len)           // 3
+
+    let mut dq = Deque&lt;i64&gt;()
+    push_back(dq, 1)
+    push_front(dq, 2)
+    println(dq.len)           // 2
+
+    let mut m = Map&lt;str, i64&gt;()
+    map_set(m, "score", 100)
+    println(map_has(m, "score"))
+
+    let mut pool = Arena(4096)
+    arena pool {
+        let mut tmp = List&lt;i64&gt;()
+        push(tmp, 99)
+        println(tmp.len)
+    }
+    println(arena_used(pool)) // 0 — restored automatically!
+}</code></pre>
+        </div>
+      </section>
+
+      <section id="robotics">
+        <h2><span class="sec-num">6</span> Robotics &amp; Bare-Metal</h2>
+        <p><code>@no_heap</code> guarantees zero heap allocation transitively. Link C HAL/drivers via <code>extern fn</code> and <code>--link=</code>.</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>kora</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>@no_heap
+fn mask_and_clamp(reg: u32) -> u32 {
+    let masked = reg &amp; 0x00FF_u32
+    return saturating_add(masked, 10_u32)
+}</code></pre>
+        </div>
+        <div class="code-wrap">
+          <div class="code-head"><span>powershell</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>.\kora.exe check examples\firmware_v04.kora --freestanding
+.\kora.exe build --target=arm-none-eabi -o fw.o examples\firmware_v04.kora
+.\kora.exe build --target=riscv32 -o fw_rv32.o examples\firmware_v04.kora
+.\kora.exe build --target=linux-arm64 --freestanding -o fw_arm64.o examples\firmware_v04.kora</code></pre>
+        </div>
+      </section>
+
+      <section id="concurrency">
+        <h2><span class="sec-num">7</span> Structured Concurrency</h2>
+        <div class="code-wrap">
+          <div class="code-head"><span>kora</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>fn work(n: i64) -> i64 {
+    return n * n
+}
+
+fn main() {
+    let t1 = spawn work(6)
+    let t2 = spawn work(8)
+    println(join(t1) + join(t2)) // 100
+    // Unjoined tasks auto-join on scope exit.
+}</code></pre>
+        </div>
+      </section>
+
+      <section id="contracts">
+        <h2><span class="sec-num">8</span> Contracts (<code>requires</code> / <code>ensures</code>)</h2>
+        <div class="code-wrap">
+          <div class="code-head"><span>kora</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>fn clamp(x: f64, lo: f64, hi: f64) -> f64
+    requires lo &lt;= hi
+    ensures result &gt;= lo and result &lt;= hi
+{
+    if x &lt; lo { return lo }
+    if x &gt; hi { return hi }
+    return x
+}</code></pre>
+        </div>
+        <div class="tip">Tip: Pass <code>-DKORA_NO_CONTRACTS</code> to the C compiler if you want to strip runtime contract assertions in ultra-tight release builds.</div>
+      </section>
+
+      <section id="ai">
+        <h2><span class="sec-num">9</span> Tensors, SIMD, <code>@kernel</code> &amp; MLIR</h2>
+        <div class="code-wrap">
+          <div class="code-head"><span>kora</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>@kernel
+fn dot_score(w: Tensor&lt;f64&gt;, x: Tensor&lt;f64&gt;) -> f64 {
+    return tensor_dot(w, x)
+}
+
+fn main() {
+    let mut a = Tensor&lt;f64&gt;(2, 2)
+    tensor_set(a, 0, 0, 1.0)
+    tensor_set(a, 0, 1, 2.0)
+    tensor_set(a, 1, 0, 3.0)
+    tensor_set(a, 1, 1, 4.0)
+
+    let act = tensor_relu(a)
+    let probs = tensor_softmax(act)
+    println(tensor_argmax(probs))
+    println(dot_score(a, a))
+}</code></pre>
+        </div>
+        <p><strong>Available ops:</strong> <code>Tensor&lt;T&gt;(rows, cols)</code>, <code>.rows</code>, <code>.cols</code>, <code>.len</code>, <code>tensor_get</code>, <code>tensor_set</code>, <code>tensor_fill</code>, <code>tensor_add</code>, <code>tensor_sub</code>, <code>tensor_mul</code>, <code>tensor_scale</code>, <code>tensor_dot</code>, <code>tensor_matmul</code>, <code>tensor_transpose</code>, <code>tensor_relu</code>, <code>tensor_sigmoid</code>, <code>tensor_tanh</code>, <code>tensor_softmax</code>, <code>tensor_sum</code>, <code>tensor_argmax</code>.</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>powershell</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>.\kora.exe emit-mlir examples\ai_v10.kora</code></pre>
+        </div>
+      </section>
+
+      <section id="stdlib">
+        <h2><span class="sec-num">10</span> Practical Stdlib (v1.1 – v1.3)</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Category</th><th>Builtins</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Math</strong></td><td><code>abs_i64</code>, <code>min_i64</code>, <code>max_i64</code>, <code>abs_f64</code>, <code>min_f64</code>, <code>max_f64</code>, <code>sqrt_f64</code>, <code>floor_f64</code>, <code>ceil_f64</code>, <code>sin_f64</code>, <code>cos_f64</code>, <code>exp_f64</code>, <code>ln_f64</code></td></tr>
+              <tr><td><strong>Strings (zero-alloc)</strong></td><td><code>str_eq</code>, <code>str_contains</code>, <code>str_starts_with</code>, <code>str_ends_with</code>, <code>str_index_of</code>, <code>str_trim</code>, <code>str_slice</code></td></tr>
+              <tr><td><strong>Parsing</strong></td><td><code>str_to_i64(s) -&gt; Result&lt;i64, str&gt;</code>, <code>str_to_f64(s) -&gt; Result&lt;f64, str&gt;</code></td></tr>
+              <tr><td><strong>File I/O</strong></td><td><code>read_file(path) -&gt; Result&lt;String, str&gt;</code>, <code>write_file(path, content) -&gt; Result&lt;bool, str&gt;</code></td></tr>
+              <tr><td><strong>CLI / Env / Time</strong></td><td><code>arg_count()</code>, <code>arg_get(i)</code>, <code>env_get(name) -&gt; Result&lt;String, str&gt;</code>, <code>clock_ms()</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="projects">
+        <h2><span class="sec-num">11</span> Multi-File Projects &amp; Tests</h2>
+        <div class="code-wrap">
+          <div class="code-head"><span>kora.toml</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>[package]
+name = "my_app"
+entry = "src/main.kora"</code></pre>
+        </div>
+        <div class="code-wrap">
+          <div class="code-head"><span>tests/math_test.kora</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>@test
+fn test_math() {
+    assert(abs_i64(-5) == 5)
+}</code></pre>
+        </div>
+        <div class="code-wrap">
+          <div class="code-head"><span>powershell</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>.\kora.exe check
+.\kora.exe test
+.\kora.exe run</code></pre>
+        </div>
+        <p>Full showcase projects in the repo: <code>examples/drone_autopilot/</code>, <code>examples/mlp_v12.kora</code>, <code>examples/ai_v10.kora</code>, and <code>examples/firmware_v04.kora</code>.</p>
+      </section>
+
+      <footer>
+        Kora Programming Language — v1.3.0 &bull; Zero-GC Systems, Robotics &amp; AI &bull; Works 100% offline
+      </footer>
+    </main>
+  </div>
+
+  <script>
+    const root = document.documentElement;
+    const btn = document.getElementById("themeToggle");
+    btn.addEventListener("click", () => {
+      const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
+      root.setAttribute("data-theme", next);
+      btn.textContent = next === "light" ? "Dark Mode" : "Light Mode";
+    });
+
+    document.querySelectorAll(".copy-btn").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const code = b.closest(".code-wrap").querySelector("pre code").textContent;
+        try {
+          await navigator.clipboard.writeText(code);
+          b.textContent = "Copied!";
+          setTimeout(() => { b.textContent = "Copy"; }, 1200);
+        } catch {
+          b.textContent = "Select & Copy";
+        }
+      });
+    });
+
+    const links = Array.from(document.querySelectorAll("nav.toc a"));
+    const observer = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (entry.isIntersecting) {
+          links.forEach((l) => l.classList.toggle("active", l.getAttribute("href") === "#" + entry.target.id));
+        }
+      });
+    }, { rootMargin: "-20% 0px -70% 0px" });
+    document.querySelectorAll("main section").forEach((s) => observer.observe(s));
+  </script>
+</body>
+</html>

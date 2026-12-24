@@ -32,7 +32,7 @@ kora lsp
 ```
 
 ## Learn Kora
-Start with **[TUTORIAL.md](TUTORIAL.md)** for a complete step-by-step guide with copy-pasteable examples covering syntax, memory, robotics, concurrency, contracts, tensors, and stdlib.
+Start with **[TUTORIAL.md](TUTORIAL.md)** (or open **[docs/tutorial.html](docs/tutorial.html)** in your browser for an interactive offline HTML guide with dark/light mode and copy buttons).
 
 ## Build & Run
 
