@@ -1474,12 +1474,14 @@ func (c *checker) checkStmtFlow(stmt ast.Stmt) flowResult {
 		}
 		prev := c.scope
 		loopScope := newScope(prev)
-		loopScope.vars[s.Var] = &binding{
-			name:    s.Var,
-			typ:     types.TypeI64,
-			mutable: false,
-			node:    s,
-			span:    s.Span,
+		if s.Var != "_" {
+			loopScope.vars[s.Var] = &binding{
+				name:    s.Var,
+				typ:     types.TypeI64,
+				mutable: false,
+				node:    s,
+				span:    s.Span,
+			}
 		}
 		c.info.VarTypes[s] = types.TypeI64
 		c.scope = loopScope

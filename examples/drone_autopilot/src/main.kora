@@ -57,7 +57,7 @@ fn main() {
 
     let mut st = DroneState { alt: 0.0, vel: 0.0 }
     let mut steps: i64 = 0
-    for i in 0..200 {
+    for _ in 0..200 {
         let base_thrust = pid_step(target, st, kp, kd)
         let trim = neural_trim(target - st.alt, st.vel, w)
         let accel = clamp(base_thrust + trim, -20.0, 20.0)

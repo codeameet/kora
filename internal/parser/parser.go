@@ -1211,10 +1211,17 @@ func (p *parser) parseWhileStmt() *ast.WhileStmt {
 func (p *parser) parseForStmt() *ast.ForStmt {
 	forTok := p.advance() // consume 'for'
 
-	varTok, ok := p.expect(lexer.Ident, "E1102", "expected loop variable name after 'for'", "write 'for i in start..end { ... }'")
-	if !ok {
-		p.syncStmt()
-		return nil
+	var varTok lexer.Token
+	if p.cur().Kind == lexer.Underscore {
+		varTok = p.advance()
+		varTok.Lexeme = "_"
+	} else {
+		var ok bool
+		varTok, ok = p.expect(lexer.Ident, "E1102", "expected loop variable name or '_' after 'for'", "write 'for i in start..end { ... }'")
+		if !ok {
+			p.syncStmt()
+			return nil
+		}
 	}
 
 	if _, ok := p.expect(lexer.In, "E1102", "expected 'in' after loop variable", "write 'for i in start..end { ... }'"); !ok {
