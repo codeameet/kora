@@ -34,6 +34,8 @@ kora lsp
 ## Learn Kora
 Start with **[TUTORIAL.md](TUTORIAL.md)** (or open **[docs/tutorial.html](docs/tutorial.html)** in your browser for an interactive offline HTML guide with dark/light mode and copy buttons).
 
+See **[docs/ROADMAP.md](docs/ROADMAP.md)** for the full v1.5 → v3.0 milestones (developer experience, security hardening, capability effects, stdlib, generics/packages, networking, real hardware BSPs, GPU/MLIR, and formal verification).
+
 ## Build & Run
 
 ```powershell
