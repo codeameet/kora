@@ -2369,7 +2369,7 @@ func (l *lowerer) lowerCallValue(out *Block, e *ast.CallExpr) (Value, []TempID) 
 			Left:     vt,
 		}, nil
 
-	case "tensor_add", "tensor_sub", "tensor_mul", "tensor_scale", "tensor_dot", "tensor_matmul":
+	case "tensor_add", "tensor_sub", "tensor_mul", "tensor_scale", "tensor_dot", "tensor_matmul", "tensor_matmul_par":
 		op := OpTensorAdd
 		switch e.Callee {
 		case "tensor_sub":
@@ -2382,6 +2382,8 @@ func (l *lowerer) lowerCallValue(out *Block, e *ast.CallExpr) (Value, []TempID) 
 			op = OpTensorDot
 		case "tensor_matmul":
 			op = OpTensorMatmul
+		case "tensor_matmul_par":
+			op = OpTensorMatmulPar
 		}
 		at := l.lowerExpr(out, e.Args[0])
 		bt := l.lowerExpr(out, e.Args[1])

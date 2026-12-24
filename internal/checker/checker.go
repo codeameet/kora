@@ -238,7 +238,7 @@ func isReservedFuncName(name string) bool {
 		"map_set", "map_get", "map_has", "map_remove", "clear_map",
 		"tensor_get", "tensor_set", "tensor_fill",
 		"tensor_add", "tensor_sub", "tensor_mul", "tensor_scale",
-		"tensor_dot", "tensor_matmul", "tensor_transpose", "tensor_relu",
+		"tensor_dot", "tensor_matmul", "tensor_matmul_par", "tensor_transpose", "tensor_relu",
 		"tensor_sigmoid", "tensor_tanh", "tensor_softmax",
 		"tensor_sum", "tensor_argmax",
 		"join":
@@ -3160,7 +3160,7 @@ func (c *checker) checkV03BuiltinCall(e *ast.CallExpr) (*types.Type, bool) {
 		"push_back", "push_front", "pop_back", "pop_front", "clear_deque",
 		"map_set", "map_get", "map_has", "map_remove", "clear_map",
 		"tensor_add", "tensor_sub", "tensor_mul", "tensor_scale",
-		"tensor_matmul", "tensor_transpose", "tensor_relu",
+		"tensor_matmul", "tensor_matmul_par", "tensor_transpose", "tensor_relu",
 		"tensor_sigmoid", "tensor_tanh", "tensor_softmax",
 		"join",
 		"Arena", "arena_reset", "arena_used", "arena_cap":
@@ -3606,8 +3606,11 @@ func (c *checker) checkV03BuiltinCall(e *ast.CallExpr) (*types.Type, bool) {
 		}
 		return types.TypeVoid, true
 
-	case "tensor_add", "tensor_sub", "tensor_mul", "tensor_matmul":
+	case "tensor_add", "tensor_sub", "tensor_mul", "tensor_matmul", "tensor_matmul_par":
 		c.info.UsesAlloc = true
+		if e.Callee == "tensor_matmul_par" {
+			c.info.UsesThreads = true
+		}
 		if len(e.Args) != 2 {
 			for _, arg := range e.Args {
 				c.checkExpr(arg, nil)

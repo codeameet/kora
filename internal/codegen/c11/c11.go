@@ -2010,6 +2010,9 @@ func (e *emitter) emitValue(v ir.Value) {
 	case ir.OpTensorMatmul:
 		fmt.Fprintf(e.b, "%s_matmul(%s, %s)", tensorHelperPrefix(v.Type), e.tempAddrExpr(v.Left), e.tempAddrExpr(v.Right))
 
+	case ir.OpTensorMatmulPar:
+		fmt.Fprintf(e.b, "%s_matmul_par(%s, %s)", tensorHelperPrefix(v.Type), e.tempAddrExpr(v.Left), e.tempAddrExpr(v.Right))
+
 	case ir.OpTensorTranspose:
 		fmt.Fprintf(e.b, "%s_transpose(%s)", tensorHelperPrefix(v.Type), e.tempAddrExpr(v.Left))
 

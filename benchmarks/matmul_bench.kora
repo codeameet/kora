@@ -1,0 +1,29 @@
+// Kora v1.4 Benchmark: 256x256 f64 Matrix Multiply
+// Compares single-thread SIMD (tensor_matmul) vs 4-thread SIMD (tensor_matmul_par)
+
+fn main() {
+    let n: i64 = 256
+    let mut a = Tensor<f64>(n, n)
+    let mut b = Tensor<f64>(n, n)
+    for r in 0..n {
+        for c in 0..n {
+            tensor_set(a, r, c, 1.0)
+            tensor_set(b, r, c, 2.0)
+        }
+    }
+
+    let t0 = clock_ms()
+    let c1 = tensor_matmul(a, b)
+    let t1 = clock_ms()
+
+    let t2 = clock_ms()
+    let c2 = tensor_matmul_par(a, b)
+    let t3 = clock_ms()
+
+    println("kora_single_ms:")
+    println(t1 - t0)
+    println("kora_par_4t_ms:")
+    println(t3 - t2)
+    println("match:")
+    println(tensor_sum(c1) == tensor_sum(c2))
+}

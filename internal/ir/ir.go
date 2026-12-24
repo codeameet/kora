@@ -183,6 +183,7 @@ const (
 	OpTensorScale
 	OpTensorDot
 	OpTensorMatmul
+	OpTensorMatmulPar
 	OpTensorTranspose
 	OpTensorRelu
 	OpTensorSigmoid
@@ -287,6 +288,7 @@ var opNames = [...]string{
 	OpTensorScale:     "tensor_scale",
 	OpTensorDot:       "tensor_dot",
 	OpTensorMatmul:    "tensor_matmul",
+	OpTensorMatmulPar: "tensor_matmul_par",
 	OpTensorTranspose: "tensor_transpose",
 	OpTensorRelu:      "tensor_relu",
 	OpTensorSigmoid:   "tensor_sigmoid",
