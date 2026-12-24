@@ -1,0 +1,9 @@
+@no_heap
+fn bad_alloc() {
+    let xs = List<int>()
+    println(xs.len)
+}
+
+fn main() {
+    bad_alloc()
+}

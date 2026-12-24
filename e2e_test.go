@@ -912,4 +912,267 @@ func TestE2E(t *testing.T) {
 			t.Fatalf("expected non-empty object file at %s (err=%v)", outObj, err)
 		}
 	})
+
+	t.Run("v04_happy_paths", func(t *testing.T) {
+		cases := []struct {
+			name string
+			file string
+			want string
+		}{
+			{
+				name: "v04_literals_bitwise",
+				file: filepath.Join("testdata", "v04_literals_bitwise.kora"),
+				want: strings.Join([]string{
+					"10",
+					"65280",
+					"2571",
+					"165",
+					"15",
+					"1000000",
+					"-128",
+					"4",
+					"240",
+					"48",
+					"-4",
+					"-8",
+					"-128",
+					"1",
+					"0",
+				}, "\n") + "\n",
+			},
+			{
+				name: "v04_dsp_math",
+				file: filepath.Join("testdata", "v04_dsp_math.kora"),
+				want: strings.Join([]string{
+					"4",
+					"251",
+					"144",
+					"255",
+					"0",
+					"255",
+					"127",
+					"-128",
+					"-128",
+					"-128",
+					"-128",
+				}, "\n") + "\n",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				stdout, stderr, code, err := runCmd(koraBin, "run", tc.file)
+				if err != nil {
+					t.Fatalf("exec error: %v", err)
+				}
+				if code != 0 {
+					t.Fatalf("expected exit 0, got %d; stderr:\n%s", code, stderr)
+				}
+				if got := normalizeNewlines(stdout); got != tc.want {
+					t.Fatalf("stdout mismatch:\ngot:\n%q\nwant:\n%q", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("v04_ffi_mmio_linked", func(t *testing.T) {
+		koraFile := filepath.Join("testdata", "v04_ffi_mmio.kora")
+		halFile := filepath.Join("testdata", "sim_hal.c")
+		stdout, stderr, code, err := runCmd(koraBin, "run", koraFile, "--link="+halFile)
+		if err != nil {
+			t.Fatalf("exec error: %v", err)
+		}
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d; stderr:\n%s", code, stderr)
+		}
+		// 0xCAFE1234 = 3405648436
+		want := "3405648436\n42\n8\n"
+		if got := normalizeNewlines(stdout); got != want {
+			t.Fatalf("stdout mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("v04_runtime_traps", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			file        string
+			stderrMatch string
+		}{
+			{
+				name:        "v04_trap_shift_oob",
+				file:        filepath.Join("testdata", "v04_trap_shift_oob.kora"),
+				stderrMatch: "shift",
+			},
+			{
+				name:        "v04_trap_shift_neg",
+				file:        filepath.Join("testdata", "v04_trap_shift_neg.kora"),
+				stderrMatch: "shift",
+			},
+			{
+				name:        "v04_trap_mmio_null",
+				file:        filepath.Join("testdata", "v04_trap_mmio_null.kora"),
+				stderrMatch: "null mmio",
+			},
+			{
+				name:        "v04_trap_mmio_unaligned",
+				file:        filepath.Join("testdata", "v04_trap_mmio_unaligned.kora"),
+				stderrMatch: "unaligned mmio",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				stdout, stderr, code, err := runCmd(koraBin, "run", tc.file)
+				if err != nil {
+					t.Fatalf("exec error: %v", err)
+				}
+				if code != 1 {
+					t.Fatalf("expected exit 1, got %d; stdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+				}
+				if !strings.Contains(strings.ToLower(stderr), tc.stderrMatch) {
+					t.Fatalf("expected stderr to contain %q, got:\n%s", tc.stderrMatch, stderr)
+				}
+			})
+		}
+	})
+
+	t.Run("v04_check_json_errors", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			file     string
+			wantCode string
+		}{
+			{
+				name:     "v04_err_no_heap_alloc",
+				file:     filepath.Join("testdata", "v04_err_no_heap_alloc.kora"),
+				wantCode: "E2020",
+			},
+			{
+				name:     "v04_err_no_heap_call",
+				file:     filepath.Join("testdata", "v04_err_no_heap_call.kora"),
+				wantCode: "E2020",
+			},
+			{
+				name:     "v04_err_extern_str_return",
+				file:     filepath.Join("testdata", "v04_err_extern_str_return.kora"),
+				wantCode: "",
+			},
+			{
+				name:     "v04_err_hex_invalid",
+				file:     filepath.Join("testdata", "v04_err_hex_invalid.kora"),
+				wantCode: "E1005",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				stdout, stderr, code, err := runCmd(koraBin, "check", "--format=json", tc.file)
+				if err != nil {
+					t.Fatalf("exec error: %v", err)
+				}
+				if code != 1 {
+					t.Fatalf("expected exit 1, got %d; stdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+				}
+				var diags []diag.Diagnostic
+				if err := json.Unmarshal([]byte(stdout), &diags); err != nil {
+					t.Fatalf("stdout is not valid JSON array: %v\nstdout:\n%s", err, stdout)
+				}
+				if len(diags) == 0 {
+					t.Fatalf("expected at least 1 diagnostic, got none")
+				}
+				if tc.wantCode != "" {
+					found := false
+					for _, d := range diags {
+						if d.Code == tc.wantCode {
+							found = true
+							break
+						}
+					}
+					if !found {
+						t.Fatalf("expected diagnostic code %s, got %+v", tc.wantCode, diags)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("v04_firmware_cross_compile", func(t *testing.T) {
+		fwPath := filepath.Join("examples", "firmware_v04.kora")
+		tmp := t.TempDir()
+
+		// Verify freestanding check passes.
+		stdout, stderr, code, err := runCmd(koraBin, "check", "--freestanding", fwPath)
+		if err != nil || code != 0 {
+			t.Fatalf("kora check --freestanding failed (code=%d, err=%v): stdout=%s stderr=%s", code, err, stdout, stderr)
+		}
+
+		// Verify emitted C contains no KORA_USE_ALLOC.
+		emittedC := filepath.Join(tmp, "firmware_v04.c")
+		if _, stderr, code, err := runCmd(koraBin, "emit-c", "--freestanding", "-o", emittedC, fwPath); err != nil || code != 0 {
+			t.Fatalf("emit-c --freestanding failed (code=%d, err=%v): %s", code, err, stderr)
+		}
+		cBytes, err := os.ReadFile(emittedC)
+		if err != nil {
+			t.Fatalf("read emitted C: %v", err)
+		}
+		if strings.Contains(string(cBytes), "#define KORA_USE_ALLOC") {
+			t.Fatalf("firmware_v04.kora must not define KORA_USE_ALLOC")
+		}
+
+		for _, tc := range []struct {
+			target  string
+			outName string
+			extra   []string
+		}{
+			{target: "arm-none-eabi", outName: "firmware_arm.o"},
+			{target: "riscv32", outName: "firmware_rv32.o"},
+			{target: "linux-arm64", outName: "firmware_arm64.o", extra: []string{"--freestanding"}},
+		} {
+			outPath := filepath.Join(tmp, tc.outName)
+			args := append([]string{"build", "--target=" + tc.target}, tc.extra...)
+			args = append(args, "-o", outPath, fwPath)
+			if _, stderr, code, err := runCmd(koraBin, args...); err != nil || code != 0 {
+				t.Fatalf("kora build %v failed (code=%d, err=%v): %s", args, code, err, stderr)
+			}
+			data, err := os.ReadFile(outPath)
+			if err != nil || len(data) < 4 || string(data[:4]) != "\x7fELF" {
+				t.Fatalf("expected valid ELF output for %s at %s (len=%d, err=%v)", tc.target, outPath, len(data), err)
+			}
+		}
+	})
+
+	t.Run("v04_freestanding_multi_object_link", func(t *testing.T) {
+		zig := findZig(t)
+		tmp := t.TempDir()
+		fileA := filepath.Join("testdata", "v04_freestanding_a.kora")
+		fileB := filepath.Join("testdata", "v04_freestanding_b.kora")
+
+		for _, tc := range []struct {
+			target string
+			triple string
+		}{
+			{target: "arm-none-eabi", triple: "thumb-freestanding-none"},
+			{target: "riscv32", triple: "riscv32-freestanding-none"},
+		} {
+			objA := filepath.Join(tmp, tc.target+"_a.o")
+			objB := filepath.Join(tmp, tc.target+"_b.o")
+			outElf := filepath.Join(tmp, tc.target+"_linked.elf")
+
+			if _, stderr, code, err := runCmd(koraBin, "build", "--target="+tc.target, "-o", objA, fileA); err != nil || code != 0 {
+				t.Fatalf("build A (%s) failed (code=%d, err=%v): %s", tc.target, code, err, stderr)
+			}
+			if _, stderr, code, err := runCmd(koraBin, "build", "--target="+tc.target, "-o", objB, fileB); err != nil || code != 0 {
+				t.Fatalf("build B (%s) failed (code=%d, err=%v): %s", tc.target, code, err, stderr)
+			}
+
+			_, ccStderr, ccCode, ccErr := runCmd(zig, "cc", "-target", tc.triple, "-nostdlib", "-Wl,--no-entry", "-o", outElf, objA, objB)
+			if ccErr != nil || ccCode != 0 {
+				t.Fatalf("linking %s objects failed (code=%d, err=%v): %s", tc.target, ccCode, ccErr, ccStderr)
+			}
+			data, err := os.ReadFile(outElf)
+			if err != nil || len(data) < 4 || string(data[:4]) != "\x7fELF" {
+				t.Fatalf("expected valid linked ELF for %s (len=%d, err=%v)", tc.target, len(data), err)
+			}
+		}
+	})
 }

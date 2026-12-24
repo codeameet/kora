@@ -1,0 +1,6 @@
+fn main() {
+    let x: i32 = 8
+    let s: i32 = -1
+    let y = x >> s
+    println(y)
+}

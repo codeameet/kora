@@ -1,0 +1,4 @@
+fn main() {
+    let v = mmio_read_u32(0)
+    println(v)
+}

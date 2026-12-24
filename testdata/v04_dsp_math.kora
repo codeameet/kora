@@ -1,0 +1,33 @@
+@no_heap
+fn wrap_demo_u8(a: u8, b: u8) -> u8 {
+    return wrapping_add(a, b)
+}
+
+fn main() {
+    let wa: u8 = wrap_demo_u8(250, 10)
+    let ws: u8 = wrapping_sub(5, 10)
+    let wm: u8 = wrapping_mul(20, 20)
+
+    let sa: u8 = saturating_add(250, 10)
+    let ss: u8 = saturating_sub(5, 10)
+    let sm: u8 = saturating_mul(20, 20)
+
+    let ia: i8 = saturating_add(120, 20)
+    let isub: i8 = saturating_sub(-120, 20)
+    let imul: i8 = saturating_mul(-64, 4)
+
+    let iw: i8 = wrapping_add(127, 1)
+    let iwm: i8 = wrapping_mul(-128, -1)
+
+    println(wa)
+    println(ws)
+    println(wm)
+    println(sa)
+    println(ss)
+    println(sm)
+    println(ia)
+    println(isub)
+    println(imul)
+    println(iw)
+    println(iwm)
+}

@@ -1,0 +1,48 @@
+// Kora v0.4 bare-metal firmware showcase.
+// Compile with:
+//   kora build --target=arm-none-eabi examples/firmware_v04.kora -o firmware.o
+//   kora build --target=riscv32 examples/firmware_v04.kora -o firmware_rv32.o
+//   kora check --freestanding examples/firmware_v04.kora
+
+struct PidConfig {
+    kp: i16
+    bias: i16
+}
+
+@no_heap
+fn extract_adc_12bit(raw: u16) -> u16 {
+    return raw & 0x0FFF
+}
+
+@no_heap
+fn pack_status(enabled: bool, fault: bool, mode: u8) -> u32 {
+    let mut reg: u32 = 0b0000_0000
+    if enabled {
+        reg = reg | (1 << 0)
+    }
+    if fault {
+        reg = reg | (1 << 1)
+    }
+    reg = reg | (((mode & 0x0F) as u32) << 4)
+    return reg
+}
+
+@no_heap
+fn step_pwm_controller(ctrl_reg: u64, cfg: PidConfig, raw_adc: u16, setpoint: i16) -> i16 {
+    let sample = extract_adc_12bit(raw_adc) as i16
+    let err = saturating_sub(setpoint, sample)
+    let p_term = saturating_mul(err, cfg.kp)
+    let out = saturating_add(p_term, cfg.bias)
+
+    let fault = (err > 1_000) or (err < -1_000)
+    let status = pack_status(true, fault, 0b0101)
+    let prev = mmio_read_u32(ctrl_reg)
+    let cleared = prev & (~0x00FF)
+    mmio_write_u32(ctrl_reg, cleared | status)
+    return out
+}
+
+@no_heap
+fn tick_counter(counter: u8, delta: u8) -> u8 {
+    return wrapping_add(counter, delta)
+}

@@ -1,0 +1,4 @@
+@no_heap
+fn module_a_compute(x: u32, y: u32) -> u32 {
+    return wrapping_add(x << 2, y & 0xFF)
+}

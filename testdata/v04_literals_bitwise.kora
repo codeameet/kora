@@ -1,0 +1,35 @@
+fn main() {
+    let dec_zero_lead: i32 = 010
+    let hex_val: u32 = 0xFF_00
+    let hex_upper: u32 = 0X0A_0B
+    let bin_val: u8 = 0b1010_0101
+    let bin_upper: u8 = 0B0000_1111
+    let sep_val: i64 = 1_000_000
+    let neg_i8: i8 = -0x80i8
+
+    let arr: [byte; 0x04] = [0x01; 0b100]
+    let mask: u8 = ~0x0F
+    let shifted_u: u8 = (0b1100_0011 as u8) >> 2
+    let shifted_s: i8 = (-8 as i8) >> 1
+    let shifted_s0: i8 = (-8 as i8) >> 0
+    let left_s: i8 = (1 as i8) << 7
+
+    let prec: i32 = 1 | 2 ^ 3 & 6
+    let nested: List<List<i32>> = List<List<i32>>()
+
+    println(dec_zero_lead)
+    println(hex_val)
+    println(hex_upper)
+    println(bin_val)
+    println(bin_upper)
+    println(sep_val)
+    println(neg_i8)
+    println(arr.len)
+    println(mask)
+    println(shifted_u)
+    println(shifted_s)
+    println(shifted_s0)
+    println(left_s)
+    println(prec)
+    println(nested.len)
+}

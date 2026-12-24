@@ -1,0 +1,12 @@
+fn may_heap() {
+    println(1)
+}
+
+@no_heap
+fn caller() {
+    may_heap()
+}
+
+fn main() {
+    caller()
+}

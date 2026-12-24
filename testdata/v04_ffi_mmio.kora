@@ -1,0 +1,61 @@
+struct SimSensor {
+    x: i32
+    y: i32
+}
+
+@no_heap
+extern fn sim_reg_u8_addr() -> u64
+@no_heap
+extern fn sim_reg_u16_addr() -> u64
+@no_heap
+extern fn sim_reg_u32_addr() -> u64
+@no_heap
+extern fn sim_read_raw_u8() -> u8
+@no_heap
+extern fn sim_read_raw_u16() -> u16
+@no_heap
+extern fn sim_read_raw_u32() -> u32
+@no_heap
+extern fn sim_str_len(s: str) -> i32
+@no_heap
+extern fn sim_sensor_sum(s: SimSensor) -> i32
+@no_heap
+extern fn sim_make_sensor(x: i32, y: i32) -> SimSensor
+
+@no_heap
+fn hw_write_and_verify() -> u32 {
+    let a8 = sim_reg_u8_addr()
+    mmio_write_u8(a8, 0x5A)
+    let r8 = mmio_read_u8(a8)
+
+    let a16 = sim_reg_u16_addr()
+    mmio_write_u16(a16, 0x1234)
+    let r16 = mmio_read_u16(a16)
+
+    let a32 = sim_reg_u32_addr()
+    let init32 = mmio_read_u32(a32)
+    mmio_write_u32(a32, (init32 & 0xFFFF_0000) | (r16 as u32))
+    let r32 = mmio_read_u32(a32)
+
+    if r8 != sim_read_raw_u8() {
+        return 0
+    }
+    if r16 != sim_read_raw_u16() {
+        return 0
+    }
+    if r32 != sim_read_raw_u32() {
+        return 0
+    }
+    return r32
+}
+
+fn main() {
+    let val = hw_write_and_verify()
+    let s = sim_make_sensor(19, 23)
+    let sum = sim_sensor_sum(s)
+    let slen = sim_str_len("kora-ffi")
+
+    println(val)
+    println(sum)
+    println(slen)
+}
