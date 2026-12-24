@@ -1320,4 +1320,70 @@ func TestE2E(t *testing.T) {
 			t.Fatalf("stdout mismatch:\ngot:\n%q\nwant:\n%q", got, want)
 		}
 	})
+
+	t.Run("v10_ai_and_compute", func(t *testing.T) {
+		cases := []struct {
+			name string
+			file string
+			want string
+		}{
+			{
+				name: "v10_contracts",
+				file: filepath.Join("testdata", "v10_contracts.kora"),
+				want: "10\n0\n4.5\n42\n",
+			},
+			{
+				name: "v10_tensor_simd",
+				file: filepath.Join("testdata", "v10_tensor_simd.kora"),
+				want: "2\n2\n4\n3\n10\n6\n12\n19\n22\n43\n50\n20\n3\n0\n7.5\n2\n70\n0\n",
+			},
+			{
+				name: "v10_ai_example",
+				file: filepath.Join("examples", "ai_v10.kora"),
+				want: "0\n4.5\n8.5\n",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				stdout, stderr, code, err := runCmd(koraBin, "run", tc.file)
+				if err != nil {
+					t.Fatalf("exec error: %v", err)
+				}
+				if code != 0 {
+					t.Fatalf("expected exit 0, got %d; stderr:\n%s", code, stderr)
+				}
+				if got := normalizeNewlines(stdout); got != tc.want {
+					t.Fatalf("stdout mismatch:\ngot:\n%q\nwant:\n%q", got, tc.want)
+				}
+			})
+		}
+
+		t.Run("v10_trap_requires", func(t *testing.T) {
+			stdout, stderr, code, err := runCmd(koraBin, "run", filepath.Join("testdata", "v10_trap_requires.kora"))
+			if err != nil {
+				t.Fatalf("exec error: %v", err)
+			}
+			if code != 1 {
+				t.Fatalf("expected exit 1, got %d; stdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+			}
+			if !strings.Contains(stderr, "requires contract violated") {
+				t.Fatalf("expected contract violation message, got:\n%s", stderr)
+			}
+		})
+
+		t.Run("v10_emit_mlir", func(t *testing.T) {
+			stdout, stderr, code, err := runCmd(koraBin, "emit-mlir", filepath.Join("testdata", "v10_tensor_simd.kora"))
+			if err != nil {
+				t.Fatalf("exec error: %v", err)
+			}
+			if code != 0 {
+				t.Fatalf("expected exit 0, got %d; stderr:\n%s", code, stderr)
+			}
+			for _, want := range []string{"kora.kernel = true", "tensor.empty", "linalg.matmul"} {
+				if !strings.Contains(stdout, want) {
+					t.Fatalf("emit-mlir output missing %q:\n%s", want, stdout)
+				}
+			}
+		})
+	})
 }
