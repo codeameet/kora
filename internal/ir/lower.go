@@ -2225,6 +2225,20 @@ func (l *lowerer) lowerCallValue(out *Block, e *ast.CallExpr) (Value, []TempID) 
 			Right:   valT,
 		}, nil
 
+	case "sort":
+		place := l.lowerPlace(out, e.Args[0])
+		argType := l.info.ExprTypes[e.Args[0]]
+		var elemType *types.Type
+		if argType != nil {
+			elemType = argType.Elem
+		}
+		return Value{
+			Op:       OpSort,
+			Type:     types.TypeVoid,
+			SrcType:  elemType,
+			SrcPlace: place,
+		}, nil
+
 	case "assert":
 		condT := l.lowerExpr(out, e.Args[0])
 		msg := fmt.Sprintf("assertion failed at %s:%d:%d", filepath.Base(e.Span.File), e.Span.Line, e.Span.Col)

@@ -1410,6 +1410,94 @@ static inline void kora_drop_String(kora_string *s) {
 /* =========================================================================
  * Hosted OS Shim (omitted when KORA_FREESTANDING is defined)
  * ========================================================================= */
+#define KORA_HEAPSORT_BODY(T)                                        \
+    size_t i;                                                        \
+    if (n < 2) {                                                     \
+        return;                                                      \
+    }                                                                \
+    for (i = n / 2; i > 0; i--) {                                    \
+        size_t root = i - 1;                                         \
+        for (;;) {                                                   \
+            size_t child = root * 2 + 1;                             \
+            T tmp;                                                   \
+            if (child >= n) {                                        \
+                break;                                               \
+            }                                                        \
+            if (child + 1 < n && a[child] < a[child + 1]) {          \
+                child++;                                             \
+            }                                                        \
+            if (!(a[root] < a[child])) {                             \
+                break;                                               \
+            }                                                        \
+            tmp = a[root];                                           \
+            a[root] = a[child];                                      \
+            a[child] = tmp;                                          \
+            root = child;                                            \
+        }                                                            \
+    }                                                                \
+    for (i = n - 1; i > 0; i--) {                                    \
+        size_t root = 0;                                             \
+        T tmp = a[0];                                                \
+        a[0] = a[i];                                                 \
+        a[i] = tmp;                                                  \
+        for (;;) {                                                   \
+            size_t child = root * 2 + 1;                             \
+            if (child >= i) {                                        \
+                break;                                               \
+            }                                                        \
+            if (child + 1 < i && a[child] < a[child + 1]) {          \
+                child++;                                             \
+            }                                                        \
+            if (!(a[root] < a[child])) {                             \
+                break;                                               \
+            }                                                        \
+            tmp = a[root];                                           \
+            a[root] = a[child];                                      \
+            a[child] = tmp;                                          \
+            root = child;                                            \
+        }                                                            \
+    }
+
+static inline void kora_sort_i8(int8_t *a, size_t n) {
+    KORA_HEAPSORT_BODY(int8_t)
+}
+
+static inline void kora_sort_i16(int16_t *a, size_t n) {
+    KORA_HEAPSORT_BODY(int16_t)
+}
+
+static inline void kora_sort_i32(int32_t *a, size_t n) {
+    KORA_HEAPSORT_BODY(int32_t)
+}
+
+static inline void kora_sort_i64(int64_t *a, size_t n) {
+    KORA_HEAPSORT_BODY(int64_t)
+}
+
+static inline void kora_sort_u8(uint8_t *a, size_t n) {
+    KORA_HEAPSORT_BODY(uint8_t)
+}
+
+static inline void kora_sort_u16(uint16_t *a, size_t n) {
+    KORA_HEAPSORT_BODY(uint16_t)
+}
+
+static inline void kora_sort_u32(uint32_t *a, size_t n) {
+    KORA_HEAPSORT_BODY(uint32_t)
+}
+
+static inline void kora_sort_u64(uint64_t *a, size_t n) {
+    KORA_HEAPSORT_BODY(uint64_t)
+}
+
+static inline void kora_sort_f32(float *a, size_t n) {
+    KORA_HEAPSORT_BODY(float)
+}
+
+static inline void kora_sort_f64(double *a, size_t n) {
+    KORA_HEAPSORT_BODY(double)
+}
+
 #ifndef KORA_FREESTANDING
 
 #include <inttypes.h>

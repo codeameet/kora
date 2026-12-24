@@ -1259,4 +1259,18 @@ func TestE2E(t *testing.T) {
 			t.Fatalf("unexpected kora test output:\n%s", stdout)
 		}
 	})
+
+	t.Run("v05b_sort", func(t *testing.T) {
+		stdout, stderr, code, err := runCmd(koraBin, "run", filepath.Join("testdata", "v05b_sort.kora"))
+		if err != nil {
+			t.Fatalf("exec error: %v", err)
+		}
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d; stderr:\n%s", code, stderr)
+		}
+		want := "-3\n0\n7\n19\n42\n-1.25\n2\n3.5\n9\n"
+		if got := normalizeNewlines(stdout); got != want {
+			t.Fatalf("stdout mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+		}
+	})
 }

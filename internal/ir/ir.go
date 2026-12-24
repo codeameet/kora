@@ -160,6 +160,7 @@ const (
 	OpMmioRead
 	OpMmioWrite
 	OpAssert
+	OpSort
 )
 
 var opNames = [...]string{
@@ -231,6 +232,7 @@ var opNames = [...]string{
 	OpMmioRead:       "mmio_read",
 	OpMmioWrite:      "mmio_write",
 	OpAssert:         "assert",
+	OpSort:           "sort",
 }
 
 // String returns a human-readable name for the IR op.

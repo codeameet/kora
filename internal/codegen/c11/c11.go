@@ -1481,6 +1481,14 @@ func (e *emitter) emitValue(v ir.Value) {
 	case ir.OpAssert:
 		fmt.Fprintf(e.b, "if (!(%s)) { kora_trap(%s); }", e.tempExpr(v.Left), formatCString(v.StrVal))
 
+	case ir.OpSort:
+		placeExpr, placeType := e.formatPlace(v.SrcPlace)
+		if placeType != nil && placeType.Kind == types.Array {
+			fmt.Fprintf(e.b, "kora_sort_%s(%s.data, (size_t)%d)", v.SrcType.Kind.String(), placeExpr, placeType.Len)
+		} else {
+			fmt.Fprintf(e.b, "kora_sort_%s(%s.data, %s.len)", v.SrcType.Kind.String(), placeExpr, placeExpr)
+		}
+
 	case ir.OpEq:
 		lt := e.tempTypes[v.Left]
 		if lt != nil && lt.Kind == types.Str {

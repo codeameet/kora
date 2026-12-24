@@ -1,0 +1,26 @@
+@no_heap
+fn sort_in_no_heap(mut xs: [i64; 5]) -> i64 {
+    sort(xs)
+    return xs[0]
+}
+
+fn main() {
+    let mut arr: [i64; 5] = [42, -3, 19, 0, 7]
+    sort(arr)
+    for i in 0..arr.len {
+        println(arr[i])
+    }
+
+    let mut xs = List<f64>()
+    push(xs, 3.5)
+    push(xs, -1.25)
+    push(xs, 2.0)
+    sort(xs)
+    for i in 0..xs.len {
+        println(xs[i])
+    }
+
+    let mut empty: [i32; 1] = [9]
+    sort(empty)
+    println(empty[0])
+}

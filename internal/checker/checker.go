@@ -228,7 +228,7 @@ func isReservedFuncName(name string) bool {
 		"mmio_read_u8", "mmio_write_u8",
 		"mmio_read_u16", "mmio_write_u16",
 		"mmio_read_u32", "mmio_write_u32",
-		"assert", "assert_eq":
+		"assert", "assert_eq", "sort":
 		return true
 	default:
 		return false
@@ -3212,6 +3212,46 @@ func (c *checker) checkV04BuiltinCall(e *ast.CallExpr, expected *types.Type) (*t
 			return types.TypeUnknown, true
 		}
 		return at, true
+
+	case "sort":
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(
+				e.Span,
+				"E2010",
+				fmt.Sprintf("builtin 'sort' expects 1 argument, got %d", len(e.Args)),
+				"call 'sort(xs)' with a mutable array, slice, or List of numeric values",
+			)
+			return types.TypeVoid, true
+		}
+		xt := c.checkExpr(e.Args[0], nil)
+		if xt.Kind != types.Unknown {
+			var elem *types.Type
+			switch xt.Kind {
+			case types.Array, types.Slice, types.List:
+				elem = xt.Elem
+			default:
+				c.error(
+					e.Args[0].NodeSpan(),
+					"E2004",
+					fmt.Sprintf("builtin 'sort' expects an array, slice, or List, got '%s'", xt.String()),
+					"pass a mutable [T; N], []T, or List<T> of numeric values",
+				)
+				return types.TypeVoid, true
+			}
+			if elem == nil || !elem.IsNumeric() {
+				c.error(
+					e.Args[0].NodeSpan(),
+					"E2004",
+					fmt.Sprintf("builtin 'sort' only supports numeric element types, got '%s'", xt.String()),
+					"use an array, slice, or List of i8..i64, u8..u64, f32, or f64",
+				)
+			}
+			c.checkMutCallArg(e.Args[0], xt, "sort")
+		}
+		return types.TypeVoid, true
 
 	case "assert":
 		if !c.info.TestMode {

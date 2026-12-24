@@ -14,6 +14,7 @@ import (
 	"kora/internal/codegen/c11"
 	"kora/internal/driver"
 	korafmt "kora/internal/fmt"
+	"kora/internal/lsp"
 	"kora/internal/manifest"
 	"kora/internal/testrunner"
 )
@@ -52,6 +53,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdFmt(args[1:], stdout, stderr)
 	case "test":
 		return cmdTest(args[1:], stdout, stderr)
+	case "lsp":
+		if err := lsp.NewServer(os.Stdin, os.Stdout).Serve(); err != nil {
+			fmt.Fprintf(stderr, "kora lsp: %v\n", err)
+			return 1
+		}
+		return 0
 	default:
 		fmt.Fprintf(stderr, "kora: unknown subcommand %q\n\n", args[0])
 		printUsage(stderr)
@@ -75,6 +82,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "      format Kora source files canonically")
 	fmt.Fprintln(w, "  test [path]... [--format=json] [--link=<path>]...")
 	fmt.Fprintln(w, "      discover and run @test functions")
+	fmt.Fprintln(w, "  lsp")
+	fmt.Fprintln(w, "      run the stdio JSON-RPC 2.0 language server")
 	fmt.Fprintln(w, "")
 	fmt.Fprintf(w, "supported targets: %s\n", strings.Join(driver.SupportedTargets(), ", "))
 }
