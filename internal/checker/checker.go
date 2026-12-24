@@ -59,6 +59,7 @@ type Info struct {
 	ArenaOrigins     map[ast.Expr]*ast.ArenaStmt
 	MatchArmValues   map[*ast.MatchExpr]bool
 	UsesAlloc        bool
+	UsesThreads      bool
 	Freestanding     bool
 	TestMode         bool
 }
@@ -231,7 +232,8 @@ func isReservedFuncName(name string) bool {
 		"assert", "assert_eq", "sort",
 		"Deque", "Map",
 		"push_back", "push_front", "pop_back", "pop_front", "clear_deque",
-		"map_set", "map_get", "map_has", "map_remove", "clear_map":
+		"map_set", "map_get", "map_has", "map_remove", "clear_map",
+		"join":
 		return true
 	default:
 		return false
@@ -647,6 +649,16 @@ func (c *checker) resolveType(te ast.TypeExpr, fallback diag.Span) *types.Type {
 			return types.TypeUnknown
 		}
 		return types.NewResult(okT, errT)
+
+	case *ast.TaskType:
+		c.info.UsesAlloc = true
+		c.info.UsesThreads = true
+		elem := c.resolveType(t.Elem, t.Span)
+		if elem.Kind != types.Unknown && elem.Kind != types.Void && !c.info.Registry.IsCopy(elem) {
+			c.error(t.Span, "E2004", fmt.Sprintf("Task result type must be Copy or void, got '%s'", elem.String()), "return a Copy type or void from spawned functions")
+			return types.TypeUnknown
+		}
+		return types.NewTask(elem)
 
 	case *ast.DequeType:
 		c.info.UsesAlloc = true
@@ -2298,6 +2310,51 @@ func (c *checker) inferExpr(expr ast.Expr, expected *types.Type) *types.Type {
 		}
 		return types.NewSlice(objType.Elem)
 
+	case *ast.SpawnExpr:
+		if c.info.Freestanding {
+			c.error(e.Span, "E2021", "'spawn' is not supported in --freestanding mode", "compile for a hosted target to use OS threads")
+		}
+		if c.inNoHeap() {
+			c.error(e.Span, "E2020", fmt.Sprintf("@no_heap function '%s' cannot use 'spawn'", c.curFunc.Name), "remove 'spawn' or remove '@no_heap'")
+		}
+		c.info.UsesAlloc = true
+		c.info.UsesThreads = true
+		if e.Call == nil {
+			return types.TypeUnknown
+		}
+		sig, ok := c.info.Funcs[e.Call.Callee]
+		if !ok || sig.IsExtern {
+			for _, a := range e.Call.Args {
+				c.checkExpr(a, nil)
+			}
+			c.error(e.Span, "E2001", fmt.Sprintf("cannot spawn unknown or extern function '%s'", e.Call.Callee), "spawn a named Kora 'fn' taking Copy arguments")
+			return types.TypeUnknown
+		}
+		if len(e.Call.Args) != len(sig.Params) {
+			for _, a := range e.Call.Args {
+				c.checkExpr(a, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("spawn '%s' expects %d argument(s), got %d", e.Call.Callee, len(sig.Params), len(e.Call.Args)), "pass matching arguments to the spawned function")
+			return types.NewTask(sig.Return)
+		}
+		for i, a := range e.Call.Args {
+			pt := sig.Params[i]
+			if sig.ParamModes[i] != ast.PassRead {
+				c.error(a.NodeSpan(), "E2008", fmt.Sprintf("spawned function '%s' parameter %d cannot use '%s' pass mode", e.Call.Callee, i+1, sig.ParamModes[i].String()), "pass Copy parameters by value to spawned functions")
+			}
+			if !c.info.Registry.IsCopy(pt) {
+				c.error(a.NodeSpan(), "E2004", fmt.Sprintf("spawned function '%s' argument %d must be Copy, got '%s'", e.Call.Callee, i+1, pt.String()), "only Copy values may cross thread boundaries in v0.5c")
+			}
+			at := c.checkExpr(a, pt)
+			if at.Kind != types.Unknown && !at.Equal(pt) {
+				c.error(a.NodeSpan(), "E2004", fmt.Sprintf("argument %d of spawn '%s': expected '%s', got '%s'", i+1, e.Call.Callee, pt.String(), at.String()), expectedMismatchSuggestion(pt, at))
+			}
+		}
+		if sig.Return.Kind != types.Void && sig.Return.Kind != types.Unknown && !c.info.Registry.IsCopy(sig.Return) {
+			c.error(e.Span, "E2004", fmt.Sprintf("spawned function '%s' return type must be Copy or void, got '%s'", e.Call.Callee, sig.Return.String()), "return a Copy type or void from spawned functions")
+		}
+		return types.NewTask(sig.Return)
+
 	case *ast.DequeNewExpr:
 		if c.inNoHeap() {
 			c.error(e.Span, "E2020", fmt.Sprintf("@no_heap function '%s' cannot construct 'Deque<T>()'", c.curFunc.Name), "remove the heap allocation or remove '@no_heap' from this function")
@@ -2985,6 +3042,7 @@ func (c *checker) checkV03BuiltinCall(e *ast.CallExpr) (*types.Type, bool) {
 		"push", "pop", "clear",
 		"push_back", "push_front", "pop_back", "pop_front", "clear_deque",
 		"map_set", "map_get", "map_has", "map_remove", "clear_map",
+		"join",
 		"Arena", "arena_reset", "arena_used", "arena_cap":
 		if c.inNoHeap() {
 			c.error(
@@ -3136,6 +3194,30 @@ func (c *checker) checkV03BuiltinCall(e *ast.CallExpr) (*types.Type, bool) {
 			c.moveValue(e.Args[1], elemExpected)
 		}
 		return types.TypeVoid, true
+
+	case "join":
+		if c.info.Freestanding {
+			c.error(e.Span, "E2021", "'join' is not supported in --freestanding mode", "compile for a hosted target to use OS threads")
+		}
+		c.info.UsesAlloc = true
+		c.info.UsesThreads = true
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'join' expects 1 argument, got %d", len(e.Args)), "call 'join(task)'")
+			return types.TypeUnknown, true
+		}
+		tt := c.checkExpr(e.Args[0], nil)
+		if tt.Kind == types.Unknown {
+			return types.TypeUnknown, true
+		}
+		if tt.Kind != types.Task {
+			c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'join': expected 'Task<T>', got '%s'", tt.String()), "pass a Task returned by 'spawn'")
+			return types.TypeUnknown, true
+		}
+		c.moveValue(e.Args[0], tt)
+		return tt.Elem, true
 
 	case "push_back", "push_front":
 		c.info.UsesAlloc = true

@@ -205,7 +205,7 @@ func BuildCWithOptions(cSource string, outPath string, cc Compiler, opts BuildOp
 		args = append(args, targetArgs...)
 		args = append(args, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", srcPath, "-o", outPath)
 		if !targetIsWindows {
-			args = append(args, "-lm")
+			args = append(args, "-lm", "-pthread")
 		}
 		return runCompiler(cc, args)
 	}
@@ -245,7 +245,7 @@ func BuildCWithOptions(cSource string, outPath string, cc Compiler, opts BuildOp
 	linkArgs = append(linkArgs, linkInputs...)
 	linkArgs = append(linkArgs, "-o", outPath)
 	if !targetIsWindows {
-		linkArgs = append(linkArgs, "-lm")
+		linkArgs = append(linkArgs, "-lm", "-pthread")
 	}
 	return runCompiler(cc, linkArgs)
 }

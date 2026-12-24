@@ -35,6 +35,7 @@ const (
 	Map
 	String
 	Arena
+	Task
 	Result
 )
 
@@ -63,6 +64,7 @@ var kindNames = [...]string{
 	Map:     "Map",
 	String:  "String",
 	Arena:   "Arena",
+	Task:    "Task",
 	Result:  "result",
 }
 
@@ -218,6 +220,11 @@ func NewDeque(elem *Type) *Type {
 	return &Type{Kind: Deque, Elem: elem}
 }
 
+// NewTask constructs an owning thread handle type Task<elem>.
+func NewTask(elem *Type) *Type {
+	return &Type{Kind: Task, Elem: elem}
+}
+
 // NewMap constructs a dynamic owning hash map type Map<key, val>.
 func NewMap(key, val *Type) *Type {
 	return &Type{Kind: Map, KeyType: key, ValType: val}
@@ -253,7 +260,7 @@ func (t *Type) Equal(other *Type) bool {
 		return t.Name == other.Name
 	case Array:
 		return t.Len == other.Len && t.Elem.Equal(other.Elem)
-	case Slice, List, Deque:
+	case Slice, List, Deque, Task:
 		return t.Elem.Equal(other.Elem)
 	case Map:
 		return t.KeyType.Equal(other.KeyType) && t.ValType.Equal(other.ValType)
@@ -280,6 +287,8 @@ func (t *Type) String() string {
 		return fmt.Sprintf("List<%s>", t.Elem.String())
 	case Deque:
 		return fmt.Sprintf("Deque<%s>", t.Elem.String())
+	case Task:
+		return fmt.Sprintf("Task<%s>", t.Elem.String())
 	case Map:
 		return fmt.Sprintf("Map<%s, %s>", t.KeyType.String(), t.ValType.String())
 	case Result:
@@ -404,6 +413,8 @@ func (t *Type) Key() string {
 		return "list_" + t.Elem.Key()
 	case Deque:
 		return "deque_" + t.Elem.Key()
+	case Task:
+		return "task_" + t.Elem.Key()
 	case Map:
 		kk := t.KeyType.Key()
 		vk := t.ValType.Key()

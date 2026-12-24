@@ -131,6 +131,15 @@ type ListType struct {
 func (t *ListType) NodeSpan() diag.Span { return t.Span }
 func (t *ListType) typeExprNode()       {}
 
+// TaskType represents an owning thread handle type: Task<T>.
+type TaskType struct {
+	Elem TypeExpr
+	Span diag.Span
+}
+
+func (t *TaskType) NodeSpan() diag.Span { return t.Span }
+func (t *TaskType) typeExprNode()       {}
+
 // DequeType represents a dynamic ring-buffer deque type: Deque<T>.
 type DequeType struct {
 	Elem TypeExpr
@@ -608,6 +617,15 @@ type TryExpr struct {
 
 func (e *TryExpr) NodeSpan() diag.Span { return e.Span }
 func (e *TryExpr) exprNode()           {}
+
+// SpawnExpr represents spawning an OS thread: spawn fn_name(args...).
+type SpawnExpr struct {
+	Call *CallExpr
+	Span diag.Span
+}
+
+func (e *SpawnExpr) NodeSpan() diag.Span { return e.Span }
+func (e *SpawnExpr) exprNode()           {}
 
 // MatchPatternKind identifies the kind of pattern in a match arm.
 type MatchPatternKind int

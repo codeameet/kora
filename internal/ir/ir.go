@@ -173,6 +173,8 @@ const (
 	OpMapHas
 	OpMapRemove
 	OpMapClear
+	OpSpawn
+	OpJoin
 )
 
 var opNames = [...]string{
@@ -257,6 +259,8 @@ var opNames = [...]string{
 	OpMapHas:         "map_has",
 	OpMapRemove:      "map_remove",
 	OpMapClear:       "map_clear",
+	OpSpawn:          "spawn",
+	OpJoin:           "join",
 }
 
 // String returns a human-readable name for the IR op.
@@ -468,5 +472,6 @@ type Module struct {
 	Externs      []*ExternFunc
 	Funcs        []*Function
 	UsesAlloc    bool
+	UsesThreads  bool
 	Freestanding bool
 }

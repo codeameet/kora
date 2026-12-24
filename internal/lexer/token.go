@@ -84,6 +84,7 @@ const (
 	Arena
 	Import
 	Pub
+	Spawn
 	Underscore
 )
 
@@ -152,6 +153,7 @@ var kindNames = [...]string{
 	Arena:      "arena",
 	Import:     "import",
 	Pub:        "pub",
+	Spawn:      "spawn",
 	Underscore: "_",
 }
 
@@ -207,6 +209,7 @@ var keywords = map[string]Kind{
 	"arena":    Arena,
 	"import":   Import,
 	"pub":      Pub,
+	"spawn":    Spawn,
 }
 
 func lookupIdent(ident string) Kind {

@@ -1,0 +1,29 @@
+fn sum_range(start: i64, end: i64) -> i64 {
+    let mut acc: i64 = 0
+    for i in start..end {
+        acc = acc + i
+    }
+    return acc
+}
+
+fn square(x: i64) -> i64 {
+    return x * x
+}
+
+fn main() {
+    let t1 = spawn sum_range(1, 51)
+    let t2 = spawn sum_range(51, 101)
+    let s1 = join(t1)
+    let s2 = join(t2)
+    println(s1 + s2)
+
+    let a = spawn square(6)
+    let b = spawn square(8)
+    println(join(a) + join(b))
+
+    // Structured concurrency: unjoined Task is automatically joined on scope exit.
+    if true {
+        let _bg = spawn square(9)
+    }
+    println("done")
+}

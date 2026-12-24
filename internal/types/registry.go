@@ -212,7 +212,7 @@ func (r *Registry) isOwning(t *Type, visited map[string]bool) bool {
 		return false
 	}
 	switch t.Kind {
-	case List, Deque, Map, String, Arena:
+	case List, Deque, Map, String, Arena, Task:
 		return true
 	case Array:
 		return r.isOwning(t.Elem, visited)

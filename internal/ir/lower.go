@@ -22,6 +22,7 @@ func Lower(prog *ast.Program, info *checker.Info) *Module {
 	}
 	mod.Registry = info.Registry
 	mod.UsesAlloc = info.UsesAlloc
+	mod.UsesThreads = info.UsesThreads
 	mod.Freestanding = info.Freestanding
 	mod.Externs = make([]*ExternFunc, 0, len(prog.Externs))
 	for _, ext := range prog.Externs {
@@ -1215,6 +1216,24 @@ func (l *lowerer) lowerExpr(out *Block, expr ast.Expr) TempID {
 		})
 		return t
 
+	case *ast.SpawnExpr:
+		args := make([]TempID, len(e.Call.Args))
+		for i, a := range e.Call.Args {
+			args[i] = l.lowerExpr(out, a)
+		}
+		t := l.newStmtTemp(typ)
+		l.emit(out, &AssignStmt{
+			Target: t,
+			Value: Value{
+				Op:     OpSpawn,
+				Type:   typ,
+				Callee: e.Call.Callee,
+				Args:   args,
+			},
+			Span: e.Span,
+		})
+		return t
+
 	case *ast.DequeNewExpr:
 		val := Value{
 			Op:   OpDequeNew,
@@ -2108,6 +2127,15 @@ func (l *lowerer) lowerCallValue(out *Block, e *ast.CallExpr) (Value, []TempID) 
 			HasPlace: true,
 			SrcPlace: place,
 			Left:     valT,
+		}, postDead
+
+	case "join":
+		taskT := l.lowerExpr(out, e.Args[0])
+		postDead := []TempID{taskT}
+		return Value{
+			Op:   OpJoin,
+			Type: retType,
+			Left: taskT,
 		}, postDead
 
 	case "push_back", "push_front":

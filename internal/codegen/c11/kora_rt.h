@@ -1625,4 +1625,91 @@ static inline void kora_println_str(kora_str s) {
 
 #endif /* KORA_FREESTANDING */
 
+#if defined(KORA_USE_THREADS) && !defined(KORA_FREESTANDING)
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+typedef void (*kora_thread_fn)(void *);
+
+typedef struct kora_thread {
+    HANDLE handle;
+} kora_thread;
+
+typedef struct kora_win_thread_ctx {
+    kora_thread_fn fn;
+    void *arg;
+} kora_win_thread_ctx;
+
+static DWORD WINAPI kora_win_thread_entry(LPVOID raw) {
+    kora_win_thread_ctx *ctx = (kora_win_thread_ctx *)raw;
+    kora_thread_fn fn = ctx->fn;
+    void *arg = ctx->arg;
+    kora_free(ctx);
+    fn(arg);
+    return 0;
+}
+
+static inline kora_thread kora_thread_spawn(kora_thread_fn fn, void *arg) {
+    kora_thread th;
+    kora_win_thread_ctx *ctx = (kora_win_thread_ctx *)kora_alloc(sizeof(kora_win_thread_ctx));
+    ctx->fn = fn;
+    ctx->arg = arg;
+    th.handle = CreateThread(NULL, 0, kora_win_thread_entry, ctx, 0, NULL);
+    if (th.handle == NULL) {
+        kora_free(ctx);
+        kora_trap("failed to spawn thread");
+    }
+    return th;
+}
+
+static inline void kora_thread_join(kora_thread th) {
+    if (th.handle != NULL) {
+        WaitForSingleObject(th.handle, INFINITE);
+        CloseHandle(th.handle);
+    }
+}
+#else
+#include <pthread.h>
+
+typedef void (*kora_thread_fn)(void *);
+
+typedef struct kora_thread {
+    pthread_t handle;
+} kora_thread;
+
+typedef struct kora_posix_thread_ctx {
+    kora_thread_fn fn;
+    void *arg;
+} kora_posix_thread_ctx;
+
+static void *kora_posix_thread_entry(void *raw) {
+    kora_posix_thread_ctx *ctx = (kora_posix_thread_ctx *)raw;
+    kora_thread_fn fn = ctx->fn;
+    void *arg = ctx->arg;
+    kora_free(ctx);
+    fn(arg);
+    return NULL;
+}
+
+static inline kora_thread kora_thread_spawn(kora_thread_fn fn, void *arg) {
+    kora_thread th;
+    kora_posix_thread_ctx *ctx = (kora_posix_thread_ctx *)kora_alloc(sizeof(kora_posix_thread_ctx));
+    ctx->fn = fn;
+    ctx->arg = arg;
+    if (pthread_create(&th.handle, NULL, kora_posix_thread_entry, ctx) != 0) {
+        kora_free(ctx);
+        kora_trap("failed to spawn thread");
+    }
+    return th;
+}
+
+static inline void kora_thread_join(kora_thread th) {
+    pthread_join(th.handle, NULL);
+}
+#endif
+#endif /* KORA_USE_THREADS && !KORA_FREESTANDING */
+
 #endif /* KORA_RT_H */

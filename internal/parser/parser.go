@@ -723,6 +723,21 @@ func (p *parser) parseTypeExpr() ast.TypeExpr {
 	switch tok.Kind {
 	case lexer.Ident:
 		p.advance()
+		if tok.Lexeme == "Task" && p.cur().Kind == lexer.Lt {
+			p.advance() // consume '<'
+			elemType := p.parseTypeExpr()
+			endTok, ok := p.expect(lexer.Gt, "E1102", "expected '>' to close Task<T> type", "add a closing '>'")
+			endSpan := tok.Span
+			if ok {
+				endSpan = endTok.Span
+			} else if elemType != nil {
+				endSpan = elemType.NodeSpan()
+			}
+			return &ast.TaskType{
+				Elem: elemType,
+				Span: mergeSpan(tok.Span, endSpan),
+			}
+		}
 		if tok.Lexeme == "List" && p.cur().Kind == lexer.Lt {
 			p.advance() // consume '<'
 			elemType := p.parseTypeExpr()
@@ -1411,6 +1426,18 @@ func (p *parser) parsePrimary(stopAtRange bool, allowStructLit bool) ast.Expr {
 		return p.parseArrayLitOrRepeat()
 	case lexer.Match:
 		return p.parseMatchExpr()
+	case lexer.Spawn:
+		spawnTok := p.advance()
+		expr := p.parseExpr(precUnary, false, true)
+		call, ok := expr.(*ast.CallExpr)
+		if !ok {
+			p.error(spawnTok.Span, "E1102", "expected direct function call after 'spawn'", "write 'spawn worker(arg1, arg2)'")
+			return nil
+		}
+		return &ast.SpawnExpr{
+			Call: call,
+			Span: mergeSpan(spawnTok.Span, call.Span),
+		}
 	case lexer.LParen:
 		p.advance()
 		expr := p.parseExpr(precLowest, false, true)

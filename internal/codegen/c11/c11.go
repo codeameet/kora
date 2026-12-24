@@ -73,6 +73,11 @@ func Emit(mod *ir.Module, sourceFile string) string {
 			body.WriteByte('\n')
 		}
 
+		// Emit spawn trampoline helpers for any functions launched via `spawn`.
+		if mod.UsesThreads {
+			e.emitSpawnHelpers(mod)
+		}
+
 		// Function definitions.
 		hasMain := false
 		for _, fn := range mod.Funcs {
@@ -106,6 +111,9 @@ func Emit(mod *ir.Module, sourceFile string) string {
 	}
 	if mod != nil && mod.UsesAlloc {
 		b.WriteString("#define KORA_USE_ALLOC 1\n")
+	}
+	if mod != nil && mod.UsesThreads {
+		b.WriteString("#define KORA_USE_THREADS 1\n")
 	}
 	// Preserve `static inline` linkage so linking multiple freestanding Kora .o
 	// files produces zero duplicate kora_* symbols, while emitting only the
@@ -380,7 +388,7 @@ func (e *emitter) ensureForwardDecl(t *types.Type) {
 			fmt.Fprintf(e.b, "typedef struct %s %s;\n", ct, ct)
 			e.fwdDeclared[key] = true
 		}
-	case types.Array, types.Slice, types.List, types.Deque, types.Map, types.Result:
+	case types.Array, types.Slice, types.List, types.Deque, types.Map, types.Task, types.Result:
 		key := t.Key()
 		if !e.fwdDeclared[key] && !e.emittedTypes[key] {
 			ct := cType(t)
@@ -425,7 +433,7 @@ func (e *emitter) emitTypeDecl(t *types.Type) {
 		return
 	}
 	switch t.Kind {
-	case types.Struct, types.Enum, types.Array, types.Slice, types.List, types.Deque, types.Map, types.Result:
+	case types.Struct, types.Enum, types.Array, types.Slice, types.List, types.Deque, types.Map, types.Task, types.Result:
 	default:
 		return
 	}
@@ -507,6 +515,13 @@ func (e *emitter) emitTypeDecl(t *types.Type) {
 			fmt.Fprintf(e.b, "typedef struct %s { %s *data; size_t len; } %s;\n", ct, cType(t.Elem), ct)
 		} else {
 			fmt.Fprintf(e.b, "typedef struct { %s *data; size_t len; } %s;\n", cType(t.Elem), ct)
+		}
+
+	case types.Task:
+		if e.fwdDeclared[key] {
+			fmt.Fprintf(e.b, "typedef struct %s { void *state; kora_thread thread; void (*drop_fn)(void *); } %s;\n", ct, ct)
+		} else {
+			fmt.Fprintf(e.b, "typedef struct { void *state; kora_thread thread; void (*drop_fn)(void *); } %s;\n", ct)
 		}
 
 	case types.Deque:
@@ -673,6 +688,8 @@ func (e *emitter) registerDropType(t *types.Type) {
 	e.dropOrder = append(e.dropOrder, t)
 
 	switch t.Kind {
+	case types.Task:
+		// Task drop_fn only frees the control block; no nested element drop needed for Copy T.
 	case types.List, types.Deque:
 		if e.isOwning(t.Elem) {
 			e.registerDropType(t.Elem)
@@ -729,6 +746,13 @@ func (e *emitter) emitModuleDrops() {
 func (e *emitter) emitDropFunc(t *types.Type) {
 	fmt.Fprintf(e.b, "static void %s(%s *p) {\n", dropFuncName(t), cType(t))
 	switch t.Kind {
+	case types.Task:
+		e.b.WriteString("    if (p->state != NULL) {\n")
+		e.b.WriteString("        kora_thread_join(p->thread);\n")
+		e.b.WriteString("        if (p->drop_fn != NULL) { p->drop_fn(p->state); }\n")
+		e.b.WriteString("        p->state = NULL;\n")
+		e.b.WriteString("    }\n")
+
 	case types.Deque:
 		e.b.WriteString("    if (p->data != NULL) {\n")
 		if e.isOwning(t.Elem) {
@@ -1328,6 +1352,58 @@ func (e *emitter) emitAssign(s *ir.AssignStmt, indent int) {
 			e.emitIndent(indent)
 			fmt.Fprintf(e.b, "kora_alive_%d = true;\n", s.Target)
 		}
+
+	case ir.OpSpawn:
+		calleeCType := "kora_fn_" + s.Value.Callee
+		taskCType := cType(s.Value.Type)
+		retType := s.Value.Type.Elem
+		e.emitIndent(indent)
+		e.b.WriteString("{\n")
+		e.emitIndent(indent + 1)
+		fmt.Fprintf(e.b, "kora_tstate_%s *kora_st = (kora_tstate_%s *)kora_alloc(sizeof(kora_tstate_%s));\n", calleeCType, calleeCType, calleeCType)
+		if retType != nil && retType.Kind != types.Void {
+			e.emitIndent(indent + 1)
+			fmt.Fprintf(e.b, "kora_st->result = (%s)%s;\n", cType(retType), cZero(retType))
+		}
+		for i, arg := range s.Value.Args {
+			e.emitIndent(indent + 1)
+			fmt.Fprintf(e.b, "kora_st->a%d = %s;\n", i, e.tempExpr(arg))
+		}
+		e.emitIndent(indent + 1)
+		fmt.Fprintf(e.b, "kora_thread kora_th = kora_thread_spawn(kora_ttramp_%s, kora_st);\n", calleeCType)
+		e.emitIndent(indent + 1)
+		fmt.Fprintf(e.b, "kora_v%d = (%s){ kora_st, kora_th, kora_tdrop_%s };\n", s.Target, taskCType, calleeCType)
+		if e.hasAlive[s.Target] {
+			e.emitIndent(indent + 1)
+			fmt.Fprintf(e.b, "kora_alive_%d = true;\n", s.Target)
+		}
+		e.emitIndent(indent)
+		e.b.WriteString("}\n")
+
+	case ir.OpJoin:
+		taskT := s.Value.Left
+		taskType := e.tempTypes[taskT]
+		retType := s.Value.Type
+		e.emitIndent(indent)
+		e.b.WriteString("{\n")
+		if e.hasAlive[taskT] {
+			e.emitIndent(indent + 1)
+			fmt.Fprintf(e.b, "kora_alive_%d = false;\n", taskT)
+		}
+		e.emitIndent(indent + 1)
+		fmt.Fprintf(e.b, "%s *kora_tp = &kora_v%d;\n", cType(taskType), taskT)
+		e.emitIndent(indent + 1)
+		e.b.WriteString("kora_thread_join(kora_tp->thread);\n")
+		if retType != nil && retType.Kind != types.Void {
+			e.emitIndent(indent + 1)
+			fmt.Fprintf(e.b, "kora_v%d = *(%s *)kora_tp->state;\n", s.Target, cType(retType))
+		}
+		e.emitIndent(indent + 1)
+		e.b.WriteString("if (kora_tp->drop_fn != NULL && kora_tp->state != NULL) { kora_tp->drop_fn(kora_tp->state); }\n")
+		e.emitIndent(indent + 1)
+		e.b.WriteString("kora_tp->state = NULL;\n")
+		e.emitIndent(indent)
+		e.b.WriteString("}\n")
 
 	case ir.OpDequePopBack, ir.OpDequePopFront:
 		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
@@ -2088,7 +2164,7 @@ func cType(t *types.Type) string {
 		return "kora_string"
 	case types.Arena:
 		return "kora_arena"
-	case types.Struct, types.Enum, types.Array, types.Slice, types.List, types.Deque, types.Map:
+	case types.Struct, types.Enum, types.Array, types.Slice, types.List, types.Deque, types.Map, types.Task:
 		return "kora_" + t.Key()
 	case types.Result:
 		okKey := t.Ok.Key()
@@ -2121,6 +2197,8 @@ func cZero(t *types.Type) string {
 		return "{ NULL, 0, 0, 0, NULL }"
 	case types.Map:
 		return "{ NULL, NULL, NULL, 0, 0, 0, NULL }"
+	case types.Task:
+		return "{ NULL, { 0 }, NULL }"
 	case types.Arena:
 		return "{ NULL, 0, 0 }"
 	case types.Struct, types.Array, types.Slice, types.Enum, types.Result:
@@ -2530,4 +2608,83 @@ func (e *emitter) emitMapRemove(v ir.Value, target ir.TempID, assign bool, inden
 	e.b.WriteString("}\n")
 	e.emitIndent(indent)
 	e.b.WriteString("}\n")
+}
+
+func (e *emitter) emitSpawnHelpers(mod *ir.Module) {
+	seen := make(map[string]bool)
+	funcsByName := make(map[string]*ir.Function, len(mod.Funcs))
+	for _, fn := range mod.Funcs {
+		if fn != nil {
+			funcsByName[fn.Name] = fn
+		}
+	}
+	var walk func(blk *ir.Block)
+	walk = func(blk *ir.Block) {
+		if blk == nil {
+			return
+		}
+		for _, stmt := range blk.Stmts {
+			switch s := stmt.(type) {
+			case *ir.Block:
+				walk(s)
+			case *ir.IfStmt:
+				walk(s.Then)
+				walk(s.Else)
+			case *ir.WhileStmt:
+				walk(s.CondBlock)
+				walk(s.Body)
+			case *ir.ArenaScopeStmt:
+				walk(s.Body)
+			case *ir.AssignStmt:
+				if s.Value.Op != ir.OpSpawn {
+					continue
+				}
+				callee := s.Value.Callee
+				if seen[callee] {
+					continue
+				}
+				seen[callee] = true
+				fn := funcsByName[callee]
+				if fn == nil {
+					continue
+				}
+				cname := "kora_fn_" + callee
+				hasRet := fn.Return != nil && fn.Return.Kind != types.Void
+				fmt.Fprintf(e.b, "typedef struct {\n")
+				if hasRet {
+					fmt.Fprintf(e.b, "    %s result;\n", cType(fn.Return))
+				}
+				for i, p := range fn.Params {
+					fmt.Fprintf(e.b, "    %s a%d;\n", cType(p.Type), i)
+				}
+				if !hasRet && len(fn.Params) == 0 {
+					e.b.WriteString("    int _unused;\n")
+				}
+				fmt.Fprintf(e.b, "} kora_tstate_%s;\n", cname)
+				fmt.Fprintf(e.b, "static void kora_ttramp_%s(void *raw) {\n", cname)
+				fmt.Fprintf(e.b, "    kora_tstate_%s *st = (kora_tstate_%s *)raw;\n", cname, cname)
+				if len(fn.Params) == 0 && !hasRet {
+					e.b.WriteString("    (void)st;\n")
+				}
+				e.b.WriteString("    ")
+				if hasRet {
+					e.b.WriteString("st->result = ")
+				}
+				fmt.Fprintf(e.b, "%s(", cname)
+				for i := range fn.Params {
+					if i > 0 {
+						e.b.WriteString(", ")
+					}
+					fmt.Fprintf(e.b, "st->a%d", i)
+				}
+				e.b.WriteString(");\n}\n")
+				fmt.Fprintf(e.b, "static void kora_tdrop_%s(void *raw) { kora_free(raw); }\n\n", cname)
+			}
+		}
+	}
+	for _, fn := range mod.Funcs {
+		if fn != nil {
+			walk(fn.Body)
+		}
+	}
 }
