@@ -173,6 +173,20 @@ const (
 	OpMapHas
 	OpMapRemove
 	OpMapClear
+	OpTensorNew
+	OpTensorGet
+	OpTensorSet
+	OpTensorFill
+	OpTensorAdd
+	OpTensorSub
+	OpTensorMul
+	OpTensorScale
+	OpTensorDot
+	OpTensorMatmul
+	OpTensorTranspose
+	OpTensorRelu
+	OpTensorSum
+	OpTensorArgmax
 	OpSpawn
 	OpJoin
 )
@@ -259,6 +273,20 @@ var opNames = [...]string{
 	OpMapHas:         "map_has",
 	OpMapRemove:      "map_remove",
 	OpMapClear:       "map_clear",
+	OpTensorNew:       "tensor_new",
+	OpTensorGet:       "tensor_get",
+	OpTensorSet:       "tensor_set",
+	OpTensorFill:      "tensor_fill",
+	OpTensorAdd:       "tensor_add",
+	OpTensorSub:       "tensor_sub",
+	OpTensorMul:       "tensor_mul",
+	OpTensorScale:     "tensor_scale",
+	OpTensorDot:       "tensor_dot",
+	OpTensorMatmul:    "tensor_matmul",
+	OpTensorTranspose: "tensor_transpose",
+	OpTensorRelu:      "tensor_relu",
+	OpTensorSum:       "tensor_sum",
+	OpTensorArgmax:    "tensor_argmax",
 	OpSpawn:          "spawn",
 	OpJoin:           "join",
 }
@@ -455,15 +483,29 @@ type ExternFunc struct {
 	Span   diag.Span
 }
 
+// ContractStmt asserts a runtime requires/ensures contract condition.
+type ContractStmt struct {
+	Kind string // "requires" or "ensures"
+	Cond TempID
+	Msg  string
+	Span diag.Span
+}
+
+func (s *ContractStmt) stmtNode()           {}
+func (s *ContractStmt) NodeSpan() diag.Span { return s.Span }
+
 // Function is a lowered function definition with all locals registered flat.
 type Function struct {
-	Name   string
-	Params []Param
-	Locals []Local
-	Return *types.Type
-	Body   *Block
-	NoHeap bool
-	Span   diag.Span
+	Name        string
+	Params      []Param
+	Locals      []Local
+	Return      *types.Type
+	Body        *Block
+	NoHeap      bool
+	IsKernel    bool
+	NumRequires int
+	NumEnsures  int
+	Span        diag.Span
 }
 
 // Module is the top-level lowered IR program.

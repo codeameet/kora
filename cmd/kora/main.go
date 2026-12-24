@@ -12,6 +12,7 @@ import (
 
 	"kora/internal/checker"
 	"kora/internal/codegen/c11"
+	"kora/internal/codegen/mlir"
 	"kora/internal/driver"
 	korafmt "kora/internal/fmt"
 	"kora/internal/lsp"
@@ -45,6 +46,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdCheck(args[1:], stdout, stderr)
 	case "emit-c":
 		return cmdEmitC(args[1:], stdout, stderr)
+	case "emit-mlir":
+		return cmdEmitMLIR(args[1:], stdout, stderr)
 	case "build":
 		return cmdBuild(args[1:], stderr)
 	case "run":
@@ -74,6 +77,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "      parse and type-check a Kora file")
 	fmt.Fprintln(w, "  emit-c <file.kora> [-o out.c] [--freestanding]")
 	fmt.Fprintln(w, "      emit standalone ISO C11 code")
+	fmt.Fprintln(w, "  emit-mlir <file.kora> [-o out.mlir] [--freestanding]")
+	fmt.Fprintln(w, "      emit textual MLIR (func/arith/scf/tensor/linalg) with @kernel & contract metadata")
 	fmt.Fprintln(w, "  build <file.kora> [-o out] [--target=<alias>] [--freestanding] [--link=<path>]...")
 	fmt.Fprintln(w, "      compile a Kora file to a native binary or freestanding object")
 	fmt.Fprintln(w, "  run [file.kora] [--link=<path>]...")
@@ -221,6 +226,64 @@ func cmdEmitC(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if err := os.WriteFile(*outPath, []byte(cSource), 0o644); err != nil {
+		fmt.Fprintf(stderr, "kora: write %s: %v\n", *outPath, err)
+		return 1
+	}
+	return 0
+}
+
+func cmdEmitMLIR(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("emit-mlir", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	outPath := fs.String("o", "", "output MLIR file path (defaults to stdout)")
+	freestanding := fs.Bool("freestanding", false, "emit MLIR in freestanding mode")
+
+	pos, err := parseInterleaved(fs, args)
+	if err != nil {
+		return 1
+	}
+	if len(pos) > 1 {
+		fmt.Fprintln(stderr, "usage: kora emit-mlir [file.kora] [-o out.mlir] [--freestanding]")
+		return 1
+	}
+	file, m, err := resolveManifestEntry(pos)
+	if err != nil {
+		fmt.Fprintf(stderr, "kora: %v\n", err)
+		return 1
+	}
+	if file == "" {
+		fmt.Fprintln(stderr, "usage: kora emit-mlir [file.kora] [-o out.mlir] [--freestanding]")
+		return 1
+	}
+	effFreestanding := *freestanding
+	projectRoot := ""
+	if m != nil {
+		projectRoot = m.Root
+		if len(pos) == 0 && m.Freestanding {
+			effFreestanding = true
+		}
+	}
+	mod, src, diags, err := driver.CheckFileWithProject(file, checker.CheckOptions{
+		Freestanding: effFreestanding,
+	}, projectRoot)
+	if err != nil {
+		fmt.Fprintf(stderr, "kora: %v\n", err)
+		return 1
+	}
+	if diags.HasErrors() {
+		io.WriteString(stderr, diags.FormatHuman(src))
+		return 1
+	}
+
+	mlirSource := mlir.Emit(mod, file)
+	if *outPath == "" {
+		if _, err := io.WriteString(stdout, mlirSource); err != nil {
+			fmt.Fprintf(stderr, "kora: write stdout: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+	if err := os.WriteFile(*outPath, []byte(mlirSource), 0644); err != nil {
 		fmt.Fprintf(stderr, "kora: write %s: %v\n", *outPath, err)
 		return 1
 	}

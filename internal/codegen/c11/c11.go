@@ -388,7 +388,7 @@ func (e *emitter) ensureForwardDecl(t *types.Type) {
 			fmt.Fprintf(e.b, "typedef struct %s %s;\n", ct, ct)
 			e.fwdDeclared[key] = true
 		}
-	case types.Array, types.Slice, types.List, types.Deque, types.Map, types.Task, types.Result:
+	case types.Array, types.Slice, types.List, types.Deque, types.Map, types.Tensor, types.Task, types.Result:
 		key := t.Key()
 		if !e.fwdDeclared[key] && !e.emittedTypes[key] {
 			ct := cType(t)
@@ -433,7 +433,7 @@ func (e *emitter) emitTypeDecl(t *types.Type) {
 		return
 	}
 	switch t.Kind {
-	case types.Struct, types.Enum, types.Array, types.Slice, types.List, types.Deque, types.Map, types.Task, types.Result:
+	case types.Struct, types.Enum, types.Array, types.Slice, types.List, types.Deque, types.Map, types.Tensor, types.Task, types.Result:
 	default:
 		return
 	}
@@ -541,6 +541,15 @@ func (e *emitter) emitTypeDecl(t *types.Type) {
 		} else {
 			fmt.Fprintf(e.b, "typedef struct { uint8_t *states; %s *keys; %s *vals; size_t len; size_t tombstones; size_t cap; kora_arena *arena; } %s;\n", cType(t.KeyType), cType(t.ValType), ct)
 		}
+
+	case types.Tensor:
+		e.emitTypeDecl(t.Elem)
+		if e.fwdDeclared[key] {
+			fmt.Fprintf(e.b, "typedef struct %s { %s *data; int64_t rows; int64_t cols; int64_t len; kora_arena *arena; } %s;\n", ct, cType(t.Elem), ct)
+		} else {
+			fmt.Fprintf(e.b, "typedef struct { %s *data; int64_t rows; int64_t cols; int64_t len; kora_arena *arena; } %s;\n", cType(t.Elem), ct)
+		}
+		e.emitTensorHelpers(t)
 
 	case types.List:
 		e.ensureForwardDecl(t.Elem)
@@ -753,6 +762,16 @@ func (e *emitter) emitDropFunc(t *types.Type) {
 		e.b.WriteString("        p->state = NULL;\n")
 		e.b.WriteString("    }\n")
 
+	case types.Tensor:
+		e.b.WriteString("    if (p->data != NULL && p->arena == NULL) {\n")
+		e.b.WriteString("        kora_free(p->data);\n")
+		e.b.WriteString("    }\n")
+		e.b.WriteString("    p->data = NULL;\n")
+		e.b.WriteString("    p->rows = 0;\n")
+		e.b.WriteString("    p->cols = 0;\n")
+		e.b.WriteString("    p->len = 0;\n")
+		e.b.WriteString("    p->arena = NULL;\n")
+
 	case types.Deque:
 		e.b.WriteString("    if (p->data != NULL) {\n")
 		if e.isOwning(t.Elem) {
@@ -939,6 +958,9 @@ func (e *emitter) emitFunc(fn *ir.Function) {
 		}
 	}
 
+	if fn.IsKernel {
+		fmt.Fprintf(e.b, "/* @kernel: %s (pure compute, no_heap, auto-vectorized) */\n", fn.Name)
+	}
 	e.emitSignature(fn)
 	e.b.WriteString(" {\n")
 
@@ -1019,6 +1041,14 @@ func (e *emitter) emitStmt(stmt ir.Stmt, indent int) {
 
 	case *ir.AssignStmt:
 		e.emitAssign(s, indent)
+
+	case *ir.ContractStmt:
+		e.emitIndent(indent)
+		e.b.WriteString("#ifndef KORA_NO_CONTRACTS\n")
+		e.emitIndent(indent)
+		fmt.Fprintf(e.b, "if (!(%s)) { kora_trap(%s); }\n", e.tempExpr(s.Cond), formatCString(s.Msg))
+		e.emitIndent(indent)
+		e.b.WriteString("#endif\n")
 
 	case *ir.AssignPlaceStmt:
 		placeExpr, _ := e.formatPlace(s.Target)
@@ -1271,6 +1301,18 @@ func (e *emitter) emitCallStmt(s *ir.CallStmt, indent int) {
 		e.emitIndent(indent)
 		e.b.WriteString("}\n")
 
+	case ir.OpTensorSet:
+		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
+		pfx := tensorHelperPrefix(placeType)
+		e.emitIndent(indent)
+		fmt.Fprintf(e.b, "%s_set(&%s, %s, %s, %s);\n", pfx, placeExpr, e.tempExpr(s.Value.Args[0]), e.tempExpr(s.Value.Args[1]), e.tempExpr(s.Value.Args[2]))
+
+	case ir.OpTensorFill:
+		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
+		pfx := tensorHelperPrefix(placeType)
+		e.emitIndent(indent)
+		fmt.Fprintf(e.b, "%s_fill(&%s, %s);\n", pfx, placeExpr, e.tempExpr(s.Value.Left))
+
 	case ir.OpMapRemove:
 		e.emitMapRemove(s.Value, 0, false, indent)
 
@@ -1444,6 +1486,18 @@ func (e *emitter) emitAssign(s *ir.AssignStmt, indent int) {
 
 	case ir.OpMapHas:
 		e.emitMapHas(s.Value, s.Target, indent)
+
+	case ir.OpTensorSet:
+		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
+		pfx := tensorHelperPrefix(placeType)
+		e.emitIndent(indent)
+		fmt.Fprintf(e.b, "%s_set(&%s, %s, %s, %s);\n", pfx, placeExpr, e.tempExpr(s.Value.Args[0]), e.tempExpr(s.Value.Args[1]), e.tempExpr(s.Value.Args[2]))
+
+	case ir.OpTensorFill:
+		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
+		pfx := tensorHelperPrefix(placeType)
+		e.emitIndent(indent)
+		fmt.Fprintf(e.b, "%s_fill(&%s, %s);\n", pfx, placeExpr, e.tempExpr(s.Value.Left))
 
 	case ir.OpMapRemove:
 		e.emitMapRemove(s.Value, s.Target, true, indent)
@@ -1862,10 +1916,19 @@ func (e *emitter) emitValue(v ir.Value) {
 
 	case ir.OpFieldGet:
 		if v.HasPlace {
-			placeExpr, _ := e.formatPlace(v.SrcPlace)
-			fmt.Fprintf(e.b, "%s.f_%s", placeExpr, v.FieldName)
+			placeExpr, placeType := e.formatPlace(v.SrcPlace)
+			if placeType != nil && placeType.Kind == types.Tensor {
+				fmt.Fprintf(e.b, "%s.%s", placeExpr, v.FieldName)
+			} else {
+				fmt.Fprintf(e.b, "%s.f_%s", placeExpr, v.FieldName)
+			}
 		} else {
-			fmt.Fprintf(e.b, "%s.f_%s", e.tempExpr(v.Left), v.FieldName)
+			lt := e.tempTypes[v.Left]
+			if lt != nil && lt.Kind == types.Tensor {
+				fmt.Fprintf(e.b, "%s.%s", e.tempExpr(v.Left), v.FieldName)
+			} else {
+				fmt.Fprintf(e.b, "%s.f_%s", e.tempExpr(v.Left), v.FieldName)
+			}
 		}
 
 	case ir.OpIndexGet:
@@ -1898,11 +1961,56 @@ func (e *emitter) emitValue(v ir.Value) {
 		switch lt.Kind {
 		case types.Array:
 			fmt.Fprintf(e.b, "((int64_t)%d)", lt.Len)
-		case types.Slice, types.List, types.Deque, types.Map, types.String:
+		case types.Slice, types.List, types.Deque, types.Map, types.Tensor, types.String:
 			fmt.Fprintf(e.b, "((int64_t)(%s.len))", target)
 		default:
 			panic(fmt.Sprintf("c11: OpLen on non-array/slice/list/string type %s", lt))
 		}
+
+	case ir.OpTensorNew:
+		arenaPtr := "NULL"
+		if v.HasPlace {
+			poolExpr, _ := e.formatPlace(v.SrcPlace)
+			arenaPtr = "&" + poolExpr
+		}
+		fmt.Fprintf(e.b, "%s_new(%s, %s, %s)", tensorHelperPrefix(v.Type), e.tempExpr(v.Left), e.tempExpr(v.Right), arenaPtr)
+
+	case ir.OpTensorGet:
+		lt := e.tempTypes[v.Args[0]]
+		fmt.Fprintf(e.b, "%s_get(%s, %s, %s)", tensorHelperPrefix(lt), e.tempAddrExpr(v.Args[0]), e.tempExpr(v.Args[1]), e.tempExpr(v.Args[2]))
+
+	case ir.OpTensorAdd:
+		fmt.Fprintf(e.b, "%s_add(%s, %s)", tensorHelperPrefix(v.Type), e.tempAddrExpr(v.Left), e.tempAddrExpr(v.Right))
+
+	case ir.OpTensorSub:
+		fmt.Fprintf(e.b, "%s_sub(%s, %s)", tensorHelperPrefix(v.Type), e.tempAddrExpr(v.Left), e.tempAddrExpr(v.Right))
+
+	case ir.OpTensorMul:
+		fmt.Fprintf(e.b, "%s_mul(%s, %s)", tensorHelperPrefix(v.Type), e.tempAddrExpr(v.Left), e.tempAddrExpr(v.Right))
+
+	case ir.OpTensorScale:
+		fmt.Fprintf(e.b, "%s_scale(%s, %s)", tensorHelperPrefix(v.Type), e.tempAddrExpr(v.Left), e.tempExpr(v.Right))
+
+	case ir.OpTensorDot:
+		lt := e.tempTypes[v.Left]
+		fmt.Fprintf(e.b, "%s_dot(%s, %s)", tensorHelperPrefix(lt), e.tempAddrExpr(v.Left), e.tempAddrExpr(v.Right))
+
+	case ir.OpTensorMatmul:
+		fmt.Fprintf(e.b, "%s_matmul(%s, %s)", tensorHelperPrefix(v.Type), e.tempAddrExpr(v.Left), e.tempAddrExpr(v.Right))
+
+	case ir.OpTensorTranspose:
+		fmt.Fprintf(e.b, "%s_transpose(%s)", tensorHelperPrefix(v.Type), e.tempAddrExpr(v.Left))
+
+	case ir.OpTensorRelu:
+		fmt.Fprintf(e.b, "%s_relu(%s)", tensorHelperPrefix(v.Type), e.tempAddrExpr(v.Left))
+
+	case ir.OpTensorSum:
+		lt := e.tempTypes[v.Left]
+		fmt.Fprintf(e.b, "%s_sum(%s)", tensorHelperPrefix(lt), e.tempAddrExpr(v.Left))
+
+	case ir.OpTensorArgmax:
+		lt := e.tempTypes[v.Left]
+		fmt.Fprintf(e.b, "%s_argmax(%s)", tensorHelperPrefix(lt), e.tempAddrExpr(v.Left))
 
 	case ir.OpDequeNew:
 		arenaPtr := "NULL"
@@ -2164,7 +2272,7 @@ func cType(t *types.Type) string {
 		return "kora_string"
 	case types.Arena:
 		return "kora_arena"
-	case types.Struct, types.Enum, types.Array, types.Slice, types.List, types.Deque, types.Map, types.Task:
+	case types.Struct, types.Enum, types.Array, types.Slice, types.List, types.Deque, types.Map, types.Tensor, types.Task:
 		return "kora_" + t.Key()
 	case types.Result:
 		okKey := t.Ok.Key()
@@ -2193,6 +2301,8 @@ func cZero(t *types.Type) string {
 		return `{ "", 0 }`
 	case types.String, types.List:
 		return "{ NULL, 0, 0, NULL }"
+	case types.Tensor:
+		return "{ NULL, 0, 0, 0, NULL }"
 	case types.Deque:
 		return "{ NULL, 0, 0, 0, NULL }"
 	case types.Map:

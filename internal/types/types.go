@@ -33,6 +33,7 @@ const (
 	List
 	Deque
 	Map
+	Tensor
 	String
 	Arena
 	Task
@@ -62,6 +63,7 @@ var kindNames = [...]string{
 	List:    "List",
 	Deque:   "Deque",
 	Map:     "Map",
+	Tensor:  "Tensor",
 	String:  "String",
 	Arena:   "Arena",
 	Task:    "Task",
@@ -230,6 +232,11 @@ func NewMap(key, val *Type) *Type {
 	return &Type{Kind: Map, KeyType: key, ValType: val}
 }
 
+// NewTensor constructs a dense owning numeric tensor type Tensor<elem>.
+func NewTensor(elem *Type) *Type {
+	return &Type{Kind: Tensor, Elem: elem}
+}
+
 // NewResult constructs a Result<ok, err> type.
 func NewResult(ok, err *Type) *Type {
 	return &Type{Kind: Result, Ok: ok, Err: err}
@@ -260,7 +267,7 @@ func (t *Type) Equal(other *Type) bool {
 		return t.Name == other.Name
 	case Array:
 		return t.Len == other.Len && t.Elem.Equal(other.Elem)
-	case Slice, List, Deque, Task:
+	case Slice, List, Deque, Task, Tensor:
 		return t.Elem.Equal(other.Elem)
 	case Map:
 		return t.KeyType.Equal(other.KeyType) && t.ValType.Equal(other.ValType)
@@ -287,6 +294,8 @@ func (t *Type) String() string {
 		return fmt.Sprintf("List<%s>", t.Elem.String())
 	case Deque:
 		return fmt.Sprintf("Deque<%s>", t.Elem.String())
+	case Tensor:
+		return fmt.Sprintf("Tensor<%s>", t.Elem.String())
 	case Task:
 		return fmt.Sprintf("Task<%s>", t.Elem.String())
 	case Map:
@@ -371,7 +380,7 @@ func (t *Type) ContainsSlice() bool {
 	switch t.Kind {
 	case Slice:
 		return true
-	case Array, List, Deque:
+	case Array, List, Deque, Tensor:
 		return t.Elem.ContainsSlice()
 	case Map:
 		return t.KeyType.ContainsSlice() || t.ValType.ContainsSlice()
@@ -413,6 +422,8 @@ func (t *Type) Key() string {
 		return "list_" + t.Elem.Key()
 	case Deque:
 		return "deque_" + t.Elem.Key()
+	case Tensor:
+		return "tensor_" + t.Elem.Key()
 	case Task:
 		return "task_" + t.Elem.Key()
 	case Map:

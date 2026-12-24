@@ -1,0 +1,7 @@
+fn require_pos(n: i64) -> i64 requires n > 0 {
+    return n
+}
+
+fn main() {
+    println(require_pos(-5))
+}

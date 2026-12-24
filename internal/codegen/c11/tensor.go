@@ -1,0 +1,173 @@
+package c11
+
+import (
+	"fmt"
+
+	"kora/internal/types"
+)
+
+func tensorHelperPrefix(t *types.Type) string {
+	return "kora_tensor_" + t.Elem.Key()
+}
+
+// emitTensorHelpers emits portable ISO C11 SIMD-friendly helpers for a Tensor<T>
+// element type. Helpers are emitted static inline / static unused-safe and gated
+// on KORA_USE_ALLOC for allocating ops.
+func (e *emitter) emitTensorHelpers(t *types.Type) {
+	if t == nil || t.Kind != types.Tensor || t.Elem == nil {
+		return
+	}
+	ct := cType(t)
+	et := cType(t.Elem)
+	pfx := tensorHelperPrefix(t)
+
+	// Guard against duplicate emission when both fwd and def paths visit Tensor<T>.
+	guard := "helper_" + pfx
+	if e.emittedTypes[guard] {
+		return
+	}
+	e.emittedTypes[guard] = true
+
+	zero := "0"
+	if t.Elem.IsFloat() {
+		zero = "0.0"
+	}
+
+	fmt.Fprintf(e.b, "\n#ifndef KORA_SIMD_LOOP\n#if defined(__clang__)\n#define KORA_SIMD_LOOP _Pragma(\"clang loop vectorize(enable)\")\n#elif defined(__GNUC__)\n#define KORA_SIMD_LOOP _Pragma(\"GCC ivdep\")\n#else\n#define KORA_SIMD_LOOP\n#endif\n#endif\n")
+	fmt.Fprintf(e.b, "#ifndef KORA_TENSOR_FN\n#if defined(__clang__) || defined(__GNUC__)\n#define KORA_TENSOR_FN __attribute__((unused)) static inline\n#else\n#define KORA_TENSOR_FN static inline\n#endif\n#endif\n")
+
+	// Bounds-checked get/set/fill/dot/sum/argmax (zero-alloc, usable in @kernel).
+	fmt.Fprintf(e.b, "KORA_TENSOR_FN %s %s_get(const %s *t, int64_t r, int64_t c) {\n", et, pfx, ct)
+	e.b.WriteString("    if (r < 0 || r >= t->rows || c < 0 || c >= t->cols) { kora_trap(\"tensor index out of bounds\"); }\n")
+	e.b.WriteString("    return t->data[r * t->cols + c];\n")
+	e.b.WriteString("}\n")
+
+	fmt.Fprintf(e.b, "KORA_TENSOR_FN void %s_set(%s *t, int64_t r, int64_t c, %s val) {\n", pfx, ct, et)
+	e.b.WriteString("    if (r < 0 || r >= t->rows || c < 0 || c >= t->cols) { kora_trap(\"tensor index out of bounds\"); }\n")
+	e.b.WriteString("    t->data[r * t->cols + c] = val;\n")
+	e.b.WriteString("}\n")
+
+	fmt.Fprintf(e.b, "KORA_TENSOR_FN void %s_fill(%s *t, %s val) {\n", pfx, ct, et)
+	fmt.Fprintf(e.b, "    %s * restrict d = t->data;\n", et)
+	e.b.WriteString("    int64_t n = t->len;\n")
+	e.b.WriteString("    KORA_SIMD_LOOP\n")
+	e.b.WriteString("    for (int64_t i = 0; i < n; i++) { d[i] = val; }\n")
+	e.b.WriteString("}\n")
+
+	fmt.Fprintf(e.b, "KORA_TENSOR_FN %s %s_dot(const %s *a, const %s *b) {\n", et, pfx, ct, ct)
+	e.b.WriteString("    if (a->len != b->len) { kora_trap(\"tensor_dot shape mismatch\"); }\n")
+	fmt.Fprintf(e.b, "    const %s * restrict ad = a->data;\n", et)
+	fmt.Fprintf(e.b, "    const %s * restrict bd = b->data;\n", et)
+	fmt.Fprintf(e.b, "    %s acc = (%s)%s;\n", et, et, zero)
+	e.b.WriteString("    int64_t n = a->len;\n")
+	e.b.WriteString("    KORA_SIMD_LOOP\n")
+	fmt.Fprintf(e.b, "    for (int64_t i = 0; i < n; i++) { acc = (%s)(acc + (%s)(ad[i] * bd[i])); }\n", et, et)
+	e.b.WriteString("    return acc;\n")
+	e.b.WriteString("}\n")
+
+	fmt.Fprintf(e.b, "KORA_TENSOR_FN %s %s_sum(const %s *a) {\n", et, pfx, ct)
+	fmt.Fprintf(e.b, "    const %s * restrict ad = a->data;\n", et)
+	fmt.Fprintf(e.b, "    %s acc = (%s)%s;\n", et, et, zero)
+	e.b.WriteString("    int64_t n = a->len;\n")
+	e.b.WriteString("    KORA_SIMD_LOOP\n")
+	fmt.Fprintf(e.b, "    for (int64_t i = 0; i < n; i++) { acc = (%s)(acc + ad[i]); }\n", et)
+	e.b.WriteString("    return acc;\n")
+	e.b.WriteString("}\n")
+
+	fmt.Fprintf(e.b, "KORA_TENSOR_FN int64_t %s_argmax(const %s *a) {\n", pfx, ct)
+	e.b.WriteString("    if (a->len <= 0) { kora_trap(\"tensor_argmax on empty tensor\"); }\n")
+	e.b.WriteString("    int64_t best = 0;\n")
+	fmt.Fprintf(e.b, "    %s best_val = a->data[0];\n", et)
+	e.b.WriteString("    for (int64_t i = 1; i < a->len; i++) {\n")
+	e.b.WriteString("        if (a->data[i] > best_val) { best_val = a->data[i]; best = i; }\n")
+	e.b.WriteString("    }\n")
+	e.b.WriteString("    return best;\n")
+	e.b.WriteString("}\n")
+
+	// Allocating ops (gated by KORA_USE_ALLOC).
+	e.b.WriteString("#ifdef KORA_USE_ALLOC\n")
+	fmt.Fprintf(e.b, "KORA_TENSOR_FN %s %s_new(int64_t rows, int64_t cols, kora_arena *arena) {\n", ct, pfx)
+	e.b.WriteString("    if (rows <= 0 || cols <= 0) { kora_trap(\"tensor dimensions must be positive\"); }\n")
+	e.b.WriteString("    int64_t len = rows * cols;\n")
+	fmt.Fprintf(e.b, "    size_t bytes = (size_t)len * sizeof(%s);\n", et)
+	fmt.Fprintf(e.b, "    %s *data = NULL;\n", et)
+	e.b.WriteString("    if (arena != NULL) {\n")
+	fmt.Fprintf(e.b, "        data = (%s *)kora_arena_alloc_bytes(arena, bytes);\n", et)
+	e.b.WriteString("    } else {\n")
+	fmt.Fprintf(e.b, "        data = (%s *)kora_alloc(bytes);\n", et)
+	e.b.WriteString("    }\n")
+	e.b.WriteString("    memset(data, 0, bytes);\n")
+	fmt.Fprintf(e.b, "    return (%s){ data, rows, cols, len, arena };\n", ct)
+	e.b.WriteString("}\n")
+
+	for _, op := range []struct {
+		name string
+		sym  string
+	}{
+		{"add", "+"},
+		{"sub", "-"},
+		{"mul", "*"},
+	} {
+		fmt.Fprintf(e.b, "KORA_TENSOR_FN %s %s_%s(const %s *a, const %s *b) {\n", ct, pfx, op.name, ct, ct)
+		fmt.Fprintf(e.b, "    if (a->rows != b->rows || a->cols != b->cols) { kora_trap(\"tensor_%s shape mismatch\"); }\n", op.name)
+		fmt.Fprintf(e.b, "    %s out = %s_new(a->rows, a->cols, NULL);\n", ct, pfx)
+		fmt.Fprintf(e.b, "    const %s * restrict ad = a->data;\n", et)
+		fmt.Fprintf(e.b, "    const %s * restrict bd = b->data;\n", et)
+		fmt.Fprintf(e.b, "    %s * restrict od = out.data;\n", et)
+		e.b.WriteString("    int64_t n = a->len;\n")
+		e.b.WriteString("    KORA_SIMD_LOOP\n")
+		fmt.Fprintf(e.b, "    for (int64_t i = 0; i < n; i++) { od[i] = (%s)(ad[i] %s bd[i]); }\n", et, op.sym)
+		e.b.WriteString("    return out;\n")
+		e.b.WriteString("}\n")
+	}
+
+	fmt.Fprintf(e.b, "KORA_TENSOR_FN %s %s_scale(const %s *a, %s s) {\n", ct, pfx, ct, et)
+	fmt.Fprintf(e.b, "    %s out = %s_new(a->rows, a->cols, NULL);\n", ct, pfx)
+	fmt.Fprintf(e.b, "    const %s * restrict ad = a->data;\n", et)
+	fmt.Fprintf(e.b, "    %s * restrict od = out.data;\n", et)
+	e.b.WriteString("    int64_t n = a->len;\n")
+	e.b.WriteString("    KORA_SIMD_LOOP\n")
+	fmt.Fprintf(e.b, "    for (int64_t i = 0; i < n; i++) { od[i] = (%s)(ad[i] * s); }\n", et)
+	e.b.WriteString("    return out;\n")
+	e.b.WriteString("}\n")
+
+	fmt.Fprintf(e.b, "KORA_TENSOR_FN %s %s_matmul(const %s *a, const %s *b) {\n", ct, pfx, ct, ct)
+	e.b.WriteString("    if (a->cols != b->rows) { kora_trap(\"tensor_matmul shape mismatch\"); }\n")
+	e.b.WriteString("    int64_t M = a->rows, K = a->cols, N = b->cols;\n")
+	fmt.Fprintf(e.b, "    %s out = %s_new(M, N, NULL);\n", ct, pfx)
+	fmt.Fprintf(e.b, "    const %s * restrict ad = a->data;\n", et)
+	fmt.Fprintf(e.b, "    const %s * restrict bd = b->data;\n", et)
+	fmt.Fprintf(e.b, "    %s * restrict od = out.data;\n", et)
+	e.b.WriteString("    for (int64_t i = 0; i < M; i++) {\n")
+	e.b.WriteString("        for (int64_t k = 0; k < K; k++) {\n")
+	fmt.Fprintf(e.b, "            %s aik = ad[i * K + k];\n", et)
+	e.b.WriteString("            KORA_SIMD_LOOP\n")
+	e.b.WriteString("            for (int64_t j = 0; j < N; j++) {\n")
+	fmt.Fprintf(e.b, "                od[i * N + j] = (%s)(od[i * N + j] + (%s)(aik * bd[k * N + j]));\n", et, et)
+	e.b.WriteString("            }\n")
+	e.b.WriteString("        }\n")
+	e.b.WriteString("    }\n")
+	e.b.WriteString("    return out;\n")
+	e.b.WriteString("}\n")
+
+	fmt.Fprintf(e.b, "KORA_TENSOR_FN %s %s_transpose(const %s *a) {\n", ct, pfx, ct)
+	fmt.Fprintf(e.b, "    %s out = %s_new(a->cols, a->rows, NULL);\n", ct, pfx)
+	e.b.WriteString("    for (int64_t i = 0; i < a->rows; i++) {\n")
+	e.b.WriteString("        for (int64_t j = 0; j < a->cols; j++) {\n")
+	e.b.WriteString("            out.data[j * a->rows + i] = a->data[i * a->cols + j];\n")
+	e.b.WriteString("        }\n")
+	e.b.WriteString("    }\n")
+	e.b.WriteString("    return out;\n")
+	e.b.WriteString("}\n")
+
+	fmt.Fprintf(e.b, "KORA_TENSOR_FN %s %s_relu(const %s *a) {\n", ct, pfx, ct)
+	fmt.Fprintf(e.b, "    %s out = %s_new(a->rows, a->cols, NULL);\n", ct, pfx)
+	fmt.Fprintf(e.b, "    const %s * restrict ad = a->data;\n", et)
+	fmt.Fprintf(e.b, "    %s * restrict od = out.data;\n", et)
+	e.b.WriteString("    int64_t n = a->len;\n")
+	e.b.WriteString("    KORA_SIMD_LOOP\n")
+	fmt.Fprintf(e.b, "    for (int64_t i = 0; i < n; i++) { %s v = ad[i]; od[i] = v > (%s)%s ? v : (%s)%s; }\n", et, et, zero, et, zero)
+	e.b.WriteString("    return out;\n")
+	e.b.WriteString("}\n")
+	e.b.WriteString("#endif\n\n")
+}

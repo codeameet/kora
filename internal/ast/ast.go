@@ -159,6 +159,15 @@ type MapType struct {
 func (t *MapType) NodeSpan() diag.Span { return t.Span }
 func (t *MapType) typeExprNode()       {}
 
+// TensorType represents a dense owning 2D/1D numeric tensor type: Tensor<T>.
+type TensorType struct {
+	Elem TypeExpr
+	Span diag.Span
+}
+
+func (t *TensorType) NodeSpan() diag.Span { return t.Span }
+func (t *TensorType) typeExprNode()       {}
+
 // --- Top-Level Declarations ---
 
 // StructField represents a single field declaration inside a struct.
@@ -272,10 +281,13 @@ type FuncDecl struct {
 	Name       string
 	Params     []Param
 	ReturnType TypeExpr
+	Requires   []Expr
+	Ensures    []Expr
 	Body       *BlockStmt
 	Attrs      []Attr
 	NoHeap     bool
 	IsTest     bool
+	IsKernel   bool
 	AttrSpan   diag.Span
 	Span       diag.Span
 }
@@ -608,6 +620,17 @@ type MapNewExpr struct {
 
 func (e *MapNewExpr) NodeSpan() diag.Span { return e.Span }
 func (e *MapNewExpr) exprNode()           {}
+
+// TensorNewExpr represents a dense tensor constructor expression: Tensor<T>(rows, cols).
+type TensorNewExpr struct {
+	Elem TypeExpr
+	Rows Expr
+	Cols Expr
+	Span diag.Span
+}
+
+func (e *TensorNewExpr) NodeSpan() diag.Span { return e.Span }
+func (e *TensorNewExpr) exprNode()           {}
 
 // TryExpr represents the error propagation postfix operator: expr?.
 type TryExpr struct {

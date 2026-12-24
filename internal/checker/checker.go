@@ -32,6 +32,7 @@ type FuncSig struct {
 	ParamModes []ast.PassMode
 	Return     *types.Type
 	NoHeap     bool
+	IsKernel   bool
 	IsExtern   bool
 	Span       diag.Span
 }
@@ -230,9 +231,13 @@ func isReservedFuncName(name string) bool {
 		"mmio_read_u16", "mmio_write_u16",
 		"mmio_read_u32", "mmio_write_u32",
 		"assert", "assert_eq", "sort",
-		"Deque", "Map",
+		"Deque", "Map", "Tensor",
 		"push_back", "push_front", "pop_back", "pop_front", "clear_deque",
 		"map_set", "map_get", "map_has", "map_remove", "clear_map",
+		"tensor_get", "tensor_set", "tensor_fill",
+		"tensor_add", "tensor_sub", "tensor_mul", "tensor_scale",
+		"tensor_dot", "tensor_matmul", "tensor_transpose", "tensor_relu",
+		"tensor_sum", "tensor_argmax",
 		"join":
 		return true
 	default:
@@ -697,6 +702,18 @@ func (c *checker) resolveType(te ast.TypeExpr, fallback diag.Span) *types.Type {
 		}
 		return types.NewMap(key, val)
 
+	case *ast.TensorType:
+		c.info.UsesAlloc = true
+		elem := c.resolveType(t.Elem, t.Span)
+		if elem.Kind != types.Unknown && !elem.IsNumeric() {
+			c.error(t.Span, "E2004", fmt.Sprintf("Tensor element type must be numeric, got '%s'", elem.String()), "use f32, f64, i32, i64, or u8 as the Tensor element type")
+			return types.TypeUnknown
+		}
+		if elem.Kind == types.Unknown {
+			return types.TypeUnknown
+		}
+		return types.NewTensor(elem)
+
 	case *ast.ListType:
 		c.info.UsesAlloc = true
 		elem := c.resolveType(t.Elem, t.Span)
@@ -747,15 +764,15 @@ func (c *checker) parsePositiveLen(raw string, span diag.Span, what string) (int
 
 func (c *checker) checkAttrs(attrs []ast.Attr, declName string) {
 	for _, attr := range attrs {
-		if attr.Name != "no_heap" && attr.Name != "test" {
+		if attr.Name != "no_heap" && attr.Name != "test" && attr.Name != "kernel" {
 			c.error(
 				attr.Span,
 				"E2020",
 				fmt.Sprintf("unknown attribute '@%s' on '%s'", attr.Name, declName),
-				"only '@no_heap' and '@test' are supported",
+				"only '@no_heap', '@test', and '@kernel' are supported",
 			)
 		}
-		// Duplicate '@no_heap' / '@test' is already reported by the parser with E2020.
+		// Duplicate attributes are already reported by the parser with E2020.
 	}
 }
 
@@ -817,7 +834,12 @@ func (c *checker) collectFuncs(prog *ast.Program) []funcEntry {
 				)
 				pt = types.TypeUnknown
 			}
-			if fn.NoHeap && pt.Kind != types.Unknown && c.info.Registry.IsOwning(pt) {
+			mode := p.Mode
+			if p.Mutable && mode == ast.PassRead {
+				mode = ast.PassMut
+			}
+			allowKernelTensor := fn.IsKernel && pt.Kind == types.Tensor && mode != ast.PassTake
+			if fn.NoHeap && pt.Kind != types.Unknown && c.info.Registry.IsOwning(pt) && !allowKernelTensor {
 				c.error(
 					p.Span,
 					"E2020",
@@ -826,10 +848,6 @@ func (c *checker) collectFuncs(prog *ast.Program) []funcEntry {
 				)
 			}
 			c.markAllocIfNeeded(pt)
-			mode := p.Mode
-			if p.Mutable && mode == ast.PassRead {
-				mode = ast.PassMut
-			}
 			paramTypes[i] = pt
 			paramModes[i] = mode
 			c.info.VarTypes[p] = pt
@@ -863,8 +881,24 @@ func (c *checker) collectFuncs(prog *ast.Program) []funcEntry {
 			Params:     paramTypes,
 			ParamModes: paramModes,
 			Return:     retType,
-			NoHeap:     fn.NoHeap,
+			NoHeap:     fn.NoHeap || fn.IsKernel,
+			IsKernel:   fn.IsKernel,
 			Span:       fn.Span,
+		}
+		if fn.IsKernel {
+			for i, pt := range paramTypes {
+				if pt == nil || pt.Kind == types.Unknown {
+					continue
+				}
+				if paramModes[i] == ast.PassTake && c.info.Registry.IsOwning(pt) {
+					c.error(
+						fn.Params[i].Span,
+						"E2020",
+						fmt.Sprintf("@kernel function '%s' cannot take ownership of '%s' parameter '%s'", fn.Name, pt.String(), fn.Params[i].Name),
+						"pass Copy scalars or borrow Tensor/slice views with read or 'mut'",
+					)
+				}
+			}
 		}
 		c.info.Funcs[fn.Name] = sig
 		entries = append(entries, funcEntry{decl: fn, sig: sig})
@@ -1100,9 +1134,37 @@ func (c *checker) checkFunc(fn *ast.FuncDecl, sig *FuncSig) {
 		}
 	}
 
+	for _, req := range fn.Requires {
+		rt := c.checkExpr(req, types.TypeBool)
+		if rt.Kind != types.Unknown && rt.Kind != types.Bool {
+			c.error(req.NodeSpan(), "E2004", fmt.Sprintf("requires contract must be 'bool', got '%s'", rt.String()), "write a boolean precondition expression")
+		}
+	}
+
 	bodyFlow := flowResult{}
 	if fn.Body != nil {
 		bodyFlow = c.checkBlockFlow(fn.Body)
+	}
+
+	if len(fn.Ensures) > 0 {
+		ensScope := newScope(fnScope)
+		prevScope2 := c.scope
+		c.scope = ensScope
+		if sig.Return.Kind != types.Void && sig.Return.Kind != types.Unknown {
+			ensScope.vars["result"] = &binding{
+				name:    "result",
+				typ:     sig.Return,
+				mutable: false,
+				span:    fn.Span,
+			}
+		}
+		for _, ens := range fn.Ensures {
+			et := c.checkExpr(ens, types.TypeBool)
+			if et.Kind != types.Unknown && et.Kind != types.Bool {
+				c.error(ens.NodeSpan(), "E2004", fmt.Sprintf("ensures contract must be 'bool', got '%s'", et.String()), "write a boolean postcondition expression")
+			}
+		}
+		c.popScope(prevScope2)
 	}
 
 	if sig.Return.Kind != types.Void && sig.Return.Kind != types.Unknown && !bodyFlow.returns {
@@ -1754,6 +1816,14 @@ func (c *checker) checkAssignTarget(target ast.Expr, stmtSpan diag.Span) (*bindi
 		if !addr {
 			return nil, types.TypeUnknown, false
 		}
+		if objType.Kind == types.Tensor {
+			if t.Field == "len" || t.Field == "rows" || t.Field == "cols" {
+				c.error(stmtSpan, "E2008", fmt.Sprintf("cannot assign to '.%s'; tensor dimensions are read-only", t.Field), "construct a new Tensor<T>(rows, cols) instead")
+				return root, types.TypeI64, false
+			}
+			c.error(t.Span, "E2014", fmt.Sprintf("type '%s' has no field '%s'", objType.String(), t.Field), fmt.Sprintf("'%s' exposes '.rows', '.cols', and '.len'", objType.String()))
+			return root, types.TypeUnknown, false
+		}
 		if objType.Kind == types.Array || objType.Kind == types.Slice || objType.Kind == types.List || objType.Kind == types.Deque || objType.Kind == types.Map || objType.Kind == types.String {
 			if t.Field == "len" {
 				c.error(stmtSpan, "E2008", "cannot assign to '.len'; lengths are read-only", "use a slice expression or a separate variable instead")
@@ -1865,6 +1935,14 @@ func (c *checker) checkPlaceBase(expr ast.Expr) (*binding, *types.Type, bool) {
 		root, objType, addr := c.checkPlaceBase(e.Object)
 		if !addr {
 			return nil, types.TypeUnknown, false
+		}
+		if objType.Kind == types.Tensor {
+			if e.Field == "len" || e.Field == "rows" || e.Field == "cols" {
+				c.error(e.Span, "E2008", fmt.Sprintf("cannot assign through '.%s'", e.Field), "tensor dimensions are read-only")
+			} else {
+				c.error(e.Span, "E2014", fmt.Sprintf("type '%s' has no field '%s'", objType.String(), e.Field), fmt.Sprintf("'%s' exposes '.rows', '.cols', and '.len'", objType.String()))
+			}
+			return root, types.TypeUnknown, false
 		}
 		if objType.Kind == types.Array || objType.Kind == types.Slice || objType.Kind == types.List || objType.Kind == types.Deque || objType.Kind == types.Map || objType.Kind == types.String {
 			if e.Field == "len" {
@@ -2354,6 +2432,37 @@ func (c *checker) inferExpr(expr ast.Expr, expected *types.Type) *types.Type {
 			c.error(e.Span, "E2004", fmt.Sprintf("spawned function '%s' return type must be Copy or void, got '%s'", e.Call.Callee, sig.Return.String()), "return a Copy type or void from spawned functions")
 		}
 		return types.NewTask(sig.Return)
+
+	case *ast.TensorNewExpr:
+		if c.inNoHeap() {
+			c.error(e.Span, "E2020", fmt.Sprintf("@no_heap/@kernel function '%s' cannot construct 'Tensor<T>(rows, cols)'", c.curFunc.Name), "allocate tensors outside '@no_heap'/'@kernel' functions")
+		}
+		c.info.UsesAlloc = true
+		elem := c.resolveType(e.Elem, e.Span)
+		if elem.Kind != types.Unknown && !elem.IsNumeric() {
+			c.error(e.Span, "E2004", fmt.Sprintf("Tensor element type must be numeric, got '%s'", elem.String()), "use f32, f64, i32, i64, or u8 as the Tensor element type")
+		}
+		if e.Rows != nil {
+			rt := c.checkExpr(e.Rows, types.TypeI64)
+			if rt.Kind != types.Unknown && rt.Kind != types.I64 {
+				c.error(e.Rows.NodeSpan(), "E2004", fmt.Sprintf("Tensor rows must be 'i64', got '%s'", rt.String()), expectedMismatchSuggestion(types.TypeI64, rt))
+			}
+		}
+		if e.Cols != nil {
+			ct := c.checkExpr(e.Cols, types.TypeI64)
+			if ct.Kind != types.Unknown && ct.Kind != types.I64 {
+				c.error(e.Cols.NodeSpan(), "E2004", fmt.Sprintf("Tensor cols must be 'i64', got '%s'", ct.String()), expectedMismatchSuggestion(types.TypeI64, ct))
+			}
+		}
+		if elem.Kind == types.Unknown || !elem.IsNumeric() {
+			return types.TypeUnknown
+		}
+		if len(c.arenaStack) > 0 {
+			top := c.arenaStack[len(c.arenaStack)-1]
+			c.info.ArenaOrigins[e] = top.stmt
+			c.setExprArenaDepth(e, top.depth)
+		}
+		return types.NewTensor(elem)
 
 	case *ast.DequeNewExpr:
 		if c.inNoHeap() {
@@ -3042,6 +3151,8 @@ func (c *checker) checkV03BuiltinCall(e *ast.CallExpr) (*types.Type, bool) {
 		"push", "pop", "clear",
 		"push_back", "push_front", "pop_back", "pop_front", "clear_deque",
 		"map_set", "map_get", "map_has", "map_remove", "clear_map",
+		"tensor_add", "tensor_sub", "tensor_mul", "tensor_scale",
+		"tensor_matmul", "tensor_transpose", "tensor_relu",
 		"join",
 		"Arena", "arena_reset", "arena_used", "arena_cap":
 		if c.inNoHeap() {
@@ -3406,6 +3517,202 @@ func (c *checker) checkV03BuiltinCall(e *ast.CallExpr) (*types.Type, bool) {
 			c.checkMutCallArg(e.Args[0], mType, "argument 1 of 'clear_map'")
 		}
 		return types.TypeVoid, true
+
+	case "tensor_get":
+		if len(e.Args) != 3 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'tensor_get' expects 3 arguments, got %d", len(e.Args)), "call 'tensor_get(t, row, col)'")
+			return types.TypeUnknown, true
+		}
+		tType := c.checkExpr(e.Args[0], nil)
+		rt := c.checkExpr(e.Args[1], types.TypeI64)
+		ct := c.checkExpr(e.Args[2], types.TypeI64)
+		if rt.Kind != types.Unknown && rt.Kind != types.I64 {
+			c.error(e.Args[1].NodeSpan(), "E2004", fmt.Sprintf("argument 2 of 'tensor_get': expected 'i64', got '%s'", rt.String()), expectedMismatchSuggestion(types.TypeI64, rt))
+		}
+		if ct.Kind != types.Unknown && ct.Kind != types.I64 {
+			c.error(e.Args[2].NodeSpan(), "E2004", fmt.Sprintf("argument 3 of 'tensor_get': expected 'i64', got '%s'", ct.String()), expectedMismatchSuggestion(types.TypeI64, ct))
+		}
+		if tType.Kind != types.Tensor {
+			if tType.Kind != types.Unknown {
+				c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'tensor_get': expected 'Tensor<T>', got '%s'", tType.String()), "pass a 'Tensor<T>'")
+			}
+			return types.TypeUnknown, true
+		}
+		return tType.Elem, true
+
+	case "tensor_set":
+		if len(e.Args) != 4 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'tensor_set' expects 4 arguments, got %d", len(e.Args)), "call 'tensor_set(t, row, col, val)'")
+			return types.TypeVoid, true
+		}
+		tType := c.checkExpr(e.Args[0], nil)
+		rt := c.checkExpr(e.Args[1], types.TypeI64)
+		ct := c.checkExpr(e.Args[2], types.TypeI64)
+		if rt.Kind != types.Unknown && rt.Kind != types.I64 {
+			c.error(e.Args[1].NodeSpan(), "E2004", fmt.Sprintf("argument 2 of 'tensor_set': expected 'i64', got '%s'", rt.String()), expectedMismatchSuggestion(types.TypeI64, rt))
+		}
+		if ct.Kind != types.Unknown && ct.Kind != types.I64 {
+			c.error(e.Args[2].NodeSpan(), "E2004", fmt.Sprintf("argument 3 of 'tensor_set': expected 'i64', got '%s'", ct.String()), expectedMismatchSuggestion(types.TypeI64, ct))
+		}
+		if tType.Kind != types.Tensor {
+			c.checkExpr(e.Args[3], nil)
+			if tType.Kind != types.Unknown {
+				c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'tensor_set': expected 'Tensor<T>', got '%s'", tType.String()), "pass a mutable 'Tensor<T>'")
+			}
+			return types.TypeVoid, true
+		}
+		c.checkMutCallArg(e.Args[0], tType, "argument 1 of 'tensor_set'")
+		vt := c.checkExpr(e.Args[3], tType.Elem)
+		if vt.Kind != types.Unknown && !vt.Equal(tType.Elem) {
+			c.error(e.Args[3].NodeSpan(), "E2004", fmt.Sprintf("argument 4 of 'tensor_set': expected '%s', got '%s'", tType.Elem.String(), vt.String()), expectedMismatchSuggestion(tType.Elem, vt))
+		}
+		return types.TypeVoid, true
+
+	case "tensor_fill":
+		if len(e.Args) != 2 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'tensor_fill' expects 2 arguments, got %d", len(e.Args)), "call 'tensor_fill(t, val)'")
+			return types.TypeVoid, true
+		}
+		tType := c.checkExpr(e.Args[0], nil)
+		if tType.Kind != types.Tensor {
+			c.checkExpr(e.Args[1], nil)
+			if tType.Kind != types.Unknown {
+				c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'tensor_fill': expected 'Tensor<T>', got '%s'", tType.String()), "pass a mutable 'Tensor<T>'")
+			}
+			return types.TypeVoid, true
+		}
+		c.checkMutCallArg(e.Args[0], tType, "argument 1 of 'tensor_fill'")
+		vt := c.checkExpr(e.Args[1], tType.Elem)
+		if vt.Kind != types.Unknown && !vt.Equal(tType.Elem) {
+			c.error(e.Args[1].NodeSpan(), "E2004", fmt.Sprintf("argument 2 of 'tensor_fill': expected '%s', got '%s'", tType.Elem.String(), vt.String()), expectedMismatchSuggestion(tType.Elem, vt))
+		}
+		return types.TypeVoid, true
+
+	case "tensor_add", "tensor_sub", "tensor_mul", "tensor_matmul":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 2 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin '%s' expects 2 arguments, got %d", e.Callee, len(e.Args)), fmt.Sprintf("call '%s(a, b)'", e.Callee))
+			return types.TypeUnknown, true
+		}
+		aType := c.checkExpr(e.Args[0], nil)
+		bType := c.checkExpr(e.Args[1], aType)
+		if aType.Kind != types.Tensor {
+			if aType.Kind != types.Unknown {
+				c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of '%s': expected 'Tensor<T>', got '%s'", e.Callee, aType.String()), "pass a 'Tensor<T>'")
+			}
+			return types.TypeUnknown, true
+		}
+		if bType.Kind != types.Unknown && !bType.Equal(aType) {
+			c.error(e.Args[1].NodeSpan(), "E2004", fmt.Sprintf("argument 2 of '%s': expected '%s', got '%s'", e.Callee, aType.String(), bType.String()), expectedMismatchSuggestion(aType, bType))
+		}
+		return aType, true
+
+	case "tensor_scale":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 2 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'tensor_scale' expects 2 arguments, got %d", len(e.Args)), "call 'tensor_scale(a, scalar)'")
+			return types.TypeUnknown, true
+		}
+		aType := c.checkExpr(e.Args[0], nil)
+		if aType.Kind != types.Tensor {
+			c.checkExpr(e.Args[1], nil)
+			if aType.Kind != types.Unknown {
+				c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'tensor_scale': expected 'Tensor<T>', got '%s'", aType.String()), "pass a 'Tensor<T>'")
+			}
+			return types.TypeUnknown, true
+		}
+		st := c.checkExpr(e.Args[1], aType.Elem)
+		if st.Kind != types.Unknown && !st.Equal(aType.Elem) {
+			c.error(e.Args[1].NodeSpan(), "E2004", fmt.Sprintf("argument 2 of 'tensor_scale': expected '%s', got '%s'", aType.Elem.String(), st.String()), expectedMismatchSuggestion(aType.Elem, st))
+		}
+		return aType, true
+
+	case "tensor_dot":
+		if len(e.Args) != 2 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'tensor_dot' expects 2 arguments, got %d", len(e.Args)), "call 'tensor_dot(a, b)'")
+			return types.TypeUnknown, true
+		}
+		aType := c.checkExpr(e.Args[0], nil)
+		bType := c.checkExpr(e.Args[1], aType)
+		if aType.Kind != types.Tensor {
+			if aType.Kind != types.Unknown {
+				c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'tensor_dot': expected 'Tensor<T>', got '%s'", aType.String()), "pass a 'Tensor<T>'")
+			}
+			return types.TypeUnknown, true
+		}
+		if bType.Kind != types.Unknown && !bType.Equal(aType) {
+			c.error(e.Args[1].NodeSpan(), "E2004", fmt.Sprintf("argument 2 of 'tensor_dot': expected '%s', got '%s'", aType.String(), bType.String()), expectedMismatchSuggestion(aType, bType))
+		}
+		return aType.Elem, true
+
+	case "tensor_transpose", "tensor_relu":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin '%s' expects 1 argument, got %d", e.Callee, len(e.Args)), fmt.Sprintf("call '%s(a)'", e.Callee))
+			return types.TypeUnknown, true
+		}
+		aType := c.checkExpr(e.Args[0], nil)
+		if aType.Kind != types.Tensor {
+			if aType.Kind != types.Unknown {
+				c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of '%s': expected 'Tensor<T>', got '%s'", e.Callee, aType.String()), "pass a 'Tensor<T>'")
+			}
+			return types.TypeUnknown, true
+		}
+		return aType, true
+
+	case "tensor_sum":
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'tensor_sum' expects 1 argument, got %d", len(e.Args)), "call 'tensor_sum(a)'")
+			return types.TypeUnknown, true
+		}
+		aType := c.checkExpr(e.Args[0], nil)
+		if aType.Kind != types.Tensor {
+			if aType.Kind != types.Unknown {
+				c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'tensor_sum': expected 'Tensor<T>', got '%s'", aType.String()), "pass a 'Tensor<T>'")
+			}
+			return types.TypeUnknown, true
+		}
+		return aType.Elem, true
+
+	case "tensor_argmax":
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'tensor_argmax' expects 1 argument, got %d", len(e.Args)), "call 'tensor_argmax(a)'")
+			return types.TypeI64, true
+		}
+		aType := c.checkExpr(e.Args[0], nil)
+		if aType.Kind != types.Tensor {
+			if aType.Kind != types.Unknown {
+				c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'tensor_argmax': expected 'Tensor<T>', got '%s'", aType.String()), "pass a 'Tensor<T>'")
+			}
+		}
+		return types.TypeI64, true
 
 	case "pop":
 		c.info.UsesAlloc = true
@@ -3956,6 +4263,18 @@ func (c *checker) checkFieldExpr(e *ast.FieldExpr) *types.Type {
 
 	objType := c.checkExpr(e.Object, nil)
 	if objType.Kind == types.Unknown {
+		return types.TypeUnknown
+	}
+	if objType.Kind == types.Tensor {
+		if e.Field == "len" || e.Field == "rows" || e.Field == "cols" {
+			return types.TypeI64
+		}
+		c.error(
+			e.Span,
+			"E2014",
+			fmt.Sprintf("type '%s' has no field '%s'", objType.String(), e.Field),
+			fmt.Sprintf("'%s' exposes '.rows', '.cols', and '.len'", objType.String()),
+		)
 		return types.TypeUnknown
 	}
 	if objType.Kind == types.Array || objType.Kind == types.Slice || objType.Kind == types.List || objType.Kind == types.Deque || objType.Kind == types.Map || objType.Kind == types.String {

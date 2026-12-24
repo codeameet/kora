@@ -81,6 +81,7 @@ type lowerer struct {
 	tempTypes   map[TempID]*types.Type
 	paramModes  map[TempID]PassMode
 	arenaScopes map[*ast.ArenaStmt]*arenaScopeInfo
+	curEnsures  []ast.Expr
 }
 
 func (l *lowerer) isOwning(t *types.Type) bool {
@@ -359,11 +360,14 @@ func (l *lowerer) lowerFunc(decl *ast.FuncDecl) *Function {
 		retType = sig.Return
 	}
 	fn := &Function{
-		Name:   decl.Name,
-		Params: make([]Param, 0, len(decl.Params)),
-		Return: retType,
-		NoHeap: decl.NoHeap,
-		Span:   decl.Span,
+		Name:        decl.Name,
+		Params:      make([]Param, 0, len(decl.Params)),
+		Return:      retType,
+		NoHeap:      decl.NoHeap || decl.IsKernel,
+		IsKernel:    decl.IsKernel,
+		NumRequires: len(decl.Requires),
+		NumEnsures:  len(decl.Ensures),
+		Span:        decl.Span,
 	}
 	l.fn = fn
 	l.nextID = 0
@@ -371,6 +375,7 @@ func (l *lowerer) lowerFunc(decl *ast.FuncDecl) *Function {
 	l.tempTypes = make(map[TempID]*types.Type)
 	l.paramModes = make(map[TempID]PassMode)
 	l.arenaScopes = make(map[*ast.ArenaStmt]*arenaScopeInfo)
+	l.curEnsures = decl.Ensures
 
 	// Parameter scope (distinct from body scope so shadowing a parameter creates a new TempID).
 	l.pushScope()
@@ -400,7 +405,21 @@ func (l *lowerer) lowerFunc(decl *ast.FuncDecl) *Function {
 	if decl.Body != nil {
 		var bodyDiverged bool
 		fn.Body, bodyDiverged = l.lowerBlockFlow(decl.Body)
+		if len(decl.Requires) > 0 {
+			reqBlk := &Block{Span: decl.Span}
+			for _, req := range decl.Requires {
+				cond := l.lowerExpr(reqBlk, req)
+				l.emit(reqBlk, &ContractStmt{
+					Kind: "requires",
+					Cond: cond,
+					Msg:  fmt.Sprintf("requires contract violated in '%s'", decl.Name),
+					Span: req.NodeSpan(),
+				})
+			}
+			fn.Body.Stmts = append(reqBlk.Stmts, fn.Body.Stmts...)
+		}
 		if !bodyDiverged {
+			l.emitEnsures(fn.Body, false, 0, decl.Span)
 			l.emitScopeLocalDrops(fn.Body, decl.Span)
 		}
 	} else {
@@ -409,8 +428,29 @@ func (l *lowerer) lowerFunc(decl *ast.FuncDecl) *Function {
 	}
 
 	l.popScope()
+	l.curEnsures = nil
 	l.fn = nil
 	return fn
+}
+
+func (l *lowerer) emitEnsures(out *Block, hasVal bool, valT TempID, span diag.Span) {
+	if len(l.curEnsures) == 0 {
+		return
+	}
+	l.pushScope()
+	if hasVal && valT != 0 {
+		l.bind("result", valT)
+	}
+	for _, ens := range l.curEnsures {
+		cond := l.lowerExpr(out, ens)
+		l.emit(out, &ContractStmt{
+			Kind: "ensures",
+			Cond: cond,
+			Msg:  fmt.Sprintf("ensures contract violated in '%s'", l.fn.Name),
+			Span: ens.NodeSpan(),
+		})
+	}
+	l.popScope()
 }
 
 func (l *lowerer) lowerBlock(b *ast.BlockStmt) *Block {
@@ -646,6 +686,7 @@ func (l *lowerer) lowerStmt(out *Block, stmt ast.Stmt) bool {
 
 	case *ast.ReturnStmt:
 		if s.Value == nil {
+			l.emitEnsures(out, false, 0, s.Span)
 			l.emitDropsForExit(out, false, 0, s.Span)
 			l.emit(out, &ReturnStmt{HasValue: false, Span: s.Span})
 			return true
@@ -656,6 +697,7 @@ func (l *lowerer) lowerStmt(out *Block, stmt ast.Stmt) bool {
 			l.discardStmtTemps()
 			return true
 		}
+		l.emitEnsures(out, true, valT, s.Span)
 		l.emitDropsForExit(out, false, valT, s.Span)
 		l.discardStmtTemps()
 		l.emit(out, &ReturnStmt{HasValue: true, Value: valT, Span: s.Span})
@@ -1234,6 +1276,27 @@ func (l *lowerer) lowerExpr(out *Block, expr ast.Expr) TempID {
 		})
 		return t
 
+	case *ast.TensorNewExpr:
+		rowsT := l.lowerExpr(out, e.Rows)
+		colsT := l.lowerExpr(out, e.Cols)
+		val := Value{
+			Op:    OpTensorNew,
+			Type:  typ,
+			Left:  rowsT,
+			Right: colsT,
+		}
+		if pool, ok := l.arenaOriginPlace(e); ok {
+			val.HasPlace = true
+			val.SrcPlace = pool
+		}
+		t := l.newStmtTemp(typ)
+		l.emit(out, &AssignStmt{
+			Target: t,
+			Value:  val,
+			Span:   e.Span,
+		})
+		return t
+
 	case *ast.DequeNewExpr:
 		val := Value{
 			Op:   OpDequeNew,
@@ -1346,6 +1409,30 @@ func (l *lowerer) lowerExpr(out *Block, expr ast.Expr) TempID {
 			return t
 		}
 		objType := l.info.ExprTypes[e.Object]
+		if objType != nil && objType.Kind == types.Tensor && (e.Field == "len" || e.Field == "rows" || e.Field == "cols") {
+			op := OpFieldGet
+			if e.Field == "len" {
+				op = OpLen
+			}
+			val := Value{
+				Op:        op,
+				Type:      types.TypeI64,
+				FieldName: e.Field,
+			}
+			if p, ok := l.tryLowerPlace(out, e.Object); ok {
+				val.HasPlace = true
+				val.SrcPlace = p
+			} else {
+				val.Left = l.lowerExpr(out, e.Object)
+			}
+			t := l.newTemp(types.TypeI64)
+			l.emit(out, &AssignStmt{
+				Target: t,
+				Value:  val,
+				Span:   e.Span,
+			})
+			return t
+		}
 		if objType != nil && (objType.Kind == types.Array || objType.Kind == types.Slice || objType.Kind == types.List || objType.Kind == types.Deque || objType.Kind == types.Map || objType.Kind == types.String) && e.Field == "len" {
 			val := Value{
 				Op:   OpLen,
@@ -2232,6 +2319,80 @@ func (l *lowerer) lowerCallValue(out *Block, e *ast.CallExpr) (Value, []TempID) 
 			Type:     types.TypeVoid,
 			HasPlace: true,
 			SrcPlace: place,
+		}, nil
+
+	case "tensor_get":
+		at := l.lowerExpr(out, e.Args[0])
+		rt := l.lowerExpr(out, e.Args[1])
+		ct := l.lowerExpr(out, e.Args[2])
+		return Value{
+			Op:   OpTensorGet,
+			Type: retType,
+			Args: []TempID{at, rt, ct},
+		}, nil
+
+	case "tensor_set":
+		place := l.lowerPlace(out, e.Args[0])
+		rt := l.lowerExpr(out, e.Args[1])
+		ct := l.lowerExpr(out, e.Args[2])
+		vt := l.lowerExpr(out, e.Args[3])
+		return Value{
+			Op:       OpTensorSet,
+			Type:     types.TypeVoid,
+			HasPlace: true,
+			SrcPlace: place,
+			Args:     []TempID{rt, ct, vt},
+		}, nil
+
+	case "tensor_fill":
+		place := l.lowerPlace(out, e.Args[0])
+		vt := l.lowerExpr(out, e.Args[1])
+		return Value{
+			Op:       OpTensorFill,
+			Type:     types.TypeVoid,
+			HasPlace: true,
+			SrcPlace: place,
+			Left:     vt,
+		}, nil
+
+	case "tensor_add", "tensor_sub", "tensor_mul", "tensor_scale", "tensor_dot", "tensor_matmul":
+		op := OpTensorAdd
+		switch e.Callee {
+		case "tensor_sub":
+			op = OpTensorSub
+		case "tensor_mul":
+			op = OpTensorMul
+		case "tensor_scale":
+			op = OpTensorScale
+		case "tensor_dot":
+			op = OpTensorDot
+		case "tensor_matmul":
+			op = OpTensorMatmul
+		}
+		at := l.lowerExpr(out, e.Args[0])
+		bt := l.lowerExpr(out, e.Args[1])
+		return Value{
+			Op:    op,
+			Type:  retType,
+			Left:  at,
+			Right: bt,
+		}, nil
+
+	case "tensor_transpose", "tensor_relu", "tensor_sum", "tensor_argmax":
+		op := OpTensorTranspose
+		switch e.Callee {
+		case "tensor_relu":
+			op = OpTensorRelu
+		case "tensor_sum":
+			op = OpTensorSum
+		case "tensor_argmax":
+			op = OpTensorArgmax
+		}
+		at := l.lowerExpr(out, e.Args[0])
+		return Value{
+			Op:   op,
+			Type: retType,
+			Left: at,
 		}, nil
 
 	case "pop":

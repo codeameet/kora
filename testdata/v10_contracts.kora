@@ -1,0 +1,26 @@
+fn clamp(x: f64, lo: f64, hi: f64) -> f64
+    requires lo <= hi
+    ensures result >= lo and result <= hi
+{
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+fn positive_double(n: i64) -> i64
+    requires n > 0
+    ensures result == n * 2
+{
+    return n * 2
+}
+
+fn main() {
+    println(clamp(15.0, 0.0, 10.0))
+    println(clamp(-3.0, 0.0, 10.0))
+    println(clamp(4.5, 0.0, 10.0))
+    println(positive_double(21))
+}

@@ -1,0 +1,49 @@
+// Kora v1.0 — AI & Future Compute Example
+// Demonstrates:
+//   - Design-by-contract (requires / ensures)
+//   - Owning Tensor<f64> with auto-vectorized C11 SIMD ops
+//   - Pure @kernel compute functions (no_heap, borrowed tensor views)
+//   - MLIR export via: kora emit-mlir examples/ai_v10.kora
+
+@kernel
+fn score_layer(weights: Tensor<f64>, input: Tensor<f64>) -> f64 {
+    return tensor_dot(weights, input)
+}
+
+fn clamp_logit(x: f64, lo: f64, hi: f64) -> f64
+    requires lo <= hi
+    ensures result >= lo and result <= hi
+{
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+fn main() {
+    let mut x = Tensor<f64>(1, 3)
+    tensor_set(x, 0, 0, 1.0)
+    tensor_set(x, 0, 1, 2.0)
+    tensor_set(x, 0, 2, 3.0)
+
+    let mut w = Tensor<f64>(2, 3)
+    tensor_set(w, 0, 0, 0.5)
+    tensor_set(w, 0, 1, -1.0)
+    tensor_set(w, 0, 2, 2.0)
+    tensor_set(w, 1, 0, 1.5)
+    tensor_set(w, 1, 1, 0.5)
+    tensor_set(w, 1, 2, -0.5)
+
+    let xt = tensor_transpose(x)
+    let raw = tensor_matmul(w, xt)
+    let act = tensor_relu(raw)
+    let top = tensor_argmax(act)
+
+    println(top)
+    println(clamp_logit(tensor_get(act, top, 0), 0.0, 10.0))
+
+    let mut row = Tensor<f64>(1, 3)
+    tensor_set(row, 0, 0, 0.5)
+    tensor_set(row, 0, 1, 1.0)
+    tensor_set(row, 0, 2, 2.0)
+    println(score_layer(row, x))
+}

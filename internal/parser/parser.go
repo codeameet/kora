@@ -332,6 +332,12 @@ func (p *parser) parseProgram() *ast.Program {
 			if fn := p.parseFuncDecl(attrs, noHeap, attrSpan); fn != nil {
 				fn.Pub = isPub
 				fn.IsTest = isTest
+				for _, a := range attrs {
+					if a.Name == "kernel" {
+						fn.IsKernel = true
+						fn.NoHeap = true
+					}
+				}
 				if isPub {
 					fn.Span = mergeSpan(pubSpan, fn.Span)
 				}
@@ -374,10 +380,11 @@ func (p *parser) parseAttrs() ([]ast.Attr, bool, bool, diag.Span) {
 	var attrs []ast.Attr
 	noHeap := false
 	isTest := false
+	isKernel := false
 	var attrSpan diag.Span
 	for p.cur().Kind == lexer.At {
 		atTok := p.advance() // consume '@'
-		nameTok, ok := p.expect(lexer.Ident, "E1102", "expected attribute name after '@'", "write attributes as '@no_heap' or '@test'")
+		nameTok, ok := p.expect(lexer.Ident, "E1102", "expected attribute name after '@'", "write attributes as '@no_heap', '@test', or '@kernel'")
 		if !ok {
 			p.skipSemis()
 			continue
@@ -410,6 +417,20 @@ func (p *parser) parseAttrs() ([]ast.Attr, bool, bool, diag.Span) {
 				)
 			} else {
 				isTest = true
+				if attrSpan.Line == 0 {
+					attrSpan = sp
+				}
+			}
+		case "kernel":
+			if isKernel {
+				p.error(
+					sp,
+					"E2020",
+					"duplicate '@kernel' attribute",
+					"remove the redundant '@kernel' attribute",
+				)
+			} else {
+				isKernel = true
 				if attrSpan.Line == 0 {
 					attrSpan = sp
 				}
@@ -703,11 +724,49 @@ func (p *parser) parseFuncDecl(attrs []ast.Attr, noHeap bool, attrSpan diag.Span
 		retType = p.parseTypeExpr()
 	}
 
-	body := p.expectBlock("function header")
+	var requires []ast.Expr
+	var ensures []ast.Expr
+	for {
+		if p.cur().Kind == lexer.Semi {
+			next := p.peek(1)
+			if next.Kind == lexer.Ident && (next.Lexeme == "requires" || next.Lexeme == "ensures") {
+				p.advance()
+			} else if next.Kind == lexer.LBrace {
+				p.advance()
+				break
+			} else {
+				break
+			}
+		}
+		if p.cur().Kind == lexer.Ident && p.cur().Lexeme == "requires" {
+			p.advance()
+			if expr := p.parseExpr(precLowest, false, false); expr != nil {
+				requires = append(requires, expr)
+			}
+			continue
+		}
+		if p.cur().Kind == lexer.Ident && p.cur().Lexeme == "ensures" {
+			p.advance()
+			if expr := p.parseExpr(precLowest, false, false); expr != nil {
+				ensures = append(ensures, expr)
+			}
+			continue
+		}
+		break
+	}
+
+	var body *ast.BlockStmt
+	if (len(requires) > 0 || len(ensures) > 0) && p.cur().Kind == lexer.LBrace {
+		body = p.parseBlock()
+	} else {
+		body = p.expectBlock("function header")
+	}
 	return &ast.FuncDecl{
 		Name:       nameTok.Lexeme,
 		Params:     params,
 		ReturnType: retType,
+		Requires:   requires,
+		Ensures:    ensures,
 		Body:       body,
 		Attrs:      attrs,
 		NoHeap:     noHeap,
@@ -764,6 +823,21 @@ func (p *parser) parseTypeExpr() ast.TypeExpr {
 				endSpan = elemType.NodeSpan()
 			}
 			return &ast.DequeType{
+				Elem: elemType,
+				Span: mergeSpan(tok.Span, endSpan),
+			}
+		}
+		if tok.Lexeme == "Tensor" && p.cur().Kind == lexer.Lt {
+			p.advance() // consume '<'
+			elemType := p.parseTypeExpr()
+			endTok, ok := p.expect(lexer.Gt, "E1102", "expected '>' to close Tensor<T> type", "add a closing '>'")
+			endSpan := tok.Span
+			if ok {
+				endSpan = endTok.Span
+			} else if elemType != nil {
+				endSpan = elemType.NodeSpan()
+			}
+			return &ast.TensorType{
 				Elem: elemType,
 				Span: mergeSpan(tok.Span, endSpan),
 			}
@@ -1410,6 +1484,9 @@ func (p *parser) parsePrimary(stopAtRange bool, allowStructLit bool) ast.Expr {
 		if tok.Lexeme == "Map" && p.cur().Kind == lexer.Lt {
 			return p.parseMapNewExpr(tok)
 		}
+		if tok.Lexeme == "Tensor" && p.cur().Kind == lexer.Lt {
+			return p.parseTensorNewExpr(tok)
+		}
 		if allowStructLit && p.cur().Kind == lexer.Dot && p.peek(1).Kind == lexer.Ident && p.peek(2).Kind == lexer.LBrace {
 			p.advance() // consume '.'
 			typeTok := p.advance()
@@ -1601,6 +1678,34 @@ func (p *parser) parseMapNewExpr(tok lexer.Token) ast.Expr {
 		p.error(mergeSpan(args[0].NodeSpan(), args[len(args)-1].NodeSpan()), "E1102", "Map<K, V>() constructor takes no arguments", "call 'Map<K, V>()' with empty parentheses")
 	}
 	return &ast.MapNewExpr{Key: key, Val: val, Span: mergeSpan(tok.Span, rpTok.Span)}
+}
+
+func (p *parser) parseTensorNewExpr(tok lexer.Token) ast.Expr {
+	p.advance() // consume '<'
+	elem := p.parseTypeExpr()
+	gtTok, gtOK := p.expect(lexer.Gt, "E1102", "expected '>' to close Tensor<T> constructor type", "write 'Tensor<T>(rows, cols)'")
+	endSpan := tok.Span
+	if gtOK {
+		endSpan = gtTok.Span
+	} else if elem != nil {
+		endSpan = elem.NodeSpan()
+	}
+	if p.cur().Kind != lexer.LParen {
+		p.error(p.cur().Span, "E1102", fmt.Sprintf("expected '(rows, cols)' after Tensor<T> constructor, got %s", p.cur().Kind.String()), "write 'Tensor<T>(rows, cols)' to construct a zero-initialized tensor")
+		return &ast.TensorNewExpr{Elem: elem, Span: mergeSpan(tok.Span, endSpan)}
+	}
+	args, rpTok := p.parseArgList()
+	if len(args) != 2 {
+		p.error(mergeSpan(tok.Span, rpTok.Span), "E1102", fmt.Sprintf("Tensor<T>(rows, cols) expects 2 arguments, got %d", len(args)), "pass rows and cols (use cols=1 for a 1D vector)")
+	}
+	var rows, cols ast.Expr
+	if len(args) >= 1 {
+		rows = args[0]
+	}
+	if len(args) >= 2 {
+		cols = args[1]
+	}
+	return &ast.TensorNewExpr{Elem: elem, Rows: rows, Cols: cols, Span: mergeSpan(tok.Span, rpTok.Span)}
 }
 
 func (p *parser) parseArgList() ([]ast.Expr, lexer.Token) {
