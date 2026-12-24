@@ -23,6 +23,8 @@ func Lower(prog *ast.Program, info *checker.Info) *Module {
 	mod.Registry = info.Registry
 	mod.UsesAlloc = info.UsesAlloc
 	mod.UsesThreads = info.UsesThreads
+	mod.UsesArgs = info.UsesArgs
+	mod.UsesStdlib = info.UsesStdlib
 	mod.Freestanding = info.Freestanding
 	mod.Externs = make([]*ExternFunc, 0, len(prog.Externs))
 	for _, ext := range prog.Externs {
@@ -2127,6 +2129,18 @@ func (l *lowerer) lowerShortCircuitOr(out *Block, e *ast.BinaryExpr) TempID {
 
 func (l *lowerer) lowerCallValue(out *Block, e *ast.CallExpr) (Value, []TempID) {
 	retType := l.info.ExprTypes[e]
+	if checker.IsV11StdlibBuiltin(e.Callee) {
+		args := make([]TempID, 0, len(e.Args))
+		for _, a := range e.Args {
+			args = append(args, l.lowerExpr(out, a))
+		}
+		return Value{
+			Op:     OpStdlib,
+			Callee: e.Callee,
+			Type:   retType,
+			Args:   args,
+		}, nil
+	}
 	switch e.Callee {
 	case "Ok":
 		valT := l.lowerExpr(out, e.Args[0])

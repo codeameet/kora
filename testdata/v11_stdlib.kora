@@ -1,0 +1,33 @@
+fn main() {
+    // Integer & float math.
+    println(abs_i64(-42))
+    println(min_i64(7, 3))
+    println(max_i64(7, 3))
+    println(abs_f64(-2.5))
+    println(sqrt_f64(9.0))
+    println(floor_f64(3.9))
+    println(ceil_f64(3.1))
+
+    // String queries (zero-alloc).
+    println(str_eq("kora", "kora"))
+    println(str_eq("kora", "rust"))
+    println(str_starts_with("hello_kora", "hello"))
+    println(str_ends_with("hello_kora", "kora"))
+    println(str_contains("hello_kora", "o_k"))
+    println(str_contains("hello_kora", "xyz"))
+
+    // Timing & CLI args.
+    println(clock_ms() >= 0)
+    println(arg_count() >= 1)
+
+    // File I/O round-trip.
+    let path = "kora_v11_tmp.txt"
+    match write_file(path, "hello kora v1.1") {
+        Ok(ok) => println(ok)
+        Err(e) => println(e)
+    }
+    match read_file(path) {
+        Ok(s) => println(s.len)
+        Err(e) => println(e)
+    }
+}

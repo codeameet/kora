@@ -1386,4 +1386,19 @@ func TestE2E(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("v11_stdlib", func(t *testing.T) {
+		defer os.Remove("kora_v11_tmp.txt")
+		stdout, stderr, code, err := runCmd(koraBin, "run", filepath.Join("testdata", "v11_stdlib.kora"))
+		if err != nil {
+			t.Fatalf("exec error: %v", err)
+		}
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d; stderr:\n%s", code, stderr)
+		}
+		want := "42\n3\n7\n2.5\n3\n3\n4\ntrue\nfalse\ntrue\ntrue\ntrue\nfalse\ntrue\ntrue\ntrue\n15\n"
+		if got := normalizeNewlines(stdout); got != want {
+			t.Fatalf("stdout mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+		}
+	})
 }

@@ -61,6 +61,8 @@ type Info struct {
 	MatchArmValues   map[*ast.MatchExpr]bool
 	UsesAlloc        bool
 	UsesThreads      bool
+	UsesArgs         bool
+	UsesStdlib       bool
 	Freestanding     bool
 	TestMode         bool
 }
@@ -241,7 +243,7 @@ func isReservedFuncName(name string) bool {
 		"join":
 		return true
 	default:
-		return false
+		return IsV11StdlibBuiltin(name)
 	}
 }
 
@@ -3146,6 +3148,9 @@ func (c *checker) checkCallExpr(e *ast.CallExpr, expected *types.Type) *types.Ty
 }
 
 func (c *checker) checkV03BuiltinCall(e *ast.CallExpr) (*types.Type, bool) {
+	if rt, ok := c.checkV11StdlibCall(e); ok {
+		return rt, true
+	}
 	switch e.Callee {
 	case "String", "to_string", "push_str", "clear_str",
 		"push", "pop", "clear",

@@ -61,6 +61,9 @@ func Emit(mod *ir.Module, sourceFile string) string {
 		e.collectModuleDrops(mod)
 		e.emitModuleDrops()
 
+		// Emit optional Kora v1.1 practical stdlib helpers.
+		e.emitStdlibHelpers(mod)
+
 		// Forward declarations for all Kora functions.
 		for _, fn := range mod.Funcs {
 			if fn == nil {
@@ -94,10 +97,19 @@ func Emit(mod *ir.Module, sourceFile string) string {
 		// Hosted entry point (omitted in freestanding builds or library modules without main).
 		if hasMain {
 			body.WriteString("#ifndef KORA_FREESTANDING\n")
-			body.WriteString("int main(void) {\n")
-			body.WriteString("    kora_fn_main();\n")
-			body.WriteString("    return 0;\n")
-			body.WriteString("}\n")
+			if mod.UsesArgs {
+				body.WriteString("int main(int argc, char **argv) {\n")
+				body.WriteString("    kora_argc = argc;\n")
+				body.WriteString("    kora_argv = argv;\n")
+				body.WriteString("    kora_fn_main();\n")
+				body.WriteString("    return 0;\n")
+				body.WriteString("}\n")
+			} else {
+				body.WriteString("int main(void) {\n")
+				body.WriteString("    kora_fn_main();\n")
+				body.WriteString("    return 0;\n")
+				body.WriteString("}\n")
+			}
 			body.WriteString("#endif\n")
 		}
 	}
@@ -2011,6 +2023,9 @@ func (e *emitter) emitValue(v ir.Value) {
 	case ir.OpTensorArgmax:
 		lt := e.tempTypes[v.Left]
 		fmt.Fprintf(e.b, "%s_argmax(%s)", tensorHelperPrefix(lt), e.tempAddrExpr(v.Left))
+
+	case ir.OpStdlib:
+		e.emitStdlibExpr(v)
 
 	case ir.OpDequeNew:
 		arenaPtr := "NULL"

@@ -187,6 +187,7 @@ const (
 	OpTensorRelu
 	OpTensorSum
 	OpTensorArgmax
+	OpStdlib
 	OpSpawn
 	OpJoin
 )
@@ -287,6 +288,7 @@ var opNames = [...]string{
 	OpTensorRelu:      "tensor_relu",
 	OpTensorSum:       "tensor_sum",
 	OpTensorArgmax:    "tensor_argmax",
+	OpStdlib:          "stdlib",
 	OpSpawn:          "spawn",
 	OpJoin:           "join",
 }
@@ -515,5 +517,7 @@ type Module struct {
 	Funcs        []*Function
 	UsesAlloc    bool
 	UsesThreads  bool
+	UsesArgs     bool
+	UsesStdlib   bool
 	Freestanding bool
 }
