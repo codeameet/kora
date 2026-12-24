@@ -131,6 +131,25 @@ type ListType struct {
 func (t *ListType) NodeSpan() diag.Span { return t.Span }
 func (t *ListType) typeExprNode()       {}
 
+// DequeType represents a dynamic ring-buffer deque type: Deque<T>.
+type DequeType struct {
+	Elem TypeExpr
+	Span diag.Span
+}
+
+func (t *DequeType) NodeSpan() diag.Span { return t.Span }
+func (t *DequeType) typeExprNode()       {}
+
+// MapType represents a dynamic hash map type: Map<K, V>.
+type MapType struct {
+	Key  TypeExpr
+	Val  TypeExpr
+	Span diag.Span
+}
+
+func (t *MapType) NodeSpan() diag.Span { return t.Span }
+func (t *MapType) typeExprNode()       {}
+
 // --- Top-Level Declarations ---
 
 // StructField represents a single field declaration inside a struct.
@@ -561,6 +580,25 @@ type ListNewExpr struct {
 
 func (e *ListNewExpr) NodeSpan() diag.Span { return e.Span }
 func (e *ListNewExpr) exprNode()           {}
+
+// DequeNewExpr represents a dynamic deque constructor expression: Deque<T>().
+type DequeNewExpr struct {
+	Elem TypeExpr
+	Span diag.Span
+}
+
+func (e *DequeNewExpr) NodeSpan() diag.Span { return e.Span }
+func (e *DequeNewExpr) exprNode()           {}
+
+// MapNewExpr represents a dynamic hash map constructor expression: Map<K, V>().
+type MapNewExpr struct {
+	Key  TypeExpr
+	Val  TypeExpr
+	Span diag.Span
+}
+
+func (e *MapNewExpr) NodeSpan() diag.Span { return e.Span }
+func (e *MapNewExpr) exprNode()           {}
 
 // TryExpr represents the error propagation postfix operator: expr?.
 type TryExpr struct {

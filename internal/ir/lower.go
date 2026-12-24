@@ -1215,6 +1215,40 @@ func (l *lowerer) lowerExpr(out *Block, expr ast.Expr) TempID {
 		})
 		return t
 
+	case *ast.DequeNewExpr:
+		val := Value{
+			Op:   OpDequeNew,
+			Type: typ,
+		}
+		if pool, ok := l.arenaOriginPlace(e); ok {
+			val.HasPlace = true
+			val.SrcPlace = pool
+		}
+		t := l.newStmtTemp(typ)
+		l.emit(out, &AssignStmt{
+			Target: t,
+			Value:  val,
+			Span:   e.Span,
+		})
+		return t
+
+	case *ast.MapNewExpr:
+		val := Value{
+			Op:   OpMapNew,
+			Type: typ,
+		}
+		if pool, ok := l.arenaOriginPlace(e); ok {
+			val.HasPlace = true
+			val.SrcPlace = pool
+		}
+		t := l.newStmtTemp(typ)
+		l.emit(out, &AssignStmt{
+			Target: t,
+			Value:  val,
+			Span:   e.Span,
+		})
+		return t
+
 	case *ast.ListNewExpr:
 		val := Value{
 			Op:   OpListNew,
@@ -1293,12 +1327,12 @@ func (l *lowerer) lowerExpr(out *Block, expr ast.Expr) TempID {
 			return t
 		}
 		objType := l.info.ExprTypes[e.Object]
-		if objType != nil && (objType.Kind == types.Array || objType.Kind == types.Slice || objType.Kind == types.List || objType.Kind == types.String) && e.Field == "len" {
+		if objType != nil && (objType.Kind == types.Array || objType.Kind == types.Slice || objType.Kind == types.List || objType.Kind == types.Deque || objType.Kind == types.Map || objType.Kind == types.String) && e.Field == "len" {
 			val := Value{
 				Op:   OpLen,
 				Type: types.TypeI64,
 			}
-			if objType.Kind == types.List || objType.Kind == types.String || objType.Kind == types.Array {
+			if objType.Kind == types.List || objType.Kind == types.Deque || objType.Kind == types.Map || objType.Kind == types.String || objType.Kind == types.Array {
 				if p, ok := l.tryLowerPlace(out, e.Object); ok {
 					val.HasPlace = true
 					val.SrcPlace = p
@@ -2075,6 +2109,102 @@ func (l *lowerer) lowerCallValue(out *Block, e *ast.CallExpr) (Value, []TempID) 
 			SrcPlace: place,
 			Left:     valT,
 		}, postDead
+
+	case "push_back", "push_front":
+		place := l.lowerPlace(out, e.Args[0])
+		valT := l.lowerExpr(out, e.Args[1])
+		var postDead []TempID
+		if l.isOwning(l.info.ExprTypes[e.Args[1]]) {
+			postDead = append(postDead, valT)
+		}
+		op := OpDequePushBack
+		if e.Callee == "push_front" {
+			op = OpDequePushFront
+		}
+		return Value{
+			Op:       op,
+			Type:     types.TypeVoid,
+			HasPlace: true,
+			SrcPlace: place,
+			Left:     valT,
+		}, postDead
+
+	case "pop_back", "pop_front":
+		place := l.lowerPlace(out, e.Args[0])
+		op := OpDequePopBack
+		if e.Callee == "pop_front" {
+			op = OpDequePopFront
+		}
+		return Value{
+			Op:       op,
+			Type:     retType,
+			HasPlace: true,
+			SrcPlace: place,
+		}, nil
+
+	case "clear_deque":
+		place := l.lowerPlace(out, e.Args[0])
+		return Value{
+			Op:       OpDequeClear,
+			Type:     types.TypeVoid,
+			HasPlace: true,
+			SrcPlace: place,
+		}, nil
+
+	case "map_set":
+		place := l.lowerPlace(out, e.Args[0])
+		kt := l.lowerExpr(out, e.Args[1])
+		vt := l.lowerExpr(out, e.Args[2])
+		return Value{
+			Op:       OpMapSet,
+			Type:     types.TypeVoid,
+			HasPlace: true,
+			SrcPlace: place,
+			Left:     kt,
+			Right:    vt,
+		}, nil
+
+	case "map_get":
+		place := l.lowerPlace(out, e.Args[0])
+		kt := l.lowerExpr(out, e.Args[1])
+		return Value{
+			Op:       OpMapGet,
+			Type:     retType,
+			HasPlace: true,
+			SrcPlace: place,
+			Left:     kt,
+		}, nil
+
+	case "map_has":
+		place := l.lowerPlace(out, e.Args[0])
+		kt := l.lowerExpr(out, e.Args[1])
+		return Value{
+			Op:       OpMapHas,
+			Type:     types.TypeBool,
+			HasPlace: true,
+			SrcPlace: place,
+			Left:     kt,
+		}, nil
+
+	case "map_remove":
+		place := l.lowerPlace(out, e.Args[0])
+		kt := l.lowerExpr(out, e.Args[1])
+		return Value{
+			Op:       OpMapRemove,
+			Type:     types.TypeBool,
+			HasPlace: true,
+			SrcPlace: place,
+			Left:     kt,
+		}, nil
+
+	case "clear_map":
+		place := l.lowerPlace(out, e.Args[0])
+		return Value{
+			Op:       OpMapClear,
+			Type:     types.TypeVoid,
+			HasPlace: true,
+			SrcPlace: place,
+		}, nil
 
 	case "pop":
 		place := l.lowerPlace(out, e.Args[0])

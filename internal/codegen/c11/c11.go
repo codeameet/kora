@@ -380,7 +380,7 @@ func (e *emitter) ensureForwardDecl(t *types.Type) {
 			fmt.Fprintf(e.b, "typedef struct %s %s;\n", ct, ct)
 			e.fwdDeclared[key] = true
 		}
-	case types.Array, types.Slice, types.List, types.Result:
+	case types.Array, types.Slice, types.List, types.Deque, types.Map, types.Result:
 		key := t.Key()
 		if !e.fwdDeclared[key] && !e.emittedTypes[key] {
 			ct := cType(t)
@@ -425,7 +425,7 @@ func (e *emitter) emitTypeDecl(t *types.Type) {
 		return
 	}
 	switch t.Kind {
-	case types.Struct, types.Enum, types.Array, types.Slice, types.List, types.Result:
+	case types.Struct, types.Enum, types.Array, types.Slice, types.List, types.Deque, types.Map, types.Result:
 	default:
 		return
 	}
@@ -507,6 +507,24 @@ func (e *emitter) emitTypeDecl(t *types.Type) {
 			fmt.Fprintf(e.b, "typedef struct %s { %s *data; size_t len; } %s;\n", ct, cType(t.Elem), ct)
 		} else {
 			fmt.Fprintf(e.b, "typedef struct { %s *data; size_t len; } %s;\n", cType(t.Elem), ct)
+		}
+
+	case types.Deque:
+		e.ensureForwardDecl(t.Elem)
+		e.deferredTypes = append(e.deferredTypes, t.Elem)
+		if e.fwdDeclared[key] {
+			fmt.Fprintf(e.b, "typedef struct %s { %s *data; size_t head; size_t len; size_t cap; kora_arena *arena; } %s;\n", ct, cType(t.Elem), ct)
+		} else {
+			fmt.Fprintf(e.b, "typedef struct { %s *data; size_t head; size_t len; size_t cap; kora_arena *arena; } %s;\n", cType(t.Elem), ct)
+		}
+
+	case types.Map:
+		e.emitTypeDecl(t.KeyType)
+		e.emitTypeDecl(t.ValType)
+		if e.fwdDeclared[key] {
+			fmt.Fprintf(e.b, "typedef struct %s { uint8_t *states; %s *keys; %s *vals; size_t len; size_t tombstones; size_t cap; kora_arena *arena; } %s;\n", ct, cType(t.KeyType), cType(t.ValType), ct)
+		} else {
+			fmt.Fprintf(e.b, "typedef struct { uint8_t *states; %s *keys; %s *vals; size_t len; size_t tombstones; size_t cap; kora_arena *arena; } %s;\n", cType(t.KeyType), cType(t.ValType), ct)
 		}
 
 	case types.List:
@@ -655,10 +673,11 @@ func (e *emitter) registerDropType(t *types.Type) {
 	e.dropOrder = append(e.dropOrder, t)
 
 	switch t.Kind {
-	case types.List:
+	case types.List, types.Deque:
 		if e.isOwning(t.Elem) {
 			e.registerDropType(t.Elem)
 		}
+	case types.Map:
 	case types.Array:
 		if e.isOwning(t.Elem) {
 			e.registerDropType(t.Elem)
@@ -710,6 +729,49 @@ func (e *emitter) emitModuleDrops() {
 func (e *emitter) emitDropFunc(t *types.Type) {
 	fmt.Fprintf(e.b, "static void %s(%s *p) {\n", dropFuncName(t), cType(t))
 	switch t.Kind {
+	case types.Deque:
+		e.b.WriteString("    if (p->data != NULL) {\n")
+		if e.isOwning(t.Elem) {
+			e.b.WriteString("        for (size_t i = 0; i < p->len; i++) {\n")
+			e.b.WriteString("            size_t idx = (p->head + i) % p->cap;\n")
+			fmt.Fprintf(e.b, "            %s(&p->data[idx]);\n", dropFuncName(t.Elem))
+			e.b.WriteString("        }\n")
+		}
+		e.b.WriteString("        if (p->arena == NULL) {\n")
+		e.b.WriteString("            kora_free(p->data);\n")
+		e.b.WriteString("        }\n")
+		e.b.WriteString("    }\n")
+		e.b.WriteString("    p->data = NULL;\n")
+		e.b.WriteString("    p->head = 0;\n")
+		e.b.WriteString("    p->len = 0;\n")
+		e.b.WriteString("    p->cap = 0;\n")
+		e.b.WriteString("    p->arena = NULL;\n")
+
+	case types.Map:
+		e.b.WriteString("    if (p->states != NULL) {\n")
+		if t.KeyType.Kind == types.Str {
+			e.b.WriteString("        if (p->arena == NULL) {\n")
+			e.b.WriteString("            for (size_t i = 0; i < p->cap; i++) {\n")
+			e.b.WriteString("                if (p->states[i] == 1 && p->keys[i].data != NULL) {\n")
+			e.b.WriteString("                    kora_free((void *)p->keys[i].data);\n")
+			e.b.WriteString("                }\n")
+			e.b.WriteString("            }\n")
+			e.b.WriteString("        }\n")
+		}
+		e.b.WriteString("        if (p->arena == NULL) {\n")
+		e.b.WriteString("            kora_free(p->states);\n")
+		e.b.WriteString("            kora_free(p->keys);\n")
+		e.b.WriteString("            kora_free(p->vals);\n")
+		e.b.WriteString("        }\n")
+		e.b.WriteString("    }\n")
+		e.b.WriteString("    p->states = NULL;\n")
+		e.b.WriteString("    p->keys = NULL;\n")
+		e.b.WriteString("    p->vals = NULL;\n")
+		e.b.WriteString("    p->len = 0;\n")
+		e.b.WriteString("    p->tombstones = 0;\n")
+		e.b.WriteString("    p->cap = 0;\n")
+		e.b.WriteString("    p->arena = NULL;\n")
+
 	case types.List:
 		e.b.WriteString("    if (p->data != NULL) {\n")
 		if e.isOwning(t.Elem) {
@@ -1063,6 +1125,131 @@ func (e *emitter) emitCallStmt(s *ir.CallStmt, indent int) {
 		e.emitIndent(indent)
 		e.b.WriteString("}\n")
 
+	case ir.OpDequePushBack, ir.OpDequePushFront:
+		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
+		dCType := cType(placeType)
+		elemCType := cType(placeType.Elem)
+		e.emitIndent(indent)
+		e.b.WriteString("{\n")
+		e.emitIndent(indent + 1)
+		fmt.Fprintf(e.b, "%s *kora_dp = &%s;\n", dCType, placeExpr)
+		e.emitDequeGrow(elemCType, indent+1)
+		if s.Value.Op == ir.OpDequePushBack {
+			e.emitIndent(indent + 1)
+			e.b.WriteString("size_t kora_di = (kora_dp->head + kora_dp->len) % kora_dp->cap;\n")
+			e.emitIndent(indent + 1)
+			fmt.Fprintf(e.b, "kora_dp->data[kora_di] = %s;\n", e.tempExpr(s.Value.Left))
+		} else {
+			e.emitIndent(indent + 1)
+			e.b.WriteString("kora_dp->head = (kora_dp->head + kora_dp->cap - 1) % kora_dp->cap;\n")
+			e.emitIndent(indent + 1)
+			fmt.Fprintf(e.b, "kora_dp->data[kora_dp->head] = %s;\n", e.tempExpr(s.Value.Left))
+		}
+		e.emitIndent(indent + 1)
+		e.b.WriteString("kora_dp->len += 1;\n")
+		e.emitIndent(indent)
+		e.b.WriteString("}\n")
+
+	case ir.OpDequeClear:
+		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
+		dCType := cType(placeType)
+		e.emitIndent(indent)
+		e.b.WriteString("{\n")
+		e.emitIndent(indent + 1)
+		fmt.Fprintf(e.b, "%s *kora_dp = &%s;\n", dCType, placeExpr)
+		if e.isOwning(placeType.Elem) {
+			e.emitIndent(indent + 1)
+			e.b.WriteString("for (size_t kora_ci = 0; kora_ci < kora_dp->len; kora_ci++) {\n")
+			e.emitIndent(indent + 2)
+			e.b.WriteString("size_t kora_idx = (kora_dp->head + kora_ci) % kora_dp->cap;\n")
+			e.emitIndent(indent + 2)
+			fmt.Fprintf(e.b, "%s(&kora_dp->data[kora_idx]);\n", dropFuncName(placeType.Elem))
+			e.emitIndent(indent + 1)
+			e.b.WriteString("}\n")
+		}
+		e.emitIndent(indent + 1)
+		e.b.WriteString("kora_dp->head = 0;\n")
+		e.emitIndent(indent + 1)
+		e.b.WriteString("kora_dp->len = 0;\n")
+		e.emitIndent(indent)
+		e.b.WriteString("}\n")
+
+	case ir.OpDequePopBack, ir.OpDequePopFront:
+		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
+		dCType := cType(placeType)
+		e.emitIndent(indent)
+		e.b.WriteString("{\n")
+		e.emitIndent(indent + 1)
+		fmt.Fprintf(e.b, "%s *kora_dp = &%s;\n", dCType, placeExpr)
+		e.emitIndent(indent + 1)
+		e.b.WriteString("if (kora_dp->len > 0) {\n")
+		if s.Value.Op == ir.OpDequePopBack {
+			e.emitIndent(indent + 2)
+			e.b.WriteString("kora_dp->len -= 1;\n")
+			e.emitIndent(indent + 2)
+			e.b.WriteString("size_t kora_idx = (kora_dp->head + kora_dp->len) % kora_dp->cap;\n")
+		} else {
+			e.emitIndent(indent + 2)
+			e.b.WriteString("size_t kora_idx = kora_dp->head;\n")
+			e.emitIndent(indent + 2)
+			e.b.WriteString("kora_dp->head = (kora_dp->head + 1) % kora_dp->cap;\n")
+			e.emitIndent(indent + 2)
+			e.b.WriteString("kora_dp->len -= 1;\n")
+		}
+		if e.isOwning(placeType.Elem) {
+			e.emitIndent(indent + 2)
+			fmt.Fprintf(e.b, "%s(&kora_dp->data[kora_idx]);\n", dropFuncName(placeType.Elem))
+		} else {
+			e.emitIndent(indent + 2)
+			e.b.WriteString("(void)kora_idx;\n")
+		}
+		e.emitIndent(indent + 1)
+		e.b.WriteString("}\n")
+		e.emitIndent(indent)
+		e.b.WriteString("}\n")
+
+	case ir.OpMapSet:
+		e.emitMapSet(s.Value, indent)
+
+	case ir.OpMapClear:
+		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
+		mCType := cType(placeType)
+		e.emitIndent(indent)
+		e.b.WriteString("{\n")
+		e.emitIndent(indent + 1)
+		fmt.Fprintf(e.b, "%s *kora_mp = &%s;\n", mCType, placeExpr)
+		e.emitIndent(indent + 1)
+		e.b.WriteString("if (kora_mp->states != NULL) {\n")
+		if placeType.KeyType.Kind == types.Str {
+			e.emitIndent(indent + 2)
+			e.b.WriteString("if (kora_mp->arena == NULL) {\n")
+			e.emitIndent(indent + 3)
+			e.b.WriteString("for (size_t kora_ci = 0; kora_ci < kora_mp->cap; kora_ci++) {\n")
+			e.emitIndent(indent + 4)
+			e.b.WriteString("if (kora_mp->states[kora_ci] == 1 && kora_mp->keys[kora_ci].data != NULL) {\n")
+			e.emitIndent(indent + 5)
+			e.b.WriteString("kora_free((void *)kora_mp->keys[kora_ci].data);\n")
+			e.emitIndent(indent + 4)
+			e.b.WriteString("}\n")
+			e.emitIndent(indent + 3)
+			e.b.WriteString("}\n")
+			e.emitIndent(indent + 2)
+			e.b.WriteString("}\n")
+		}
+		e.emitIndent(indent + 2)
+		e.b.WriteString("for (size_t kora_ci = 0; kora_ci < kora_mp->cap; kora_ci++) { kora_mp->states[kora_ci] = 0; }\n")
+		e.emitIndent(indent + 1)
+		e.b.WriteString("}\n")
+		e.emitIndent(indent + 1)
+		e.b.WriteString("kora_mp->len = 0;\n")
+		e.emitIndent(indent + 1)
+		e.b.WriteString("kora_mp->tombstones = 0;\n")
+		e.emitIndent(indent)
+		e.b.WriteString("}\n")
+
+	case ir.OpMapRemove:
+		e.emitMapRemove(s.Value, 0, false, indent)
+
 	case ir.OpListClear:
 		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
 		listCType := cType(placeType)
@@ -1141,6 +1328,49 @@ func (e *emitter) emitAssign(s *ir.AssignStmt, indent int) {
 			e.emitIndent(indent)
 			fmt.Fprintf(e.b, "kora_alive_%d = true;\n", s.Target)
 		}
+
+	case ir.OpDequePopBack, ir.OpDequePopFront:
+		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
+		dCType := cType(placeType)
+		resCType := cType(s.Value.Type)
+		e.emitIndent(indent)
+		e.b.WriteString("{\n")
+		e.emitIndent(indent + 1)
+		fmt.Fprintf(e.b, "%s *kora_dp = &%s;\n", dCType, placeExpr)
+		e.emitIndent(indent + 1)
+		e.b.WriteString("if (kora_dp->len == 0) {\n")
+		e.emitIndent(indent + 2)
+		fmt.Fprintf(e.b, "kora_v%d = (%s){ .tag = 1, .data = { .err = (kora_str){ \"deque is empty\", (size_t)14 } } };\n", s.Target, resCType)
+		e.emitIndent(indent + 1)
+		e.b.WriteString("} else {\n")
+		if s.Value.Op == ir.OpDequePopBack {
+			e.emitIndent(indent + 2)
+			e.b.WriteString("kora_dp->len -= 1;\n")
+			e.emitIndent(indent + 2)
+			e.b.WriteString("size_t kora_idx = (kora_dp->head + kora_dp->len) % kora_dp->cap;\n")
+		} else {
+			e.emitIndent(indent + 2)
+			e.b.WriteString("size_t kora_idx = kora_dp->head;\n")
+			e.emitIndent(indent + 2)
+			e.b.WriteString("kora_dp->head = (kora_dp->head + 1) % kora_dp->cap;\n")
+			e.emitIndent(indent + 2)
+			e.b.WriteString("kora_dp->len -= 1;\n")
+		}
+		e.emitIndent(indent + 2)
+		fmt.Fprintf(e.b, "kora_v%d = (%s){ .tag = 0, .data = { .ok = kora_dp->data[kora_idx] } };\n", s.Target, resCType)
+		e.emitIndent(indent + 1)
+		e.b.WriteString("}\n")
+		e.emitIndent(indent)
+		e.b.WriteString("}\n")
+
+	case ir.OpMapGet:
+		e.emitMapGet(s.Value, s.Target, indent)
+
+	case ir.OpMapHas:
+		e.emitMapHas(s.Value, s.Target, indent)
+
+	case ir.OpMapRemove:
+		e.emitMapRemove(s.Value, s.Target, true, indent)
 
 	case ir.OpListPop:
 		placeExpr, placeType := e.formatPlace(s.Value.SrcPlace)
@@ -1592,11 +1822,27 @@ func (e *emitter) emitValue(v ir.Value) {
 		switch lt.Kind {
 		case types.Array:
 			fmt.Fprintf(e.b, "((int64_t)%d)", lt.Len)
-		case types.Slice, types.List, types.String:
+		case types.Slice, types.List, types.Deque, types.Map, types.String:
 			fmt.Fprintf(e.b, "((int64_t)(%s.len))", target)
 		default:
 			panic(fmt.Sprintf("c11: OpLen on non-array/slice/list/string type %s", lt))
 		}
+
+	case ir.OpDequeNew:
+		arenaPtr := "NULL"
+		if v.HasPlace {
+			poolExpr, _ := e.formatPlace(v.SrcPlace)
+			arenaPtr = "&" + poolExpr
+		}
+		fmt.Fprintf(e.b, "(%s){ NULL, 0, 0, 0, %s }", cType(v.Type), arenaPtr)
+
+	case ir.OpMapNew:
+		arenaPtr := "NULL"
+		if v.HasPlace {
+			poolExpr, _ := e.formatPlace(v.SrcPlace)
+			arenaPtr = "&" + poolExpr
+		}
+		fmt.Fprintf(e.b, "(%s){ NULL, NULL, NULL, 0, 0, 0, %s }", cType(v.Type), arenaPtr)
 
 	case ir.OpListNew:
 		arenaPtr := "NULL"
@@ -1842,7 +2088,7 @@ func cType(t *types.Type) string {
 		return "kora_string"
 	case types.Arena:
 		return "kora_arena"
-	case types.Struct, types.Enum, types.Array, types.Slice, types.List:
+	case types.Struct, types.Enum, types.Array, types.Slice, types.List, types.Deque, types.Map:
 		return "kora_" + t.Key()
 	case types.Result:
 		okKey := t.Ok.Key()
@@ -1871,6 +2117,10 @@ func cZero(t *types.Type) string {
 		return `{ "", 0 }`
 	case types.String, types.List:
 		return "{ NULL, 0, 0, NULL }"
+	case types.Deque:
+		return "{ NULL, 0, 0, 0, NULL }"
+	case types.Map:
+		return "{ NULL, NULL, NULL, 0, 0, 0, NULL }"
 	case types.Arena:
 		return "{ NULL, 0, 0 }"
 	case types.Struct, types.Array, types.Slice, types.Enum, types.Result:
@@ -2011,4 +2261,273 @@ func escapeLineFile(s string) string {
 		}
 	}
 	return b.String()
+}
+
+func (e *emitter) emitDequeGrow(elemCType string, indent int) {
+	e.emitIndent(indent)
+	e.b.WriteString("if (kora_dp->len == kora_dp->cap) {\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("size_t kora_new_cap = kora_dp->cap == 0 ? 8 : kora_dp->cap * 2;\n")
+	e.emitIndent(indent + 1)
+	fmt.Fprintf(e.b, "%s *kora_new_data = (%s *)(kora_dp->arena != NULL ? kora_arena_alloc_bytes(kora_dp->arena, kora_new_cap * sizeof(%s)) : kora_alloc(kora_new_cap * sizeof(%s)));\n", elemCType, elemCType, elemCType, elemCType)
+	e.emitIndent(indent + 1)
+	e.b.WriteString("for (size_t kora_gi = 0; kora_gi < kora_dp->len; kora_gi++) {\n")
+	e.emitIndent(indent + 2)
+	e.b.WriteString("kora_new_data[kora_gi] = kora_dp->data[(kora_dp->head + kora_gi) % kora_dp->cap];\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("}\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("if (kora_dp->data != NULL && kora_dp->arena == NULL) { kora_free(kora_dp->data); }\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("kora_dp->data = kora_new_data;\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("kora_dp->head = 0;\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("kora_dp->cap = kora_new_cap;\n")
+	e.emitIndent(indent)
+	e.b.WriteString("}\n")
+}
+
+func (e *emitter) emitMapHashStmt(keyType *types.Type, keyExpr, hashVar string, indent int) {
+	e.emitIndent(indent)
+	if keyType.Kind == types.Str {
+		fmt.Fprintf(e.b, "uint64_t %s = (uint64_t)14695981039346656037ULL;\n", hashVar)
+		e.emitIndent(indent)
+		fmt.Fprintf(e.b, "for (size_t kora_hi = 0; kora_hi < (%s).len; kora_hi++) { %s ^= (uint64_t)(unsigned char)(%s).data[kora_hi]; %s *= (uint64_t)1099511628211ULL; }\n", keyExpr, hashVar, keyExpr, hashVar)
+		return
+	}
+	fmt.Fprintf(e.b, "uint64_t %s = (uint64_t)(%s);\n", hashVar, keyExpr)
+	e.emitIndent(indent)
+	fmt.Fprintf(e.b, "%s ^= %s >> 30; %s *= (uint64_t)0xbf58476d1ce4e5b9ULL; %s ^= %s >> 27; %s *= (uint64_t)0x94d049bb133111ebULL; %s ^= %s >> 31;\n", hashVar, hashVar, hashVar, hashVar, hashVar, hashVar, hashVar, hashVar)
+}
+
+func mapKeyEqExpr(keyType *types.Type, a, b string) string {
+	if keyType.Kind == types.Str {
+		return fmt.Sprintf("kora_str_eq(%s, %s)", a, b)
+	}
+	return fmt.Sprintf("%s == %s", a, b)
+}
+
+func (e *emitter) emitMapGrow(mapType *types.Type, indent int) {
+	kCType := cType(mapType.KeyType)
+	vCType := cType(mapType.ValType)
+	e.emitIndent(indent)
+	e.b.WriteString("if ((kora_mp->len + kora_mp->tombstones + 1) * 4 >= kora_mp->cap * 3) {\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("size_t kora_new_cap = kora_mp->cap == 0 ? 16 : kora_mp->cap * 2;\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("uint8_t *kora_ns = (uint8_t *)(kora_mp->arena != NULL ? kora_arena_alloc_bytes(kora_mp->arena, kora_new_cap) : kora_alloc(kora_new_cap));\n")
+	e.emitIndent(indent + 1)
+	fmt.Fprintf(e.b, "%s *kora_nk = (%s *)(kora_mp->arena != NULL ? kora_arena_alloc_bytes(kora_mp->arena, kora_new_cap * sizeof(%s)) : kora_alloc(kora_new_cap * sizeof(%s)));\n", kCType, kCType, kCType, kCType)
+	e.emitIndent(indent + 1)
+	fmt.Fprintf(e.b, "%s *kora_nv = (%s *)(kora_mp->arena != NULL ? kora_arena_alloc_bytes(kora_mp->arena, kora_new_cap * sizeof(%s)) : kora_alloc(kora_new_cap * sizeof(%s)));\n", vCType, vCType, vCType, vCType)
+	e.emitIndent(indent + 1)
+	e.b.WriteString("for (size_t kora_ri = 0; kora_ri < kora_new_cap; kora_ri++) { kora_ns[kora_ri] = 0; }\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("if (kora_mp->states != NULL) {\n")
+	e.emitIndent(indent + 2)
+	e.b.WriteString("for (size_t kora_ri = 0; kora_ri < kora_mp->cap; kora_ri++) {\n")
+	e.emitIndent(indent + 3)
+	e.b.WriteString("if (kora_mp->states[kora_ri] == 1) {\n")
+	e.emitMapHashStmt(mapType.KeyType, "kora_mp->keys[kora_ri]", "kora_rh", indent+4)
+	e.emitIndent(indent + 4)
+	e.b.WriteString("size_t kora_rp = (size_t)(kora_rh % (uint64_t)kora_new_cap);\n")
+	e.emitIndent(indent + 4)
+	e.b.WriteString("while (kora_ns[kora_rp] == 1) { kora_rp = (kora_rp + 1) % kora_new_cap; }\n")
+	e.emitIndent(indent + 4)
+	e.b.WriteString("kora_ns[kora_rp] = 1; kora_nk[kora_rp] = kora_mp->keys[kora_ri]; kora_nv[kora_rp] = kora_mp->vals[kora_ri];\n")
+	e.emitIndent(indent + 3)
+	e.b.WriteString("}\n")
+	e.emitIndent(indent + 2)
+	e.b.WriteString("}\n")
+	e.emitIndent(indent + 2)
+	e.b.WriteString("if (kora_mp->arena == NULL) { kora_free(kora_mp->states); kora_free(kora_mp->keys); kora_free(kora_mp->vals); }\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("}\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("kora_mp->states = kora_ns; kora_mp->keys = kora_nk; kora_mp->vals = kora_nv; kora_mp->cap = kora_new_cap; kora_mp->tombstones = 0;\n")
+	e.emitIndent(indent)
+	e.b.WriteString("}\n")
+}
+
+func (e *emitter) emitMapSet(v ir.Value, indent int) {
+	placeExpr, placeType := e.formatPlace(v.SrcPlace)
+	mCType := cType(placeType)
+	kCType := cType(placeType.KeyType)
+	vCType := cType(placeType.ValType)
+	e.emitIndent(indent)
+	e.b.WriteString("{\n")
+	e.emitIndent(indent + 1)
+	fmt.Fprintf(e.b, "%s *kora_mp = &%s;\n", mCType, placeExpr)
+	e.emitIndent(indent + 1)
+	fmt.Fprintf(e.b, "%s kora_mk = %s;\n", kCType, e.tempExpr(v.Left))
+	e.emitIndent(indent + 1)
+	fmt.Fprintf(e.b, "%s kora_mv = %s;\n", vCType, e.tempExpr(v.Right))
+	e.emitMapGrow(placeType, indent+1)
+	e.emitMapHashStmt(placeType.KeyType, "kora_mk", "kora_mh", indent+1)
+	e.emitIndent(indent + 1)
+	e.b.WriteString("size_t kora_pos = (size_t)(kora_mh % (uint64_t)kora_mp->cap);\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("size_t kora_first_tomb = kora_mp->cap;\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("bool kora_found = false;\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("for (size_t kora_step = 0; kora_step < kora_mp->cap; kora_step++) {\n")
+	e.emitIndent(indent + 2)
+	e.b.WriteString("if (kora_mp->states[kora_pos] == 0) { break; }\n")
+	e.emitIndent(indent + 2)
+	e.b.WriteString("if (kora_mp->states[kora_pos] == 2) { if (kora_first_tomb == kora_mp->cap) { kora_first_tomb = kora_pos; } }\n")
+	e.emitIndent(indent + 2)
+	fmt.Fprintf(e.b, "else if (%s) { kora_mp->vals[kora_pos] = kora_mv; kora_found = true; break; }\n", mapKeyEqExpr(placeType.KeyType, "kora_mp->keys[kora_pos]", "kora_mk"))
+	e.emitIndent(indent + 2)
+	e.b.WriteString("kora_pos = (kora_pos + 1) % kora_mp->cap;\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("}\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("if (!kora_found) {\n")
+	e.emitIndent(indent + 2)
+	e.b.WriteString("if (kora_first_tomb < kora_mp->cap) { kora_pos = kora_first_tomb; kora_mp->tombstones -= 1; }\n")
+	if placeType.KeyType.Kind == types.Str {
+		e.emitIndent(indent + 2)
+		e.b.WriteString("char *kora_kcopy = (char *)(kora_mp->arena != NULL ? kora_arena_alloc_bytes(kora_mp->arena, kora_mk.len + 1) : kora_alloc(kora_mk.len + 1));\n")
+		e.emitIndent(indent + 2)
+		e.b.WriteString("if (kora_mk.len > 0) { kora_memcpy(kora_kcopy, kora_mk.data, kora_mk.len); }\n")
+		e.emitIndent(indent + 2)
+		e.b.WriteString("kora_kcopy[kora_mk.len] = '\\0';\n")
+		e.emitIndent(indent + 2)
+		e.b.WriteString("kora_mp->keys[kora_pos] = (kora_str){ kora_kcopy, kora_mk.len };\n")
+	} else {
+		e.emitIndent(indent + 2)
+		e.b.WriteString("kora_mp->keys[kora_pos] = kora_mk;\n")
+	}
+	e.emitIndent(indent + 2)
+	e.b.WriteString("kora_mp->vals[kora_pos] = kora_mv;\n")
+	e.emitIndent(indent + 2)
+	e.b.WriteString("kora_mp->states[kora_pos] = 1;\n")
+	e.emitIndent(indent + 2)
+	e.b.WriteString("kora_mp->len += 1;\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("}\n")
+	e.emitIndent(indent)
+	e.b.WriteString("}\n")
+}
+
+func (e *emitter) emitMapGet(v ir.Value, target ir.TempID, indent int) {
+	placeExpr, placeType := e.formatPlace(v.SrcPlace)
+	mCType := cType(placeType)
+	kCType := cType(placeType.KeyType)
+	resCType := cType(v.Type)
+	e.emitIndent(indent)
+	e.b.WriteString("{\n")
+	e.emitIndent(indent + 1)
+	fmt.Fprintf(e.b, "%s *kora_mp = &%s;\n", mCType, placeExpr)
+	e.emitIndent(indent + 1)
+	fmt.Fprintf(e.b, "%s kora_mk = %s;\n", kCType, e.tempExpr(v.Left))
+	e.emitIndent(indent + 1)
+	fmt.Fprintf(e.b, "kora_v%d = (%s){ .tag = 1, .data = { .err = (kora_str){ \"key not found\", (size_t)13 } } };\n", target, resCType)
+	e.emitIndent(indent + 1)
+	e.b.WriteString("if (kora_mp->cap > 0) {\n")
+	e.emitMapHashStmt(placeType.KeyType, "kora_mk", "kora_mh", indent+2)
+	e.emitIndent(indent + 2)
+	e.b.WriteString("size_t kora_pos = (size_t)(kora_mh % (uint64_t)kora_mp->cap);\n")
+	e.emitIndent(indent + 2)
+	e.b.WriteString("for (size_t kora_step = 0; kora_step < kora_mp->cap; kora_step++) {\n")
+	e.emitIndent(indent + 3)
+	e.b.WriteString("if (kora_mp->states[kora_pos] == 0) { break; }\n")
+	e.emitIndent(indent + 3)
+	fmt.Fprintf(e.b, "if (kora_mp->states[kora_pos] == 1 && %s) { kora_v%d = (%s){ .tag = 0, .data = { .ok = kora_mp->vals[kora_pos] } }; break; }\n", mapKeyEqExpr(placeType.KeyType, "kora_mp->keys[kora_pos]", "kora_mk"), target, resCType)
+	e.emitIndent(indent + 3)
+	e.b.WriteString("kora_pos = (kora_pos + 1) % kora_mp->cap;\n")
+	e.emitIndent(indent + 2)
+	e.b.WriteString("}\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("}\n")
+	e.emitIndent(indent)
+	e.b.WriteString("}\n")
+}
+
+func (e *emitter) emitMapHas(v ir.Value, target ir.TempID, indent int) {
+	placeExpr, placeType := e.formatPlace(v.SrcPlace)
+	mCType := cType(placeType)
+	kCType := cType(placeType.KeyType)
+	e.emitIndent(indent)
+	e.b.WriteString("{\n")
+	e.emitIndent(indent + 1)
+	fmt.Fprintf(e.b, "%s *kora_mp = &%s;\n", mCType, placeExpr)
+	e.emitIndent(indent + 1)
+	fmt.Fprintf(e.b, "%s kora_mk = %s;\n", kCType, e.tempExpr(v.Left))
+	e.emitIndent(indent + 1)
+	fmt.Fprintf(e.b, "kora_v%d = false;\n", target)
+	e.emitIndent(indent + 1)
+	e.b.WriteString("if (kora_mp->cap > 0) {\n")
+	e.emitMapHashStmt(placeType.KeyType, "kora_mk", "kora_mh", indent+2)
+	e.emitIndent(indent + 2)
+	e.b.WriteString("size_t kora_pos = (size_t)(kora_mh % (uint64_t)kora_mp->cap);\n")
+	e.emitIndent(indent + 2)
+	e.b.WriteString("for (size_t kora_step = 0; kora_step < kora_mp->cap; kora_step++) {\n")
+	e.emitIndent(indent + 3)
+	e.b.WriteString("if (kora_mp->states[kora_pos] == 0) { break; }\n")
+	e.emitIndent(indent + 3)
+	fmt.Fprintf(e.b, "if (kora_mp->states[kora_pos] == 1 && %s) { kora_v%d = true; break; }\n", mapKeyEqExpr(placeType.KeyType, "kora_mp->keys[kora_pos]", "kora_mk"), target)
+	e.emitIndent(indent + 3)
+	e.b.WriteString("kora_pos = (kora_pos + 1) % kora_mp->cap;\n")
+	e.emitIndent(indent + 2)
+	e.b.WriteString("}\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("}\n")
+	e.emitIndent(indent)
+	e.b.WriteString("}\n")
+}
+
+func (e *emitter) emitMapRemove(v ir.Value, target ir.TempID, assign bool, indent int) {
+	placeExpr, placeType := e.formatPlace(v.SrcPlace)
+	mCType := cType(placeType)
+	kCType := cType(placeType.KeyType)
+	e.emitIndent(indent)
+	e.b.WriteString("{\n")
+	e.emitIndent(indent + 1)
+	fmt.Fprintf(e.b, "%s *kora_mp = &%s;\n", mCType, placeExpr)
+	e.emitIndent(indent + 1)
+	fmt.Fprintf(e.b, "%s kora_mk = %s;\n", kCType, e.tempExpr(v.Left))
+	if assign {
+		e.emitIndent(indent + 1)
+		fmt.Fprintf(e.b, "kora_v%d = false;\n", target)
+	}
+	e.emitIndent(indent + 1)
+	e.b.WriteString("if (kora_mp->cap > 0) {\n")
+	e.emitMapHashStmt(placeType.KeyType, "kora_mk", "kora_mh", indent+2)
+	e.emitIndent(indent + 2)
+	e.b.WriteString("size_t kora_pos = (size_t)(kora_mh % (uint64_t)kora_mp->cap);\n")
+	e.emitIndent(indent + 2)
+	e.b.WriteString("for (size_t kora_step = 0; kora_step < kora_mp->cap; kora_step++) {\n")
+	e.emitIndent(indent + 3)
+	e.b.WriteString("if (kora_mp->states[kora_pos] == 0) { break; }\n")
+	e.emitIndent(indent + 3)
+	fmt.Fprintf(e.b, "if (kora_mp->states[kora_pos] == 1 && %s) {\n", mapKeyEqExpr(placeType.KeyType, "kora_mp->keys[kora_pos]", "kora_mk"))
+	if placeType.KeyType.Kind == types.Str {
+		e.emitIndent(indent + 4)
+		e.b.WriteString("if (kora_mp->arena == NULL && kora_mp->keys[kora_pos].data != NULL) { kora_free((void *)kora_mp->keys[kora_pos].data); }\n")
+	}
+	e.emitIndent(indent + 4)
+	e.b.WriteString("kora_mp->states[kora_pos] = 2;\n")
+	e.emitIndent(indent + 4)
+	e.b.WriteString("kora_mp->len -= 1;\n")
+	e.emitIndent(indent + 4)
+	e.b.WriteString("kora_mp->tombstones += 1;\n")
+	if assign {
+		e.emitIndent(indent + 4)
+		fmt.Fprintf(e.b, "kora_v%d = true;\n", target)
+	}
+	e.emitIndent(indent + 4)
+	e.b.WriteString("break;\n")
+	e.emitIndent(indent + 3)
+	e.b.WriteString("}\n")
+	e.emitIndent(indent + 3)
+	e.b.WriteString("kora_pos = (kora_pos + 1) % kora_mp->cap;\n")
+	e.emitIndent(indent + 2)
+	e.b.WriteString("}\n")
+	e.emitIndent(indent + 1)
+	e.b.WriteString("}\n")
+	e.emitIndent(indent)
+	e.b.WriteString("}\n")
 }

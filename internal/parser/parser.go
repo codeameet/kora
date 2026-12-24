@@ -738,6 +738,41 @@ func (p *parser) parseTypeExpr() ast.TypeExpr {
 				Span: mergeSpan(tok.Span, endSpan),
 			}
 		}
+		if tok.Lexeme == "Deque" && p.cur().Kind == lexer.Lt {
+			p.advance() // consume '<'
+			elemType := p.parseTypeExpr()
+			endTok, ok := p.expect(lexer.Gt, "E1102", "expected '>' to close Deque<T> type", "add a closing '>'")
+			endSpan := tok.Span
+			if ok {
+				endSpan = endTok.Span
+			} else if elemType != nil {
+				endSpan = elemType.NodeSpan()
+			}
+			return &ast.DequeType{
+				Elem: elemType,
+				Span: mergeSpan(tok.Span, endSpan),
+			}
+		}
+		if tok.Lexeme == "Map" && p.cur().Kind == lexer.Lt {
+			p.advance() // consume '<'
+			keyType := p.parseTypeExpr()
+			p.expect(lexer.Comma, "E1102", "expected ',' between Map<K, V> type arguments", "write 'Map<K, V>'")
+			valType := p.parseTypeExpr()
+			endTok, ok := p.expect(lexer.Gt, "E1102", "expected '>' to close Map<K, V> type", "add a closing '>'")
+			endSpan := tok.Span
+			if ok {
+				endSpan = endTok.Span
+			} else if valType != nil {
+				endSpan = valType.NodeSpan()
+			} else if keyType != nil {
+				endSpan = keyType.NodeSpan()
+			}
+			return &ast.MapType{
+				Key:  keyType,
+				Val:  valType,
+				Span: mergeSpan(tok.Span, endSpan),
+			}
+		}
 		if tok.Lexeme == "Result" && p.cur().Kind == lexer.Lt {
 			p.advance() // consume '<'
 			okType := p.parseTypeExpr()
@@ -1354,6 +1389,12 @@ func (p *parser) parsePrimary(stopAtRange bool, allowStructLit bool) ast.Expr {
 		if tok.Lexeme == "List" && p.cur().Kind == lexer.Lt {
 			return p.parseListNewExpr(tok)
 		}
+		if tok.Lexeme == "Deque" && p.cur().Kind == lexer.Lt {
+			return p.parseDequeNewExpr(tok)
+		}
+		if tok.Lexeme == "Map" && p.cur().Kind == lexer.Lt {
+			return p.parseMapNewExpr(tok)
+		}
 		if allowStructLit && p.cur().Kind == lexer.Dot && p.peek(1).Kind == lexer.Ident && p.peek(2).Kind == lexer.LBrace {
 			p.advance() // consume '.'
 			typeTok := p.advance()
@@ -1489,6 +1530,50 @@ func (p *parser) parseListNewExpr(listTok lexer.Token) ast.Expr {
 		Elem: elem,
 		Span: mergeSpan(listTok.Span, endSpan),
 	}
+}
+
+func (p *parser) parseDequeNewExpr(tok lexer.Token) ast.Expr {
+	p.advance() // consume '<'
+	elem := p.parseTypeExpr()
+	gtTok, gtOK := p.expect(lexer.Gt, "E1102", "expected '>' to close Deque<T> constructor type", "write 'Deque<T>()'")
+	endSpan := tok.Span
+	if gtOK {
+		endSpan = gtTok.Span
+	} else if elem != nil {
+		endSpan = elem.NodeSpan()
+	}
+	if p.cur().Kind != lexer.LParen {
+		p.error(p.cur().Span, "E1102", fmt.Sprintf("expected '()' after Deque<T> constructor, got %s", p.cur().Kind.String()), "write 'Deque<T>()' to construct an empty deque")
+		return &ast.DequeNewExpr{Elem: elem, Span: mergeSpan(tok.Span, endSpan)}
+	}
+	args, rpTok := p.parseArgList()
+	if len(args) > 0 {
+		p.error(mergeSpan(args[0].NodeSpan(), args[len(args)-1].NodeSpan()), "E1102", "Deque<T>() constructor takes no arguments", "call 'Deque<T>()' with empty parentheses")
+	}
+	return &ast.DequeNewExpr{Elem: elem, Span: mergeSpan(tok.Span, rpTok.Span)}
+}
+
+func (p *parser) parseMapNewExpr(tok lexer.Token) ast.Expr {
+	p.advance() // consume '<'
+	key := p.parseTypeExpr()
+	p.expect(lexer.Comma, "E1102", "expected ',' between Map<K, V> type arguments", "write 'Map<K, V>()'")
+	val := p.parseTypeExpr()
+	gtTok, gtOK := p.expect(lexer.Gt, "E1102", "expected '>' to close Map<K, V> constructor type", "write 'Map<K, V>()'")
+	endSpan := tok.Span
+	if gtOK {
+		endSpan = gtTok.Span
+	} else if val != nil {
+		endSpan = val.NodeSpan()
+	}
+	if p.cur().Kind != lexer.LParen {
+		p.error(p.cur().Span, "E1102", fmt.Sprintf("expected '()' after Map<K, V> constructor, got %s", p.cur().Kind.String()), "write 'Map<K, V>()' to construct an empty map")
+		return &ast.MapNewExpr{Key: key, Val: val, Span: mergeSpan(tok.Span, endSpan)}
+	}
+	args, rpTok := p.parseArgList()
+	if len(args) > 0 {
+		p.error(mergeSpan(args[0].NodeSpan(), args[len(args)-1].NodeSpan()), "E1102", "Map<K, V>() constructor takes no arguments", "call 'Map<K, V>()' with empty parentheses")
+	}
+	return &ast.MapNewExpr{Key: key, Val: val, Span: mergeSpan(tok.Span, rpTok.Span)}
 }
 
 func (p *parser) parseArgList() ([]ast.Expr, lexer.Token) {

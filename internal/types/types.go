@@ -31,6 +31,8 @@ const (
 	Array
 	Slice
 	List
+	Deque
+	Map
 	String
 	Arena
 	Result
@@ -57,6 +59,8 @@ var kindNames = [...]string{
 	Array:   "array",
 	Slice:   "slice",
 	List:    "List",
+	Deque:   "Deque",
+	Map:     "Map",
 	String:  "String",
 	Arena:   "Arena",
 	Result:  "result",
@@ -112,10 +116,12 @@ func Lookup(name string) (Kind, bool) {
 type Type struct {
 	Kind Kind
 	Name string // for Struct / Enum
-	Elem *Type  // for Array / Slice / List
+	Elem *Type  // for Array / Slice / List / Deque
 	Len  int    // for Array (>= 1)
 	Ok   *Type  // for Result
 	Err  *Type  // for Result
+	KeyType *Type // for Map
+	ValType *Type // for Map
 }
 
 // Singleton pointers for primitive and special types.
@@ -207,6 +213,16 @@ func NewList(elem *Type) *Type {
 	return &Type{Kind: List, Elem: elem}
 }
 
+// NewDeque constructs a dynamic owning ring-buffer deque type Deque<elem>.
+func NewDeque(elem *Type) *Type {
+	return &Type{Kind: Deque, Elem: elem}
+}
+
+// NewMap constructs a dynamic owning hash map type Map<key, val>.
+func NewMap(key, val *Type) *Type {
+	return &Type{Kind: Map, KeyType: key, ValType: val}
+}
+
 // NewResult constructs a Result<ok, err> type.
 func NewResult(ok, err *Type) *Type {
 	return &Type{Kind: Result, Ok: ok, Err: err}
@@ -237,8 +253,10 @@ func (t *Type) Equal(other *Type) bool {
 		return t.Name == other.Name
 	case Array:
 		return t.Len == other.Len && t.Elem.Equal(other.Elem)
-	case Slice, List:
+	case Slice, List, Deque:
 		return t.Elem.Equal(other.Elem)
+	case Map:
+		return t.KeyType.Equal(other.KeyType) && t.ValType.Equal(other.ValType)
 	case Result:
 		return t.Ok.Equal(other.Ok) && t.Err.Equal(other.Err)
 	default:
@@ -260,6 +278,10 @@ func (t *Type) String() string {
 		return fmt.Sprintf("[]%s", t.Elem.String())
 	case List:
 		return fmt.Sprintf("List<%s>", t.Elem.String())
+	case Deque:
+		return fmt.Sprintf("Deque<%s>", t.Elem.String())
+	case Map:
+		return fmt.Sprintf("Map<%s, %s>", t.KeyType.String(), t.ValType.String())
 	case Result:
 		return fmt.Sprintf("Result<%s, %s>", t.Ok.String(), t.Err.String())
 	default:
@@ -340,8 +362,10 @@ func (t *Type) ContainsSlice() bool {
 	switch t.Kind {
 	case Slice:
 		return true
-	case Array, List:
+	case Array, List, Deque:
 		return t.Elem.ContainsSlice()
+	case Map:
+		return t.KeyType.ContainsSlice() || t.ValType.ContainsSlice()
 	case Result:
 		return t.Ok.ContainsSlice() || t.Err.ContainsSlice()
 	default:
@@ -378,6 +402,12 @@ func (t *Type) Key() string {
 		return "slice_" + t.Elem.Key()
 	case List:
 		return "list_" + t.Elem.Key()
+	case Deque:
+		return "deque_" + t.Elem.Key()
+	case Map:
+		kk := t.KeyType.Key()
+		vk := t.ValType.Key()
+		return "map_" + strconv.Itoa(len(kk)) + "_" + kk + "_" + vk
 	case Result:
 		okKey := t.Ok.Key()
 		errKey := t.Err.Key()

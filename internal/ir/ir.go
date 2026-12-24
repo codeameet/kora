@@ -161,6 +161,18 @@ const (
 	OpMmioWrite
 	OpAssert
 	OpSort
+	OpDequeNew
+	OpDequePushBack
+	OpDequePushFront
+	OpDequePopBack
+	OpDequePopFront
+	OpDequeClear
+	OpMapNew
+	OpMapSet
+	OpMapGet
+	OpMapHas
+	OpMapRemove
+	OpMapClear
 )
 
 var opNames = [...]string{
@@ -233,6 +245,18 @@ var opNames = [...]string{
 	OpMmioWrite:      "mmio_write",
 	OpAssert:         "assert",
 	OpSort:           "sort",
+	OpDequeNew:       "deque_new",
+	OpDequePushBack:  "deque_push_back",
+	OpDequePushFront: "deque_push_front",
+	OpDequePopBack:   "deque_pop_back",
+	OpDequePopFront:  "deque_pop_front",
+	OpDequeClear:     "deque_clear",
+	OpMapNew:         "map_new",
+	OpMapSet:         "map_set",
+	OpMapGet:         "map_get",
+	OpMapHas:         "map_has",
+	OpMapRemove:      "map_remove",
+	OpMapClear:       "map_clear",
 }
 
 // String returns a human-readable name for the IR op.

@@ -1,0 +1,35 @@
+fn main() {
+    let mut m = Map<str, i64>()
+    map_set(m, "alpha", 10)
+    map_set(m, "beta", 20)
+    map_set(m, "alpha", 42)
+    println(m.len)
+    println(map_has(m, "alpha"))
+    println(map_has(m, "gamma"))
+
+    match map_get(m, "alpha") {
+        Ok(v) => println(v)
+        Err(e) => println(e)
+    }
+    match map_get(m, "gamma") {
+        Ok(v) => println(v)
+        Err(e) => println(e)
+    }
+
+    println(map_remove(m, "beta"))
+    println(map_remove(m, "beta"))
+    println(m.len)
+
+    // Integer key map forcing rehash.
+    let mut im = Map<i64, i64>()
+    for i in 0..40 {
+        map_set(im, i, i * 2)
+    }
+    println(im.len)
+    match map_get(im, 39) {
+        Ok(v) => println(v)
+        Err(e) => println(e)
+    }
+    clear_map(im)
+    println(im.len)
+}

@@ -1,0 +1,32 @@
+fn main() {
+    let mut d = Deque<i64>()
+    push_back(d, 10)
+    push_back(d, 20)
+    push_front(d, 5)
+    push_front(d, 1)
+    // Order: [1, 5, 10, 20]
+    println(d.len)
+
+    // Force wraparound growth past initial cap 8.
+    for i in 0..10 {
+        push_back(d, 100 + i)
+    }
+    println(d.len)
+
+    match pop_front(d) {
+        Ok(v) => println(v)
+        Err(e) => println(e)
+    }
+    match pop_back(d) {
+        Ok(v) => println(v)
+        Err(e) => println(e)
+    }
+
+    clear_deque(d)
+    println(d.len)
+
+    match pop_front(d) {
+        Ok(v) => println(v)
+        Err(e) => println(e)
+    }
+}

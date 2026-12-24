@@ -158,8 +158,10 @@ func (r *Registry) containsSlice(t *Type, visited map[string]bool) bool {
 	switch t.Kind {
 	case Slice:
 		return true
-	case Array, List:
+	case Array, List, Deque:
 		return r.containsSlice(t.Elem, visited)
+	case Map:
+		return r.containsSlice(t.KeyType, visited) || r.containsSlice(t.ValType, visited)
 	case Result:
 		return r.containsSlice(t.Ok, visited) || r.containsSlice(t.Err, visited)
 	case Struct:
@@ -210,7 +212,7 @@ func (r *Registry) isOwning(t *Type, visited map[string]bool) bool {
 		return false
 	}
 	switch t.Kind {
-	case List, String, Arena:
+	case List, Deque, Map, String, Arena:
 		return true
 	case Array:
 		return r.isOwning(t.Elem, visited)

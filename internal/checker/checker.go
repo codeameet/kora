@@ -228,7 +228,10 @@ func isReservedFuncName(name string) bool {
 		"mmio_read_u8", "mmio_write_u8",
 		"mmio_read_u16", "mmio_write_u16",
 		"mmio_read_u32", "mmio_write_u32",
-		"assert", "assert_eq", "sort":
+		"assert", "assert_eq", "sort",
+		"Deque", "Map",
+		"push_back", "push_front", "pop_back", "pop_front", "clear_deque",
+		"map_set", "map_get", "map_has", "map_remove", "clear_map":
 		return true
 	default:
 		return false
@@ -644,6 +647,43 @@ func (c *checker) resolveType(te ast.TypeExpr, fallback diag.Span) *types.Type {
 			return types.TypeUnknown
 		}
 		return types.NewResult(okT, errT)
+
+	case *ast.DequeType:
+		c.info.UsesAlloc = true
+		elem := c.resolveType(t.Elem, t.Span)
+		if elem.Kind == types.Void {
+			c.error(t.Span, "E2003", "Deque element type cannot be 'void'", "use a concrete value type as the Deque element")
+			return types.TypeUnknown
+		}
+		if elem.Kind != types.Unknown && c.info.Registry.TypeContainsSlice(elem) {
+			c.error(t.Span, "E2013", fmt.Sprintf("Deque cannot contain slice type '%s'", elem.String()), "use an owning type or fixed-size array '[T; N]' inside Deque<T>")
+			return types.TypeUnknown
+		}
+		if elem.Kind == types.Unknown {
+			return types.TypeUnknown
+		}
+		return types.NewDeque(elem)
+
+	case *ast.MapType:
+		c.info.UsesAlloc = true
+		key := c.resolveType(t.Key, t.Span)
+		val := c.resolveType(t.Val, t.Span)
+		bad := false
+		if key.Kind != types.Unknown && !key.IsInt() && key.Kind != types.Str {
+			c.error(t.Span, "E2004", fmt.Sprintf("Map key type must be an integer or 'str', got '%s'", key.String()), "use i8..i64, u8..u64, or str as the Map key type")
+			bad = true
+		}
+		if val.Kind == types.Void {
+			c.error(t.Span, "E2003", "Map value type cannot be 'void'", "use a Copy value type for Map<K, V>")
+			bad = true
+		} else if val.Kind != types.Unknown && c.info.Registry.IsOwning(val) {
+			c.error(t.Span, "E2004", fmt.Sprintf("Map value type must be Copy in v0.5b, got '%s'", val.String()), "use a non-owning Copy type as the Map value")
+			bad = true
+		}
+		if bad || key.Kind == types.Unknown || val.Kind == types.Unknown {
+			return types.TypeUnknown
+		}
+		return types.NewMap(key, val)
 
 	case *ast.ListType:
 		c.info.UsesAlloc = true
@@ -1702,7 +1742,7 @@ func (c *checker) checkAssignTarget(target ast.Expr, stmtSpan diag.Span) (*bindi
 		if !addr {
 			return nil, types.TypeUnknown, false
 		}
-		if objType.Kind == types.Array || objType.Kind == types.Slice || objType.Kind == types.List || objType.Kind == types.String {
+		if objType.Kind == types.Array || objType.Kind == types.Slice || objType.Kind == types.List || objType.Kind == types.Deque || objType.Kind == types.Map || objType.Kind == types.String {
 			if t.Field == "len" {
 				c.error(stmtSpan, "E2008", "cannot assign to '.len'; lengths are read-only", "use a slice expression or a separate variable instead")
 				return root, types.TypeI64, false
@@ -1814,7 +1854,7 @@ func (c *checker) checkPlaceBase(expr ast.Expr) (*binding, *types.Type, bool) {
 		if !addr {
 			return nil, types.TypeUnknown, false
 		}
-		if objType.Kind == types.Array || objType.Kind == types.Slice || objType.Kind == types.List || objType.Kind == types.String {
+		if objType.Kind == types.Array || objType.Kind == types.Slice || objType.Kind == types.List || objType.Kind == types.Deque || objType.Kind == types.Map || objType.Kind == types.String {
 			if e.Field == "len" {
 				c.error(e.Span, "E2008", "cannot assign through '.len'", "lengths are read-only")
 			} else {
@@ -2257,6 +2297,59 @@ func (c *checker) inferExpr(expr ast.Expr, expected *types.Type) *types.Type {
 			}
 		}
 		return types.NewSlice(objType.Elem)
+
+	case *ast.DequeNewExpr:
+		if c.inNoHeap() {
+			c.error(e.Span, "E2020", fmt.Sprintf("@no_heap function '%s' cannot construct 'Deque<T>()'", c.curFunc.Name), "remove the heap allocation or remove '@no_heap' from this function")
+		}
+		c.info.UsesAlloc = true
+		elem := c.resolveType(e.Elem, e.Span)
+		if elem.Kind == types.Void {
+			c.error(e.Span, "E2003", "Deque element type cannot be 'void'", "use a concrete value type as the Deque element")
+			return types.TypeUnknown
+		}
+		if elem.Kind != types.Unknown && c.info.Registry.TypeContainsSlice(elem) {
+			c.error(e.Span, "E2013", fmt.Sprintf("Deque cannot contain slice type '%s'", elem.String()), "use an owning type or fixed-size array '[T; N]' inside Deque<T>")
+			return types.TypeUnknown
+		}
+		if elem.Kind == types.Unknown {
+			return types.TypeUnknown
+		}
+		if len(c.arenaStack) > 0 {
+			top := c.arenaStack[len(c.arenaStack)-1]
+			c.info.ArenaOrigins[e] = top.stmt
+			c.setExprArenaDepth(e, top.depth)
+		}
+		return types.NewDeque(elem)
+
+	case *ast.MapNewExpr:
+		if c.inNoHeap() {
+			c.error(e.Span, "E2020", fmt.Sprintf("@no_heap function '%s' cannot construct 'Map<K, V>()'", c.curFunc.Name), "remove the heap allocation or remove '@no_heap' from this function")
+		}
+		c.info.UsesAlloc = true
+		key := c.resolveType(e.Key, e.Span)
+		val := c.resolveType(e.Val, e.Span)
+		bad := false
+		if key.Kind != types.Unknown && !key.IsInt() && key.Kind != types.Str {
+			c.error(e.Span, "E2004", fmt.Sprintf("Map key type must be an integer or 'str', got '%s'", key.String()), "use i8..i64, u8..u64, or str as the Map key type")
+			bad = true
+		}
+		if val.Kind == types.Void {
+			c.error(e.Span, "E2003", "Map value type cannot be 'void'", "use a Copy value type for Map<K, V>")
+			bad = true
+		} else if val.Kind != types.Unknown && c.info.Registry.IsOwning(val) {
+			c.error(e.Span, "E2004", fmt.Sprintf("Map value type must be Copy in v0.5b, got '%s'", val.String()), "use a non-owning Copy type as the Map value")
+			bad = true
+		}
+		if bad || key.Kind == types.Unknown || val.Kind == types.Unknown {
+			return types.TypeUnknown
+		}
+		if len(c.arenaStack) > 0 {
+			top := c.arenaStack[len(c.arenaStack)-1]
+			c.info.ArenaOrigins[e] = top.stmt
+			c.setExprArenaDepth(e, top.depth)
+		}
+		return types.NewMap(key, val)
 
 	case *ast.ListNewExpr:
 		if c.inNoHeap() {
@@ -2890,6 +2983,8 @@ func (c *checker) checkV03BuiltinCall(e *ast.CallExpr) (*types.Type, bool) {
 	switch e.Callee {
 	case "String", "to_string", "push_str", "clear_str",
 		"push", "pop", "clear",
+		"push_back", "push_front", "pop_back", "pop_front", "clear_deque",
+		"map_set", "map_get", "map_has", "map_remove", "clear_map",
 		"Arena", "arena_reset", "arena_used", "arena_cap":
 		if c.inNoHeap() {
 			c.error(
@@ -3039,6 +3134,194 @@ func (c *checker) checkV03BuiltinCall(e *ast.CallExpr) (*types.Type, bool) {
 				}
 			}
 			c.moveValue(e.Args[1], elemExpected)
+		}
+		return types.TypeVoid, true
+
+	case "push_back", "push_front":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 2 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin '%s' expects 2 arguments, got %d", e.Callee, len(e.Args)), fmt.Sprintf("call '%s(d, val)'", e.Callee))
+			return types.TypeVoid, true
+		}
+		dType := c.checkExpr(e.Args[0], nil)
+		if dType.Kind == types.Unknown {
+			c.checkExpr(e.Args[1], nil)
+			return types.TypeVoid, true
+		}
+		if dType.Kind != types.Deque {
+			c.checkExpr(e.Args[1], nil)
+			c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of '%s': expected 'Deque<T>', got '%s'", e.Callee, dType.String()), "pass a mutable 'Deque<T>'")
+			return types.TypeVoid, true
+		}
+		dRoot := c.checkMutCallArg(e.Args[0], dType, "argument 1 of '"+e.Callee+"'")
+		vType := c.checkExpr(e.Args[1], dType.Elem)
+		if vType.Kind != types.Unknown && !vType.Equal(dType.Elem) {
+			c.error(e.Args[1].NodeSpan(), "E2004", fmt.Sprintf("argument 2 of '%s': expected '%s', got '%s'", e.Callee, dType.Elem.String(), vType.String()), expectedMismatchSuggestion(dType.Elem, vType))
+		}
+		if c.info.Registry.IsOwning(dType.Elem) {
+			if dRoot != nil && c.exprArenaDepth(e.Args[1]) > dRoot.arenaDepth {
+				c.error(e.Args[1].NodeSpan(), "E2019", "cannot store arena-scoped value inside longer-lived Deque", "keep the value within the same arena scope")
+			}
+			c.moveValue(e.Args[1], dType.Elem)
+		}
+		return types.TypeVoid, true
+
+	case "pop_back", "pop_front":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin '%s' expects 1 argument, got %d", e.Callee, len(e.Args)), fmt.Sprintf("call '%s(d)'", e.Callee))
+			return types.TypeUnknown, true
+		}
+		dType := c.checkExpr(e.Args[0], nil)
+		if dType.Kind == types.Unknown {
+			return types.TypeUnknown, true
+		}
+		if dType.Kind != types.Deque {
+			c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of '%s': expected 'Deque<T>', got '%s'", e.Callee, dType.String()), "pass a mutable 'Deque<T>'")
+			return types.TypeUnknown, true
+		}
+		dRoot := c.checkMutCallArg(e.Args[0], dType, "argument 1 of '"+e.Callee+"'")
+		if dRoot != nil && c.info.Registry.IsOwning(dType.Elem) {
+			c.setExprArenaDepth(e, dRoot.arenaDepth)
+		}
+		return types.NewResult(dType.Elem, types.TypeStr), true
+
+	case "clear_deque":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'clear_deque' expects 1 argument, got %d", len(e.Args)), "call 'clear_deque(d)'")
+			return types.TypeVoid, true
+		}
+		dType := c.checkExpr(e.Args[0], nil)
+		if dType.Kind != types.Unknown && dType.Kind != types.Deque {
+			c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'clear_deque': expected 'Deque<T>', got '%s'", dType.String()), "pass a mutable 'Deque<T>'")
+		} else if dType.Kind == types.Deque {
+			c.checkMutCallArg(e.Args[0], dType, "argument 1 of 'clear_deque'")
+		}
+		return types.TypeVoid, true
+
+	case "map_set":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 3 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'map_set' expects 3 arguments, got %d", len(e.Args)), "call 'map_set(m, key, val)'")
+			return types.TypeVoid, true
+		}
+		mType := c.checkExpr(e.Args[0], nil)
+		if mType.Kind != types.Map {
+			c.checkExpr(e.Args[1], nil)
+			c.checkExpr(e.Args[2], nil)
+			if mType.Kind != types.Unknown {
+				c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'map_set': expected 'Map<K, V>', got '%s'", mType.String()), "pass a mutable 'Map<K, V>'")
+			}
+			return types.TypeVoid, true
+		}
+		c.checkMutCallArg(e.Args[0], mType, "argument 1 of 'map_set'")
+		kt := c.checkExpr(e.Args[1], mType.KeyType)
+		if kt.Kind != types.Unknown && !kt.Equal(mType.KeyType) {
+			c.error(e.Args[1].NodeSpan(), "E2004", fmt.Sprintf("argument 2 of 'map_set': expected '%s', got '%s'", mType.KeyType.String(), kt.String()), expectedMismatchSuggestion(mType.KeyType, kt))
+		}
+		vt := c.checkExpr(e.Args[2], mType.ValType)
+		if vt.Kind != types.Unknown && !vt.Equal(mType.ValType) {
+			c.error(e.Args[2].NodeSpan(), "E2004", fmt.Sprintf("argument 3 of 'map_set': expected '%s', got '%s'", mType.ValType.String(), vt.String()), expectedMismatchSuggestion(mType.ValType, vt))
+		}
+		return types.TypeVoid, true
+
+	case "map_get":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 2 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'map_get' expects 2 arguments, got %d", len(e.Args)), "call 'map_get(m, key)'")
+			return types.TypeUnknown, true
+		}
+		mType := c.checkExpr(e.Args[0], nil)
+		if mType.Kind != types.Map {
+			c.checkExpr(e.Args[1], nil)
+			if mType.Kind != types.Unknown {
+				c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'map_get': expected 'Map<K, V>', got '%s'", mType.String()), "pass a 'Map<K, V>'")
+			}
+			return types.TypeUnknown, true
+		}
+		kt := c.checkExpr(e.Args[1], mType.KeyType)
+		if kt.Kind != types.Unknown && !kt.Equal(mType.KeyType) {
+			c.error(e.Args[1].NodeSpan(), "E2004", fmt.Sprintf("argument 2 of 'map_get': expected '%s', got '%s'", mType.KeyType.String(), kt.String()), expectedMismatchSuggestion(mType.KeyType, kt))
+		}
+		return types.NewResult(mType.ValType, types.TypeStr), true
+
+	case "map_has":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 2 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'map_has' expects 2 arguments, got %d", len(e.Args)), "call 'map_has(m, key)'")
+			return types.TypeBool, true
+		}
+		mType := c.checkExpr(e.Args[0], nil)
+		if mType.Kind != types.Map {
+			c.checkExpr(e.Args[1], nil)
+			if mType.Kind != types.Unknown {
+				c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'map_has': expected 'Map<K, V>', got '%s'", mType.String()), "pass a 'Map<K, V>'")
+			}
+			return types.TypeBool, true
+		}
+		kt := c.checkExpr(e.Args[1], mType.KeyType)
+		if kt.Kind != types.Unknown && !kt.Equal(mType.KeyType) {
+			c.error(e.Args[1].NodeSpan(), "E2004", fmt.Sprintf("argument 2 of 'map_has': expected '%s', got '%s'", mType.KeyType.String(), kt.String()), expectedMismatchSuggestion(mType.KeyType, kt))
+		}
+		return types.TypeBool, true
+
+	case "map_remove":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 2 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'map_remove' expects 2 arguments, got %d", len(e.Args)), "call 'map_remove(m, key)'")
+			return types.TypeBool, true
+		}
+		mType := c.checkExpr(e.Args[0], nil)
+		if mType.Kind != types.Map {
+			c.checkExpr(e.Args[1], nil)
+			if mType.Kind != types.Unknown {
+				c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'map_remove': expected 'Map<K, V>', got '%s'", mType.String()), "pass a mutable 'Map<K, V>'")
+			}
+			return types.TypeBool, true
+		}
+		c.checkMutCallArg(e.Args[0], mType, "argument 1 of 'map_remove'")
+		kt := c.checkExpr(e.Args[1], mType.KeyType)
+		if kt.Kind != types.Unknown && !kt.Equal(mType.KeyType) {
+			c.error(e.Args[1].NodeSpan(), "E2004", fmt.Sprintf("argument 2 of 'map_remove': expected '%s', got '%s'", mType.KeyType.String(), kt.String()), expectedMismatchSuggestion(mType.KeyType, kt))
+		}
+		return types.TypeBool, true
+
+	case "clear_map":
+		c.info.UsesAlloc = true
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(e.Span, "E2010", fmt.Sprintf("builtin 'clear_map' expects 1 argument, got %d", len(e.Args)), "call 'clear_map(m)'")
+			return types.TypeVoid, true
+		}
+		mType := c.checkExpr(e.Args[0], nil)
+		if mType.Kind != types.Unknown && mType.Kind != types.Map {
+			c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of 'clear_map': expected 'Map<K, V>', got '%s'", mType.String()), "pass a mutable 'Map<K, V>'")
+		} else if mType.Kind == types.Map {
+			c.checkMutCallArg(e.Args[0], mType, "argument 1 of 'clear_map'")
 		}
 		return types.TypeVoid, true
 
@@ -3593,7 +3876,7 @@ func (c *checker) checkFieldExpr(e *ast.FieldExpr) *types.Type {
 	if objType.Kind == types.Unknown {
 		return types.TypeUnknown
 	}
-	if objType.Kind == types.Array || objType.Kind == types.Slice || objType.Kind == types.List || objType.Kind == types.String {
+	if objType.Kind == types.Array || objType.Kind == types.Slice || objType.Kind == types.List || objType.Kind == types.Deque || objType.Kind == types.Map || objType.Kind == types.String {
 		if e.Field == "len" {
 			return types.TypeI64
 		}

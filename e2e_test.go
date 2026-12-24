@@ -1273,4 +1273,37 @@ func TestE2E(t *testing.T) {
 			t.Fatalf("stdout mismatch:\ngot:\n%q\nwant:\n%q", got, want)
 		}
 	})
+
+	t.Run("v05b_deque_and_map", func(t *testing.T) {
+		cases := []struct {
+			name string
+			file string
+			want string
+		}{
+			{
+				name: "deque",
+				file: filepath.Join("testdata", "v05b_deque.kora"),
+				want: "4\n14\n1\n109\n0\ndeque is empty\n",
+			},
+			{
+				name: "map",
+				file: filepath.Join("testdata", "v05b_map.kora"),
+				want: "2\ntrue\nfalse\n42\nkey not found\ntrue\nfalse\n1\n40\n78\n0\n",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				stdout, stderr, code, err := runCmd(koraBin, "run", tc.file)
+				if err != nil {
+					t.Fatalf("exec error: %v", err)
+				}
+				if code != 0 {
+					t.Fatalf("expected exit 0, got %d; stderr:\n%s", code, stderr)
+				}
+				if got := normalizeNewlines(stdout); got != tc.want {
+					t.Fatalf("stdout mismatch:\ngot:\n%q\nwant:\n%q", got, tc.want)
+				}
+			})
+		}
+	})
 }
