@@ -843,6 +843,15 @@ func (c *checker) collectExternFuncs(prog *ast.Program) {
 			)
 			continue
 		}
+		if strings.HasPrefix(ext.Name, "kora_") {
+			c.error(
+				ext.Span,
+				"E2002",
+				fmt.Sprintf("cannot declare extern function '%s' with reserved 'kora_' prefix", ext.Name),
+				"rename the extern function to avoid colliding with Kora runtime or generated C symbols",
+			)
+			continue
+		}
 		if isReservedFuncName(ext.Name) {
 			c.error(
 				ext.Span,

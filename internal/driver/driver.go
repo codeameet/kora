@@ -183,12 +183,12 @@ func BuildCWithOptions(cSource string, outPath string, cc Compiler, opts BuildOp
 	}
 
 	if freestanding {
-		args := make([]string, 0, len(cc.Args)+len(targetArgs)+10)
+		args := make([]string, 0, len(cc.Args)+len(targetArgs)+11)
 		args = append(args, cc.Args...)
 		args = append(args, targetArgs...)
 		args = append(args,
 			"-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-			"-DKORA_FREESTANDING", "-fno-sanitize=undefined",
+			"-ffreestanding", "-DKORA_FREESTANDING", "-fno-sanitize=undefined",
 			"-c", srcPath, "-o", outPath,
 		)
 		return runCompiler(cc, args)

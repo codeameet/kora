@@ -182,6 +182,44 @@ func parseRuntimeChunks(hdr string) []rtChunk {
 	return chunks
 }
 
+func stripLineDirectivesAndStrings(src string) string {
+	var out strings.Builder
+	out.Grow(len(src))
+	atLineStart := true
+	for i := 0; i < len(src); {
+		ch := src[i]
+		if atLineStart && ch == '#' && strings.HasPrefix(src[i:], "#line ") {
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '"' {
+			i++
+			for i < len(src) {
+				if src[i] == '\\' && i+1 < len(src) {
+					i += 2
+					continue
+				}
+				if src[i] == '"' {
+					i++
+					break
+				}
+				if src[i] == '\n' {
+					out.WriteByte('\n')
+					atLineStart = true
+				}
+				i++
+			}
+			continue
+		}
+		out.WriteByte(ch)
+		atLineStart = (ch == '\n')
+		i++
+	}
+	return out.String()
+}
+
 func filterRuntimeHeader(hdr, body string) string {
 	chunks := parseRuntimeChunks(hdr)
 	refsByName := make(map[string][]string)
@@ -199,7 +237,7 @@ func filterRuntimeHeader(hdr, body string) string {
 			queue = append(queue, id)
 		}
 	}
-	for _, id := range reKoraIdent.FindAllString(body, -1) {
+	for _, id := range reKoraIdent.FindAllString(stripLineDirectivesAndStrings(body), -1) {
 		enqueue(id)
 	}
 	for len(queue) > 0 {

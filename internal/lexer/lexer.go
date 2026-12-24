@@ -337,7 +337,7 @@ func (l *lexer) scanPrefixedInt(startLine, startCol, startOffset, base int) {
 			l.col++
 			continue
 		}
-		if ch == '_' && isBaseDigit(l.peek(1), base) {
+		if hasDigit && ch == '_' && isBaseDigit(l.peek(1), base) {
 			l.pos++
 			l.col++
 			continue

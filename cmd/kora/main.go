@@ -188,6 +188,10 @@ func cmdBuild(args []string, stderr io.Writer) int {
 			effectiveFreestanding = true
 		}
 	}
+	if effectiveFreestanding && len(links) > 0 {
+		fmt.Fprintln(stderr, "kora: --link cannot be combined with --freestanding or bare-metal object targets")
+		return 1
+	}
 
 	file := pos[0]
 	mod, src, diags, err := driver.CheckFileWithOptions(file, checker.CheckOptions{
