@@ -31,6 +31,9 @@ kora test [path]... [--format=json] [--link=<path>]...
 kora lsp
 ```
 
+## Learn Kora
+Start with **[TUTORIAL.md](TUTORIAL.md)** for a complete step-by-step guide with copy-pasteable examples covering syntax, memory, robotics, concurrency, contracts, tensors, and stdlib.
+
 ## Build & Run
 
 ```powershell
