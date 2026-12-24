@@ -1415,4 +1415,18 @@ func TestE2E(t *testing.T) {
 			t.Fatalf("stdout mismatch:\ngot:\n%q\nwant:\n%q", got, want)
 		}
 	})
+
+	t.Run("v13_env_strings", func(t *testing.T) {
+		stdout, stderr, code, err := runCmd(koraBin, "run", filepath.Join("testdata", "v13_env_strings.kora"))
+		if err != nil {
+			t.Fatalf("exec error: %v", err)
+		}
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d; stderr:\n%s", code, stderr)
+		}
+		want := "6\n-1\nkora\nkora\n-12345\ninvalid integer\n3.5\nenv var not found\ntrue\n"
+		if got := normalizeNewlines(stdout); got != want {
+			t.Fatalf("stdout mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+		}
+	})
 }

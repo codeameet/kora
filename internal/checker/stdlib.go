@@ -37,10 +37,16 @@ var v11StdlibSigs = map[string]stdlibSig{
 	"str_contains":    {params: []*types.Type{types.TypeStr, types.TypeStr}, ret: types.TypeBool},
 	"str_starts_with": {params: []*types.Type{types.TypeStr, types.TypeStr}, ret: types.TypeBool},
 	"str_ends_with":   {params: []*types.Type{types.TypeStr, types.TypeStr}, ret: types.TypeBool},
+	"str_index_of":    {params: []*types.Type{types.TypeStr, types.TypeStr}, ret: types.TypeI64},
+	"str_trim":        {params: []*types.Type{types.TypeStr}, ret: types.TypeStr},
+	"str_slice":       {params: []*types.Type{types.TypeStr, types.TypeI64, types.TypeI64}, ret: types.TypeStr},
+	"str_to_i64":      {params: []*types.Type{types.TypeStr}, ret: types.NewResult(types.TypeI64, types.TypeStr)},
+	"str_to_f64":      {params: []*types.Type{types.TypeStr}, ret: types.NewResult(types.TypeF64, types.TypeStr), hostedOnly: true},
 
-	// CLI args & timing (hosted only).
+	// CLI args, env & timing (hosted only).
 	"arg_count": {params: nil, ret: types.TypeI64, hostedOnly: true, usesArgs: true},
 	"arg_get":   {params: []*types.Type{types.TypeI64}, ret: types.TypeStr, hostedOnly: true, usesArgs: true},
+	"env_get":   {params: []*types.Type{types.TypeStr}, ret: types.NewResult(types.TypeString, types.TypeStr), hostedOnly: true, allocs: true},
 	"clock_ms":  {params: nil, ret: types.TypeI64, hostedOnly: true},
 
 	// File I/O (hosted only).

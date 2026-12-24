@@ -1,0 +1,27 @@
+fn main() {
+    println(str_index_of("hello_kora", "kora"))
+    println(str_index_of("hello_kora", "xyz"))
+    println(str_trim("  kora  "))
+    println(str_slice("hello_kora", 6, 10))
+
+    match str_to_i64("-12345") {
+        Ok(v) => println(v)
+        Err(e) => println(e)
+    }
+    match str_to_i64("abc") {
+        Ok(v) => println(v)
+        Err(e) => println(e)
+    }
+    match str_to_f64("3.5") {
+        Ok(v) => println(v)
+        Err(e) => println(e)
+    }
+    match env_get("KORA_NONEXISTENT_VAR_XYZ") {
+        Ok(s) => println(s.len)
+        Err(e) => println(e)
+    }
+    match env_get("PATH") {
+        Ok(s) => println(s.len > 0)
+        Err(e) => println(e)
+    }
+}
