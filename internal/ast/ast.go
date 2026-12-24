@@ -63,18 +63,31 @@ type TypeExpr interface {
 
 // Program is the root AST node representing a parsed Kora source file.
 type Program struct {
+	Imports []*ImportDecl
 	Structs []*StructDecl
 	Enums   []*EnumDecl
 	Externs []*ExternFuncDecl
 	Funcs   []*FuncDecl
 }
 
+// ImportDecl represents a top-level import declaration:
+// import "path/to/mod" [as alias].
+type ImportDecl struct {
+	Path  string
+	Alias string
+	Span  diag.Span
+}
+
+// NodeSpan returns the import declaration's source span.
+func (d *ImportDecl) NodeSpan() diag.Span { return d.Span }
+
 // --- Type Expressions ---
 
-// NamedType represents a named scalar, struct, or enum type (e.g., i32, f64, bool, str, Cmd).
+// NamedType represents a named scalar, struct, or enum type (e.g., i32, f64, bool, str, Cmd, or mod.Cmd).
 type NamedType struct {
-	Name string
-	Span diag.Span
+	Module string
+	Name   string
+	Span   diag.Span
 }
 
 func (t *NamedType) NodeSpan() diag.Span { return t.Span }
@@ -132,6 +145,7 @@ func (f StructField) NodeSpan() diag.Span { return f.Span }
 
 // StructDecl represents a top-level struct declaration.
 type StructDecl struct {
+	Pub    bool
 	Name   string
 	Fields []StructField
 	Span   diag.Span
@@ -153,6 +167,7 @@ func (v EnumVariant) NodeSpan() diag.Span { return v.Span }
 
 // EnumDecl represents a top-level enum declaration.
 type EnumDecl struct {
+	Pub      bool
 	Name     string
 	Variants []EnumVariant
 	Span     diag.Span
@@ -207,8 +222,9 @@ type Attr struct {
 func (a Attr) NodeSpan() diag.Span { return a.Span }
 
 // ExternFuncDecl represents a top-level foreign function declaration:
-// [@no_heap] extern fn name(params...) [-> ReturnType].
+// [@no_heap] [pub] extern fn name(params...) [-> ReturnType].
 type ExternFuncDecl struct {
+	Pub        bool
 	Name       string
 	Params     []Param
 	ReturnType TypeExpr
@@ -224,12 +240,14 @@ func (d *ExternFuncDecl) NodeSpan() diag.Span { return d.Span }
 // FuncDecl represents a top-level function declaration.
 // A nil ReturnType denotes an implicit void return type.
 type FuncDecl struct {
+	Pub        bool
 	Name       string
 	Params     []Param
 	ReturnType TypeExpr
 	Body       *BlockStmt
 	Attrs      []Attr
 	NoHeap     bool
+	IsTest     bool
 	AttrSpan   diag.Span
 	Span       diag.Span
 }
@@ -436,9 +454,10 @@ type CastExpr struct {
 func (e *CastExpr) NodeSpan() diag.Span { return e.Span }
 func (e *CastExpr) exprNode()           {}
 
-// CallExpr represents a plain function call expression: callee(args...).
+// CallExpr represents a plain function call expression: callee(args...) or mod.callee(args...).
 // Also covers Result constructors Ok(x) and Err(e).
 type CallExpr struct {
+	Module string
 	Callee string
 	Args   []Expr
 	Span   diag.Span
@@ -470,8 +489,9 @@ type StructLitField struct {
 // NodeSpan returns the field initializer's source span.
 func (f StructLitField) NodeSpan() diag.Span { return f.Span }
 
-// StructLit represents a struct literal expression: TypeName { field: value, ... }.
+// StructLit represents a struct literal expression: TypeName { field: value, ... } or mod.TypeName { ... }.
 type StructLit struct {
+	Module   string
 	TypeName string
 	Fields   []StructLitField
 	Span     diag.Span
@@ -584,6 +604,7 @@ func (k MatchPatternKind) String() string {
 // Binding is empty when no binding is present or when '_' is used.
 type MatchPattern struct {
 	Kind     MatchPatternKind
+	Module   string
 	EnumName string
 	Variant  string
 	BoolVal  bool

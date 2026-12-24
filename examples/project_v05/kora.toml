@@ -1,0 +1,4 @@
+[package]
+name = "project_v05"
+version = "0.5.0"
+entry = "src/main.kora"

@@ -18,7 +18,7 @@ import (
 	"kora/internal/codegen/c11"
 	"kora/internal/diag"
 	"kora/internal/ir"
-	"kora/internal/parser"
+	"kora/internal/loader"
 )
 
 // TargetSpec describes a supported cross-compilation target alias.
@@ -256,22 +256,46 @@ func CheckFile(path string) (*ir.Module, string, *diag.Bag, error) {
 	return CheckFileWithOptions(path, checker.CheckOptions{})
 }
 
-// CheckFileWithOptions reads path and runs parsing, type checking with opts,
-// and (when error-free) IR lowering. It returns (mod, src, diags, err), where
-// err reports IO errors.
+// CheckFileWithOptions reads path and runs module loading, parsing, type
+// checking with opts, and (when error-free) IR lowering.
 func CheckFileWithOptions(path string, opts checker.CheckOptions) (*ir.Module, string, *diag.Bag, error) {
-	data, err := os.ReadFile(path)
+	return CheckFileWithProject(path, opts, "")
+}
+
+// CheckFileWithProject is like CheckFileWithOptions, enabling <projectRoot>/src/
+// fallback resolution for local module imports.
+func CheckFileWithProject(path string, opts checker.CheckOptions, projectRoot string) (*ir.Module, string, *diag.Bag, error) {
+	var diags diag.Bag
+	res, err := loader.Load(path, &diags, loader.Options{ProjectRoot: projectRoot})
 	if err != nil {
 		return nil, "", nil, err
 	}
-	src := string(data)
-	var diags diag.Bag
-	prog := parser.Parse(path, src, &diags)
-	info := checker.CheckWithOptions(prog, &diags, opts)
+	src := ""
+	if res != nil && res.Entry != nil {
+		src = res.Entry.Src
+	}
 	if diags.HasErrors() {
+		if res != nil {
+			for _, d := range diags.All() {
+				if s, ok := res.Sources[d.File]; ok {
+					src = s
+					break
+				}
+			}
+		}
 		return nil, src, &diags, nil
 	}
-	mod := ir.Lower(prog, info)
+	info := checker.CheckWithOptions(res.Program, &diags, opts)
+	if diags.HasErrors() {
+		for _, d := range diags.All() {
+			if s, ok := res.Sources[d.File]; ok {
+				src = s
+				break
+			}
+		}
+		return nil, src, &diags, nil
+	}
+	mod := ir.Lower(res.Program, info)
 	return mod, src, &diags, nil
 }
 

@@ -1478,6 +1478,9 @@ func (e *emitter) emitValue(v ir.Value) {
 	case ir.OpMmioWrite:
 		fmt.Fprintf(e.b, "kora_mmio_write_%s(%s, %s)", v.SrcType.Kind.String(), e.tempExpr(v.Left), e.tempExpr(v.Right))
 
+	case ir.OpAssert:
+		fmt.Fprintf(e.b, "if (!(%s)) { kora_trap(%s); }", e.tempExpr(v.Left), formatCString(v.StrVal))
+
 	case ir.OpEq:
 		lt := e.tempTypes[v.Left]
 		if lt != nil && lt.Kind == types.Str {

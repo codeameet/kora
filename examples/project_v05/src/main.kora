@@ -1,0 +1,10 @@
+import "math/vec" as v
+
+fn main() {
+    let a = v.Vec2 { x: 3, y: 4 }
+    let b = v.Vec2 { x: 1, y: 2 }
+    let c = v.add(a, b)
+    println(c.x)
+    println(c.y)
+    println(v.norm_sq(a))
+}

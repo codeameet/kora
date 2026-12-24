@@ -1,0 +1,17 @@
+pub struct Vec2 {
+    x: i64
+    y: i64
+}
+
+fn square(n: i64) -> i64 {
+    return n * n
+}
+
+@no_heap
+pub fn add(a: Vec2, b: Vec2) -> Vec2 {
+    return Vec2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+pub fn norm_sq(v: Vec2) -> i64 {
+    return square(v.x) + square(v.y)
+}

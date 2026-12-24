@@ -13,6 +13,9 @@ import (
 	"kora/internal/checker"
 	"kora/internal/codegen/c11"
 	"kora/internal/driver"
+	korafmt "kora/internal/fmt"
+	"kora/internal/manifest"
+	"kora/internal/testrunner"
 )
 
 type stringSliceFlag []string
@@ -45,6 +48,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdBuild(args[1:], stderr)
 	case "run":
 		return cmdRun(args[1:], stdout, stderr)
+	case "fmt":
+		return cmdFmt(args[1:], stdout, stderr)
+	case "test":
+		return cmdTest(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "kora: unknown subcommand %q\n\n", args[0])
 		printUsage(stderr)
@@ -62,10 +69,31 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "      emit standalone ISO C11 code")
 	fmt.Fprintln(w, "  build <file.kora> [-o out] [--target=<alias>] [--freestanding] [--link=<path>]...")
 	fmt.Fprintln(w, "      compile a Kora file to a native binary or freestanding object")
-	fmt.Fprintln(w, "  run <file.kora> [--link=<path>]...")
-	fmt.Fprintln(w, "      compile and run a Kora file on the host")
+	fmt.Fprintln(w, "  run [file.kora] [--link=<path>]...")
+	fmt.Fprintln(w, "      compile and run a Kora file or kora.toml project on the host")
+	fmt.Fprintln(w, "  fmt [-w] [--check] <path>...")
+	fmt.Fprintln(w, "      format Kora source files canonically")
+	fmt.Fprintln(w, "  test [path]... [--format=json] [--link=<path>]...")
+	fmt.Fprintln(w, "      discover and run @test functions")
 	fmt.Fprintln(w, "")
 	fmt.Fprintf(w, "supported targets: %s\n", strings.Join(driver.SupportedTargets(), ", "))
+}
+
+func resolveManifestEntry(pos []string) (file string, m *manifest.Manifest, err error) {
+	cwd, cerr := os.Getwd()
+	if cerr == nil {
+		m, err = manifest.Discover(cwd)
+		if err != nil {
+			return "", nil, err
+		}
+	}
+	if len(pos) == 1 {
+		return pos[0], m, nil
+	}
+	if len(pos) == 0 && m != nil {
+		return m.EntryPath(), m, nil
+	}
+	return "", m, nil
 }
 
 func cmdCheck(args []string, stdout, stderr io.Writer) int {
@@ -78,8 +106,17 @@ func cmdCheck(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return 1
 	}
-	if len(pos) != 1 {
-		fmt.Fprintln(stderr, "usage: kora check <file.kora> [--format=json] [--freestanding]")
+	if len(pos) > 1 {
+		fmt.Fprintln(stderr, "usage: kora check [file.kora] [--format=json] [--freestanding]")
+		return 1
+	}
+	file, m, err := resolveManifestEntry(pos)
+	if err != nil {
+		fmt.Fprintf(stderr, "kora: %v\n", err)
+		return 1
+	}
+	if file == "" {
+		fmt.Fprintln(stderr, "usage: kora check [file.kora] [--format=json] [--freestanding]")
 		return 1
 	}
 	if *format != "human" && *format != "json" {
@@ -87,9 +124,17 @@ func cmdCheck(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	_, src, diags, err := driver.CheckFileWithOptions(pos[0], checker.CheckOptions{
-		Freestanding: *freestanding,
-	})
+	effFreestanding := *freestanding
+	projectRoot := ""
+	if m != nil {
+		projectRoot = m.Root
+		if len(pos) == 0 && m.Freestanding {
+			effFreestanding = true
+		}
+	}
+	_, src, diags, err := driver.CheckFileWithProject(file, checker.CheckOptions{
+		Freestanding: effFreestanding,
+	}, projectRoot)
 	if err != nil {
 		fmt.Fprintf(stderr, "kora: %v\n", err)
 		return 1
@@ -125,15 +170,30 @@ func cmdEmitC(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return 1
 	}
-	if len(pos) != 1 {
-		fmt.Fprintln(stderr, "usage: kora emit-c <file.kora> [-o out.c] [--freestanding]")
+	if len(pos) > 1 {
+		fmt.Fprintln(stderr, "usage: kora emit-c [file.kora] [-o out.c] [--freestanding]")
 		return 1
 	}
-
-	file := pos[0]
-	mod, src, diags, err := driver.CheckFileWithOptions(file, checker.CheckOptions{
-		Freestanding: *freestanding,
-	})
+	file, m, err := resolveManifestEntry(pos)
+	if err != nil {
+		fmt.Fprintf(stderr, "kora: %v\n", err)
+		return 1
+	}
+	if file == "" {
+		fmt.Fprintln(stderr, "usage: kora emit-c [file.kora] [-o out.c] [--freestanding]")
+		return 1
+	}
+	effFreestanding := *freestanding
+	projectRoot := ""
+	if m != nil {
+		projectRoot = m.Root
+		if len(pos) == 0 && m.Freestanding {
+			effFreestanding = true
+		}
+	}
+	mod, src, diags, err := driver.CheckFileWithProject(file, checker.CheckOptions{
+		Freestanding: effFreestanding,
+	}, projectRoot)
 	if err != nil {
 		fmt.Fprintf(stderr, "kora: %v\n", err)
 		return 1
@@ -171,32 +231,58 @@ func cmdBuild(args []string, stderr io.Writer) int {
 	if err != nil {
 		return 1
 	}
-	if len(pos) != 1 {
-		fmt.Fprintln(stderr, "usage: kora build <file.kora> [-o out] [--target=<alias>] [--freestanding] [--link=<path>]...")
+	if len(pos) > 1 {
+		fmt.Fprintln(stderr, "usage: kora build [file.kora] [-o out] [--target=<alias>] [--freestanding] [--link=<path>]...")
+		return 1
+	}
+	file, m, err := resolveManifestEntry(pos)
+	if err != nil {
+		fmt.Fprintf(stderr, "kora: %v\n", err)
+		return 1
+	}
+	if file == "" {
+		fmt.Fprintln(stderr, "usage: kora build [file.kora] [-o out] [--target=<alias>] [--freestanding] [--link=<path>]...")
 		return 1
 	}
 
-	effectiveFreestanding := *freestanding
+	effTarget := *target
+	effFreestanding := *freestanding
+	effLinks := []string(links)
+	projectRoot := ""
+	if m != nil {
+		projectRoot = m.Root
+		if len(pos) == 0 {
+			if effTarget == "" {
+				effTarget = m.Target
+			}
+			if !effFreestanding {
+				effFreestanding = m.Freestanding
+			}
+			if len(effLinks) == 0 {
+				effLinks = m.ResolvedLinks()
+			}
+		}
+	}
+
 	var spec driver.TargetSpec
-	if *target != "" {
-		spec, err = driver.ResolveTarget(*target)
+	if effTarget != "" {
+		spec, err = driver.ResolveTarget(effTarget)
 		if err != nil {
 			fmt.Fprintf(stderr, "kora: %v\n", err)
 			return 1
 		}
 		if spec.Freestanding {
-			effectiveFreestanding = true
+			effFreestanding = true
 		}
 	}
-	if effectiveFreestanding && len(links) > 0 {
+	if effFreestanding && len(effLinks) > 0 {
 		fmt.Fprintln(stderr, "kora: --link cannot be combined with --freestanding or bare-metal object targets")
 		return 1
 	}
 
-	file := pos[0]
-	mod, src, diags, err := driver.CheckFileWithOptions(file, checker.CheckOptions{
-		Freestanding: effectiveFreestanding,
-	})
+	mod, src, diags, err := driver.CheckFileWithProject(file, checker.CheckOptions{
+		Freestanding: effFreestanding,
+	}, projectRoot)
 	if err != nil {
 		fmt.Fprintf(stderr, "kora: %v\n", err)
 		return 1
@@ -207,7 +293,7 @@ func cmdBuild(args []string, stderr io.Writer) int {
 	}
 
 	var cc driver.Compiler
-	if *target != "" {
+	if effTarget != "" {
 		cc, err = driver.FindZigCC()
 	} else {
 		cc, err = driver.FindCC()
@@ -219,14 +305,14 @@ func cmdBuild(args []string, stderr io.Writer) int {
 
 	output := *outPath
 	if output == "" {
-		output = defaultBuildOutput(file, *target, effectiveFreestanding)
+		output = defaultBuildOutput(file, effTarget, effFreestanding)
 	}
 
 	cSource := c11.Emit(mod, file)
 	opts := driver.BuildOptions{
-		Target:       *target,
-		Freestanding: *freestanding,
-		Links:        []string(links),
+		Target:       effTarget,
+		Freestanding: effFreestanding,
+		Links:        effLinks,
 	}
 	if err := driver.BuildCWithOptions(cSource, output, cc, opts); err != nil {
 		fmt.Fprintf(stderr, "kora: %v\n", err)
@@ -247,22 +333,172 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return 1
 	}
-	if len(pos) != 1 {
-		fmt.Fprintln(stderr, "usage: kora run <file.kora> [--link=<path>]...")
+	if len(pos) > 1 {
+		fmt.Fprintln(stderr, "usage: kora run [file.kora] [--link=<path>]...")
+		return 1
+	}
+	file, m, err := resolveManifestEntry(pos)
+	if err != nil {
+		fmt.Fprintf(stderr, "kora: %v\n", err)
+		return 1
+	}
+	if file == "" {
+		fmt.Fprintln(stderr, "usage: kora run [file.kora] [--link=<path>]...")
 		return 1
 	}
 
+	effLinks := []string(links)
+	if m != nil && len(pos) == 0 && len(effLinks) == 0 {
+		effLinks = m.ResolvedLinks()
+	}
 	opts := driver.BuildOptions{
 		Target:       *target,
 		Freestanding: *freestanding,
-		Links:        []string(links),
+		Links:        effLinks,
 	}
-	code, err := driver.RunFileWithOptions(pos[0], stdout, stderr, opts)
+	code, err := driver.RunFileWithOptions(file, stdout, stderr, opts)
 	if err != nil {
 		fmt.Fprintf(stderr, "kora: %v\n", err)
 		return 1
 	}
 	return code
+}
+
+func cmdFmt(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("fmt", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	write := fs.Bool("w", false, "write result to source file instead of stdout")
+	check := fs.Bool("check", false, "exit non-zero if any file needs formatting")
+
+	pos, err := parseInterleaved(fs, args)
+	if err != nil {
+		return 1
+	}
+	if len(pos) == 0 {
+		fmt.Fprintln(stderr, "usage: kora fmt [-w] [--check] <path>...")
+		return 1
+	}
+
+	files, err := testrunner.DiscoverFiles(pos)
+	if err != nil {
+		fmt.Fprintf(stderr, "kora fmt: %v\n", err)
+		return 1
+	}
+	if len(files) == 0 {
+		fmt.Fprintln(stderr, "kora fmt: no .kora files found")
+		return 1
+	}
+
+	dirty := false
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			fmt.Fprintf(stderr, "kora fmt: %v\n", err)
+			return 1
+		}
+		orig := string(data)
+		formatted, err := korafmt.Format(file, orig)
+		if err != nil {
+			fmt.Fprintf(stderr, "kora fmt: %v\n", err)
+			return 1
+		}
+		if formatted != orig {
+			dirty = true
+		}
+		if *check {
+			if formatted != orig {
+				fmt.Fprintf(stderr, "needs formatting: %s\n", file)
+			}
+			continue
+		}
+		if *write {
+			if formatted != orig {
+				if err := os.WriteFile(file, []byte(formatted), 0o644); err != nil {
+					fmt.Fprintf(stderr, "kora fmt: %v\n", err)
+					return 1
+				}
+			}
+			continue
+		}
+		io.WriteString(stdout, formatted)
+	}
+	if *check && dirty {
+		return 1
+	}
+	return 0
+}
+
+func cmdTest(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	format := fs.String("format", "human", "output format: human or json")
+	var links stringSliceFlag
+	fs.Var(&links, "link", "additional C, object, or archive file to link (repeatable)")
+
+	pos, err := parseInterleaved(fs, args)
+	if err != nil {
+		return 1
+	}
+	if *format != "human" && *format != "json" {
+		fmt.Fprintf(stderr, "kora test: unsupported format %q (expected \"human\" or \"json\")\n", *format)
+		return 1
+	}
+
+	var m *manifest.Manifest
+	if cwd, cerr := os.Getwd(); cerr == nil {
+		m, err = manifest.Discover(cwd)
+		if err != nil {
+			fmt.Fprintf(stderr, "kora test: %v\n", err)
+			return 1
+		}
+	}
+
+	targets := pos
+	projectRoot := ""
+	effLinks := []string(links)
+	if m != nil {
+		projectRoot = m.Root
+		if len(targets) == 0 {
+			targets = []string{filepath.Join(m.Root, "src"), filepath.Join(m.Root, "tests")}
+		}
+		if len(effLinks) == 0 {
+			effLinks = m.ResolvedLinks()
+		}
+	} else if len(targets) == 0 {
+		targets = []string{"."}
+	}
+
+	files, err := testrunner.DiscoverFiles(targets)
+	if err != nil {
+		fmt.Fprintf(stderr, "kora test: %v\n", err)
+		return 1
+	}
+
+	results, err := testrunner.Run(files, testrunner.Options{
+		ProjectRoot: projectRoot,
+		Links:       effLinks,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "kora test: %v\n", err)
+		return 1
+	}
+
+	if *format == "json" {
+		ok, err := testrunner.WriteJSON(stdout, results)
+		if err != nil {
+			fmt.Fprintf(stderr, "kora test: %v\n", err)
+			return 1
+		}
+		if !ok {
+			return 1
+		}
+		return 0
+	}
+
+	if !testrunner.WriteHuman(stdout, results) {
+		return 1
+	}
+	return 0
 }
 
 func defaultBuildOutput(srcPath string, target string, freestanding bool) string {

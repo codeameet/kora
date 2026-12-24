@@ -3,7 +3,9 @@ package parser
 
 import (
 	"fmt"
+	"path"
 	"strconv"
+	"strings"
 
 	"kora/internal/ast"
 	"kora/internal/diag"
@@ -101,7 +103,7 @@ func (p *parser) skipSemis() {
 }
 
 func isTopLevelStart(k lexer.Kind) bool {
-	return k == lexer.Fn || k == lexer.Extern || k == lexer.At || k == lexer.Struct || k == lexer.Enum
+	return k == lexer.Import || k == lexer.Pub || k == lexer.Fn || k == lexer.Extern || k == lexer.At || k == lexer.Struct || k == lexer.Enum
 }
 
 func (p *parser) syncTopLevel() {
@@ -113,7 +115,7 @@ func (p *parser) syncTopLevel() {
 func (p *parser) syncStmt() {
 	for {
 		switch p.cur().Kind {
-		case lexer.EOF, lexer.RBrace, lexer.Fn, lexer.Extern, lexer.At, lexer.Struct, lexer.Enum:
+		case lexer.EOF, lexer.RBrace, lexer.Import, lexer.Pub, lexer.Fn, lexer.Extern, lexer.At, lexer.Struct, lexer.Enum:
 			return
 		case lexer.Semi:
 			p.skipSemis()
@@ -209,21 +211,73 @@ func isValidAssignTarget(e ast.Expr) bool {
 
 // --- Top-Level Declarations ---
 
+func (p *parser) parseImportDecl() *ast.ImportDecl {
+	impTok := p.advance() // consume 'import'
+	pathTok, ok := p.expect(lexer.String, "E1102", "expected module path string after 'import'", "write imports as: import \"path/to/mod\"")
+	if !ok {
+		p.syncTopLevel()
+		return nil
+	}
+	alias := path.Base(strings.ReplaceAll(pathTok.Lexeme, "\\", "/"))
+	endSpan := pathTok.Span
+	if p.cur().Kind == lexer.As {
+		p.advance()
+		aliasTok, aliasOK := p.expect(lexer.Ident, "E1102", "expected alias identifier after 'as'", "write imports as: import \"path/to/mod\" as alias")
+		if aliasOK {
+			alias = aliasTok.Lexeme
+			endSpan = aliasTok.Span
+		}
+	}
+	p.expectStmtEnd()
+	return &ast.ImportDecl{
+		Path:  pathTok.Lexeme,
+		Alias: alias,
+		Span:  mergeSpan(impTok.Span, endSpan),
+	}
+}
+
 func (p *parser) parseProgram() *ast.Program {
 	prog := &ast.Program{}
+	seenNonImport := false
 	for {
 		p.skipSemis()
 		if p.cur().Kind == lexer.EOF {
 			return prog
 		}
 
+		if p.cur().Kind == lexer.Import {
+			if seenNonImport {
+				p.error(
+					p.cur().Span,
+					"E1102",
+					"import declarations must appear at the top of the file before other declarations",
+					"move 'import' statements to the top of the file",
+				)
+			}
+			if imp := p.parseImportDecl(); imp != nil {
+				prog.Imports = append(prog.Imports, imp)
+			}
+			continue
+		}
+
 		var attrs []ast.Attr
 		var noHeap bool
+		var isTest bool
 		var attrSpan diag.Span
 		if p.cur().Kind == lexer.At {
-			attrs, noHeap, attrSpan = p.parseAttrs()
+			attrs, noHeap, isTest, attrSpan = p.parseAttrs()
 			p.skipSemis()
 		}
+
+		isPub := false
+		var pubSpan diag.Span
+		if p.cur().Kind == lexer.Pub {
+			pubTok := p.advance()
+			isPub = true
+			pubSpan = pubTok.Span
+		}
+
+		seenNonImport = true
 
 		switch p.cur().Kind {
 		case lexer.Struct:
@@ -236,6 +290,10 @@ func (p *parser) parseProgram() *ast.Program {
 				)
 			}
 			if sd := p.parseStructDecl(); sd != nil {
+				sd.Pub = isPub
+				if isPub {
+					sd.Span = mergeSpan(pubSpan, sd.Span)
+				}
 				prog.Structs = append(prog.Structs, sd)
 			}
 		case lexer.Enum:
@@ -248,14 +306,35 @@ func (p *parser) parseProgram() *ast.Program {
 				)
 			}
 			if ed := p.parseEnumDecl(); ed != nil {
+				ed.Pub = isPub
+				if isPub {
+					ed.Span = mergeSpan(pubSpan, ed.Span)
+				}
 				prog.Enums = append(prog.Enums, ed)
 			}
 		case lexer.Extern:
+			if isTest {
+				p.error(
+					attrs[0].Span,
+					"E2020",
+					"'@test' is only allowed on Kora 'fn' declarations",
+					"remove '@test' from this 'extern fn' declaration",
+				)
+			}
 			if ex := p.parseExternFuncDecl(attrs, noHeap, attrSpan); ex != nil {
+				ex.Pub = isPub
+				if isPub {
+					ex.Span = mergeSpan(pubSpan, ex.Span)
+				}
 				prog.Externs = append(prog.Externs, ex)
 			}
 		case lexer.Fn:
 			if fn := p.parseFuncDecl(attrs, noHeap, attrSpan); fn != nil {
+				fn.Pub = isPub
+				fn.IsTest = isTest
+				if isPub {
+					fn.Span = mergeSpan(pubSpan, fn.Span)
+				}
 				prog.Funcs = append(prog.Funcs, fn)
 			}
 		case lexer.EOF:
@@ -281,7 +360,7 @@ func (p *parser) parseProgram() *ast.Program {
 				p.error(
 					tok.Span,
 					"E1101",
-					fmt.Sprintf("expected top-level 'fn', 'extern fn', 'struct', or 'enum' declaration, got %s", tok.Kind.String()),
+					fmt.Sprintf("expected top-level 'import', 'fn', 'extern fn', 'struct', or 'enum' declaration, got %s", tok.Kind.String()),
 					"move statements inside a 'fn' declaration",
 				)
 			}
@@ -291,13 +370,14 @@ func (p *parser) parseProgram() *ast.Program {
 	}
 }
 
-func (p *parser) parseAttrs() ([]ast.Attr, bool, diag.Span) {
+func (p *parser) parseAttrs() ([]ast.Attr, bool, bool, diag.Span) {
 	var attrs []ast.Attr
 	noHeap := false
+	isTest := false
 	var attrSpan diag.Span
 	for p.cur().Kind == lexer.At {
 		atTok := p.advance() // consume '@'
-		nameTok, ok := p.expect(lexer.Ident, "E1102", "expected attribute name after '@'", "write attributes as '@no_heap'")
+		nameTok, ok := p.expect(lexer.Ident, "E1102", "expected attribute name after '@'", "write attributes as '@no_heap' or '@test'")
 		if !ok {
 			p.skipSemis()
 			continue
@@ -307,7 +387,8 @@ func (p *parser) parseAttrs() ([]ast.Attr, bool, diag.Span) {
 			Name: nameTok.Lexeme,
 			Span: sp,
 		})
-		if nameTok.Lexeme == "no_heap" {
+		switch nameTok.Lexeme {
+		case "no_heap":
 			if noHeap {
 				p.error(
 					sp,
@@ -319,10 +400,24 @@ func (p *parser) parseAttrs() ([]ast.Attr, bool, diag.Span) {
 				noHeap = true
 				attrSpan = sp
 			}
+		case "test":
+			if isTest {
+				p.error(
+					sp,
+					"E2020",
+					"duplicate '@test' attribute",
+					"remove the redundant '@test' attribute",
+				)
+			} else {
+				isTest = true
+				if attrSpan.Line == 0 {
+					attrSpan = sp
+				}
+			}
 		}
 		p.skipSemis()
 	}
-	return attrs, noHeap, attrSpan
+	return attrs, noHeap, isTest, attrSpan
 }
 
 func (p *parser) parseStructDecl() *ast.StructDecl {
@@ -661,6 +756,15 @@ func (p *parser) parseTypeExpr() ast.TypeExpr {
 				Ok:   okType,
 				Err:  errType,
 				Span: mergeSpan(tok.Span, endSpan),
+			}
+		}
+		if p.cur().Kind == lexer.Dot && p.peek(1).Kind == lexer.Ident {
+			p.advance() // consume '.'
+			nameTok := p.advance()
+			return &ast.NamedType{
+				Module: tok.Lexeme,
+				Name:   nameTok.Lexeme,
+				Span:   mergeSpan(tok.Span, nameTok.Span),
 			}
 		}
 		return &ast.NamedType{
@@ -1250,6 +1354,14 @@ func (p *parser) parsePrimary(stopAtRange bool, allowStructLit bool) ast.Expr {
 		if tok.Lexeme == "List" && p.cur().Kind == lexer.Lt {
 			return p.parseListNewExpr(tok)
 		}
+		if allowStructLit && p.cur().Kind == lexer.Dot && p.peek(1).Kind == lexer.Ident && p.peek(2).Kind == lexer.LBrace {
+			p.advance() // consume '.'
+			typeTok := p.advance()
+			sl := p.parseStructLit(typeTok)
+			sl.Module = tok.Lexeme
+			sl.Span = mergeSpan(tok.Span, sl.Span)
+			return sl
+		}
 		if allowStructLit && p.cur().Kind == lexer.LBrace {
 			return p.parseStructLit(tok)
 		}
@@ -1696,24 +1808,38 @@ func (p *parser) parseMatchPattern() (ast.MatchPattern, bool) {
 			}, true
 		}
 		if p.peek(1).Kind == lexer.Dot {
-			p.advance() // consume enum name
+			p.advance() // consume first ident (enum name or module alias)
 			p.advance() // consume '.'
-			varTok, ok := p.expect(lexer.Ident, "E1102", "expected variant name after '.' in match pattern", "write enum patterns as 'Enum.Variant' or 'Enum.Variant(v)'")
+			secondTok, ok := p.expect(lexer.Ident, "E1102", "expected variant or enum name after '.' in match pattern", "write enum patterns as 'Enum.Variant', 'Enum.Variant(v)', or 'mod.Enum.Variant'")
 			if !ok {
 				return ast.MatchPattern{}, false
+			}
+			modName := ""
+			enumName := tok.Lexeme
+			varTok := secondTok
+			if p.cur().Kind == lexer.Dot {
+				p.advance() // consume second '.'
+				vTok, vok := p.expect(lexer.Ident, "E1102", "expected variant name after '.' in match pattern", "write qualified enum patterns as 'mod.Enum.Variant' or 'mod.Enum.Variant(v)'")
+				if !vok {
+					return ast.MatchPattern{}, false
+				}
+				modName = tok.Lexeme
+				enumName = secondTok.Lexeme
+				varTok = vTok
 			}
 			binding := ""
 			endSpan := varTok.Span
 			if p.cur().Kind == lexer.LParen {
 				var bindOK bool
-				binding, endSpan, bindOK = p.parsePatternBinding(tok.Lexeme + "." + varTok.Lexeme)
+				binding, endSpan, bindOK = p.parsePatternBinding(enumName + "." + varTok.Lexeme)
 				if !bindOK {
 					return ast.MatchPattern{}, false
 				}
 			}
 			return ast.MatchPattern{
 				Kind:     ast.PatternEnumVariant,
-				EnumName: tok.Lexeme,
+				Module:   modName,
+				EnumName: enumName,
 				Variant:  varTok.Lexeme,
 				Binding:  binding,
 				Span:     mergeSpan(tok.Span, endSpan),

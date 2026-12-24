@@ -82,6 +82,8 @@ const (
 	Match
 	Take
 	Arena
+	Import
+	Pub
 	Underscore
 )
 
@@ -148,6 +150,8 @@ var kindNames = [...]string{
 	Match:      "match",
 	Take:       "take",
 	Arena:      "arena",
+	Import:     "import",
+	Pub:        "pub",
 	Underscore: "_",
 }
 
@@ -201,6 +205,8 @@ var keywords = map[string]Kind{
 	"match":    Match,
 	"take":     Take,
 	"arena":    Arena,
+	"import":   Import,
+	"pub":      Pub,
 }
 
 func lookupIdent(ident string) Kind {

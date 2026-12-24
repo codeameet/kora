@@ -1175,4 +1175,88 @@ func TestE2E(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("v05_project_manifest", func(t *testing.T) {
+		projDir := filepath.Join("examples", "project_v05")
+		runInDir := func(args ...string) (string, string, int) {
+			cmd := exec.Command(koraBin, args...)
+			cmd.Dir = projDir
+			var outBuf, errBuf bytes.Buffer
+			cmd.Stdout = &outBuf
+			cmd.Stderr = &errBuf
+			err := cmd.Run()
+			code := 0
+			if err != nil {
+				var exitErr *exec.ExitError
+				if errors.As(err, &exitErr) {
+					code = exitErr.ExitCode()
+				} else {
+					t.Fatalf("exec %v failed: %v", args, err)
+				}
+			}
+			return normalizeNewlines(outBuf.String()), errBuf.String(), code
+		}
+
+		// Zero-arg check, run, and test driven by kora.toml.
+		if _, stderr, code := runInDir("check"); code != 0 {
+			t.Fatalf("kora check (manifest) failed (code=%d): %s", code, stderr)
+		}
+		stdout, stderr, code := runInDir("run")
+		if code != 0 {
+			t.Fatalf("kora run (manifest) failed (code=%d): %s", code, stderr)
+		}
+		if stdout != "4\n6\n25\n" {
+			t.Fatalf("kora run (manifest) stdout = %q, want %q", stdout, "4\n6\n25\n")
+		}
+		testOut, testErr, testCode := runInDir("test", "--format=json")
+		if testCode != 0 {
+			t.Fatalf("kora test --format=json failed (code=%d): stdout=%s stderr=%s", testCode, testOut, testErr)
+		}
+		var results []struct {
+			Name   string `json:"name"`
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal([]byte(testOut), &results); err != nil {
+			t.Fatalf("invalid test JSON: %v\n%s", err, testOut)
+		}
+		if len(results) != 2 || results[0].Status != "PASS" || results[1].Status != "PASS" {
+			t.Fatalf("unexpected test results: %+v", results)
+		}
+	})
+
+	t.Run("v05_fmt_check_and_write", func(t *testing.T) {
+		dir := t.TempDir()
+		f := filepath.Join(dir, "messy.kora")
+		if err := os.WriteFile(f, []byte("fn   main(){\nlet x:i64=1\nprintln(x)\n}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, code, err := runCmd(koraBin, "fmt", "--check", f); err != nil || code != 1 {
+			t.Fatalf("expected fmt --check to fail on messy file (code=%d, err=%v)", code, err)
+		}
+		if _, stderr, code, err := runCmd(koraBin, "fmt", "-w", f); err != nil || code != 0 {
+			t.Fatalf("fmt -w failed (code=%d, err=%v): %s", code, err, stderr)
+		}
+		if _, stderr, code, err := runCmd(koraBin, "fmt", "--check", f); err != nil || code != 0 {
+			t.Fatalf("expected fmt --check to pass after -w (code=%d, err=%v): %s", code, err, stderr)
+		}
+	})
+
+	t.Run("v05_test_runner_failure", func(t *testing.T) {
+		dir := t.TempDir()
+		f := filepath.Join(dir, "fail_test.kora")
+		src := "@test\nfn test_pass() {\n    assert_eq(2 + 2, 4)\n}\n\n@test\nfn test_fail() {\n    assert_eq(2 + 2, 5)\n}\n"
+		if err := os.WriteFile(f, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code, err := runCmd(koraBin, "test", f)
+		if err != nil {
+			t.Fatalf("exec error: %v", err)
+		}
+		if code != 1 {
+			t.Fatalf("expected exit 1 on failing test, got %d; stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "PASS") || !strings.Contains(stdout, "FAIL") || !strings.Contains(stdout, "1 passed, 1 failed") {
+			t.Fatalf("unexpected kora test output:\n%s", stdout)
+		}
+	})
 }

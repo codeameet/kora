@@ -159,6 +159,7 @@ const (
 	OpSaturatingMul
 	OpMmioRead
 	OpMmioWrite
+	OpAssert
 )
 
 var opNames = [...]string{
@@ -229,6 +230,7 @@ var opNames = [...]string{
 	OpSaturatingMul:  "saturating_mul",
 	OpMmioRead:       "mmio_read",
 	OpMmioWrite:      "mmio_write",
+	OpAssert:         "assert",
 }
 
 // String returns a human-readable name for the IR op.

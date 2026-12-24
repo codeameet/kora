@@ -3,6 +3,7 @@ package ir
 import (
 	"fmt"
 	"math"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -2222,6 +2223,39 @@ func (l *lowerer) lowerCallValue(out *Block, e *ast.CallExpr) (Value, []TempID) 
 			SrcType: widthType,
 			Left:    addrT,
 			Right:   valT,
+		}, nil
+
+	case "assert":
+		condT := l.lowerExpr(out, e.Args[0])
+		msg := fmt.Sprintf("assertion failed at %s:%d:%d", filepath.Base(e.Span.File), e.Span.Line, e.Span.Col)
+		return Value{
+			Op:     OpAssert,
+			Type:   types.TypeVoid,
+			Left:   condT,
+			StrVal: msg,
+		}, nil
+
+	case "assert_eq":
+		lt := l.lowerExpr(out, e.Args[0])
+		rt := l.lowerExpr(out, e.Args[1])
+		eqVal := Value{
+			Op:    OpEq,
+			Type:  types.TypeBool,
+			Left:  lt,
+			Right: rt,
+		}
+		eqT := l.newTemp(types.TypeBool)
+		out.Stmts = append(out.Stmts, &AssignStmt{
+			Target: eqT,
+			Value:  eqVal,
+			Span:   e.Span,
+		})
+		msg := fmt.Sprintf("assert_eq failed at %s:%d:%d", filepath.Base(e.Span.File), e.Span.Line, e.Span.Col)
+		return Value{
+			Op:     OpAssert,
+			Type:   types.TypeVoid,
+			Left:   eqT,
+			StrVal: msg,
 		}, nil
 	}
 

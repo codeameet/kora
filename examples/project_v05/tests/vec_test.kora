@@ -1,0 +1,16 @@
+import "../src/math/vec" as v
+
+@test
+fn test_vec_add() {
+    let a = v.Vec2 { x: 3, y: 4 }
+    let b = v.Vec2 { x: 1, y: 2 }
+    let c = v.add(a, b)
+    assert_eq(c.x, 4)
+    assert_eq(c.y, 6)
+}
+
+@test
+fn test_vec_norm_sq() {
+    let a = v.Vec2 { x: 3, y: 4 }
+    assert(v.norm_sq(a) == 25)
+}

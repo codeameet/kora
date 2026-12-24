@@ -39,6 +39,7 @@ type FuncSig struct {
 // CheckOptions configures optional semantic checking behavior.
 type CheckOptions struct {
 	Freestanding bool
+	TestMode     bool
 }
 
 // Info holds resolved type information produced by Check / CheckWithOptions.
@@ -59,6 +60,7 @@ type Info struct {
 	MatchArmValues   map[*ast.MatchExpr]bool
 	UsesAlloc        bool
 	Freestanding     bool
+	TestMode         bool
 }
 
 type binding struct {
@@ -167,6 +169,7 @@ func CheckWithOptions(prog *ast.Program, diags *diag.Bag, opts CheckOptions) *In
 		ArenaOrigins:     make(map[ast.Expr]*ast.ArenaStmt),
 		MatchArmValues:   make(map[*ast.MatchExpr]bool),
 		Freestanding:     opts.Freestanding,
+		TestMode:         opts.TestMode,
 	}
 	if prog == nil {
 		return info
@@ -224,7 +227,8 @@ func isReservedFuncName(name string) bool {
 		"saturating_add", "saturating_sub", "saturating_mul",
 		"mmio_read_u8", "mmio_write_u8",
 		"mmio_read_u16", "mmio_write_u16",
-		"mmio_read_u32", "mmio_write_u32":
+		"mmio_read_u32", "mmio_write_u32",
+		"assert", "assert_eq":
 		return true
 	default:
 		return false
@@ -691,15 +695,15 @@ func (c *checker) parsePositiveLen(raw string, span diag.Span, what string) (int
 
 func (c *checker) checkAttrs(attrs []ast.Attr, declName string) {
 	for _, attr := range attrs {
-		if attr.Name != "no_heap" {
+		if attr.Name != "no_heap" && attr.Name != "test" {
 			c.error(
 				attr.Span,
 				"E2020",
 				fmt.Sprintf("unknown attribute '@%s' on '%s'", attr.Name, declName),
-				"only '@no_heap' is supported in v0.4",
+				"only '@no_heap' and '@test' are supported",
 			)
 		}
-		// Duplicate '@no_heap' is already reported by the parser with E2020.
+		// Duplicate '@no_heap' / '@test' is already reported by the parser with E2020.
 	}
 }
 
@@ -710,6 +714,24 @@ func (c *checker) collectFuncs(prog *ast.Program) []funcEntry {
 			continue
 		}
 		c.checkAttrs(fn.Attrs, fn.Name)
+		if fn.IsTest {
+			if len(fn.Params) != 0 {
+				c.error(
+					fn.Span,
+					"E2020",
+					fmt.Sprintf("@test function '%s' must take no parameters", fn.Name),
+					"remove all parameters from the '@test' function",
+				)
+			}
+			if fn.ReturnType != nil {
+				c.error(
+					fn.ReturnType.NodeSpan(),
+					"E2020",
+					fmt.Sprintf("@test function '%s' must have void return type", fn.Name),
+					"remove the return type from the '@test' function",
+				)
+			}
+		}
 		if isReservedFuncName(fn.Name) {
 			c.error(
 				fn.Span,
@@ -3190,6 +3212,94 @@ func (c *checker) checkV04BuiltinCall(e *ast.CallExpr, expected *types.Type) (*t
 			return types.TypeUnknown, true
 		}
 		return at, true
+
+	case "assert":
+		if !c.info.TestMode {
+			c.error(
+				e.Span,
+				"E2020",
+				"'assert' is only available in 'kora test' mode",
+				"move assertions into a '@test' function and run with 'kora test'",
+			)
+		}
+		if len(e.Args) != 1 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(
+				e.Span,
+				"E2010",
+				fmt.Sprintf("builtin 'assert' expects 1 argument, got %d", len(e.Args)),
+				"call 'assert(cond)' with a 'bool' expression",
+			)
+			return types.TypeVoid, true
+		}
+		condType := c.checkExpr(e.Args[0], types.TypeBool)
+		if condType.Kind != types.Unknown && condType.Kind != types.Bool {
+			c.error(
+				e.Args[0].NodeSpan(),
+				"E2004",
+				fmt.Sprintf("argument 1 of 'assert': expected 'bool', got '%s'", condType.String()),
+				expectedMismatchSuggestion(types.TypeBool, condType),
+			)
+		}
+		return types.TypeVoid, true
+
+	case "assert_eq":
+		if !c.info.TestMode {
+			c.error(
+				e.Span,
+				"E2020",
+				"'assert_eq' is only available in 'kora test' mode",
+				"move assertions into a '@test' function and run with 'kora test'",
+			)
+		}
+		if len(e.Args) != 2 {
+			for _, arg := range e.Args {
+				c.checkExpr(arg, nil)
+			}
+			c.error(
+				e.Span,
+				"E2010",
+				fmt.Sprintf("builtin 'assert_eq' expects 2 arguments, got %d", len(e.Args)),
+				"call 'assert_eq(actual, expected)' with two matching values",
+			)
+			return types.TypeVoid, true
+		}
+		var lt, rt *types.Type
+		if isUnsuffixedNumLit(e.Args[0]) && !isUnsuffixedNumLit(e.Args[1]) {
+			rt = c.checkExpr(e.Args[1], nil)
+			var lexp *types.Type
+			if rt.IsNumeric() {
+				lexp = rt
+			}
+			lt = c.checkExpr(e.Args[0], lexp)
+		} else {
+			lt = c.checkExpr(e.Args[0], nil)
+			var rexp *types.Type
+			if lt.IsNumeric() {
+				rexp = lt
+			}
+			rt = c.checkExpr(e.Args[1], rexp)
+		}
+		if lt.Kind != types.Unknown && rt.Kind != types.Unknown {
+			if !lt.Equal(rt) {
+				c.error(
+					e.Span,
+					"E2004",
+					fmt.Sprintf("mismatched argument types for 'assert_eq': '%s' and '%s'", lt.String(), rt.String()),
+					"pass two values of the same type to 'assert_eq'",
+				)
+			} else if !c.info.Registry.IsEqualityComparable(lt) {
+				c.error(
+					e.Span,
+					"E2004",
+					fmt.Sprintf("type '%s' cannot be compared with 'assert_eq'", lt.String()),
+					"compare primitive, str, or equality-comparable struct/enum values",
+				)
+			}
+		}
+		return types.TypeVoid, true
 
 	case "mmio_read_u8", "mmio_read_u16", "mmio_read_u32":
 		var retType *types.Type
