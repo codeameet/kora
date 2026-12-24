@@ -249,6 +249,22 @@ func (l *lexer) scanNumber() {
 		l.pos++
 		l.col++
 	}
+	if l.pos < len(l.src) && l.src[l.pos] == '_' {
+		for l.pos < len(l.src) && (isDigit(l.src[l.pos]) || l.src[l.pos] == '_') {
+			l.pos++
+			l.col++
+		}
+		lexeme := l.src[startOffset:l.pos]
+		span := l.makeSpan(startLine, startCol, startOffset, l.pos)
+		l.addError(
+			span,
+			"E1005",
+			fmt.Sprintf("invalid underscore separator in integer literal %q", lexeme),
+			"place single '_' separators only between digits",
+		)
+		l.emitWithSuffix(Int, lexeme, "", span)
+		return
+	}
 
 	kind := Int
 
@@ -346,7 +362,7 @@ func (l *lexer) scanPrefixedInt(startLine, startCol, startOffset, base int) {
 	}
 
 	badDigits := false
-	if base == 2 && l.pos < len(l.src) && isDigit(l.src[l.pos]) {
+	if l.pos < len(l.src) && ((base == 2 && isDigit(l.src[l.pos])) || l.src[l.pos] == '_') {
 		badDigits = true
 		for l.pos < len(l.src) && (isDigit(l.src[l.pos]) || l.src[l.pos] == '_') {
 			l.pos++

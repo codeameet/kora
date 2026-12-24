@@ -561,3 +561,17 @@ func TestLexerV04IntBasesAndUnderscores(t *testing.T) {
 		})
 	}
 }
+
+func TestLexerMalformedUnderscoreSeparators(t *testing.T) {
+	for _, src := range []string{"0b10_2", "1_", "1__000", "0xFF_"} {
+		var diags diag.Bag
+		_ = Tokenize("test.kora", src, &diags)
+		if !diags.HasErrors() {
+			t.Errorf("expected E1005 error for %q, got none", src)
+			continue
+		}
+		if diags.All()[0].Code != "E1005" {
+			t.Errorf("expected E1005 for %q, got %s", src, diags.All()[0].Code)
+		}
+	}
+}
