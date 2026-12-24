@@ -1401,4 +1401,18 @@ func TestE2E(t *testing.T) {
 			t.Fatalf("stdout mismatch:\ngot:\n%q\nwant:\n%q", got, want)
 		}
 	})
+
+	t.Run("v12_mlp_activations", func(t *testing.T) {
+		stdout, stderr, code, err := runCmd(koraBin, "run", filepath.Join("examples", "mlp_v12.kora"))
+		if err != nil {
+			t.Fatalf("exec error: %v", err)
+		}
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d; stderr:\n%s", code, stderr)
+		}
+		want := "0\ntrue\n0.5\n0\n"
+		if got := normalizeNewlines(stdout); got != want {
+			t.Fatalf("stdout mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+		}
+	})
 }

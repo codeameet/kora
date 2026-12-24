@@ -2016,6 +2016,15 @@ func (e *emitter) emitValue(v ir.Value) {
 	case ir.OpTensorRelu:
 		fmt.Fprintf(e.b, "%s_relu(%s)", tensorHelperPrefix(v.Type), e.tempAddrExpr(v.Left))
 
+	case ir.OpTensorSigmoid:
+		fmt.Fprintf(e.b, "%s_sigmoid(%s)", tensorHelperPrefix(v.Type), e.tempAddrExpr(v.Left))
+
+	case ir.OpTensorTanh:
+		fmt.Fprintf(e.b, "%s_tanh(%s)", tensorHelperPrefix(v.Type), e.tempAddrExpr(v.Left))
+
+	case ir.OpTensorSoftmax:
+		fmt.Fprintf(e.b, "%s_softmax(%s)", tensorHelperPrefix(v.Type), e.tempAddrExpr(v.Left))
+
 	case ir.OpTensorSum:
 		lt := e.tempTypes[v.Left]
 		fmt.Fprintf(e.b, "%s_sum(%s)", tensorHelperPrefix(lt), e.tempAddrExpr(v.Left))

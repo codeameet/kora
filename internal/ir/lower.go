@@ -2392,11 +2392,17 @@ func (l *lowerer) lowerCallValue(out *Block, e *ast.CallExpr) (Value, []TempID) 
 			Right: bt,
 		}, nil
 
-	case "tensor_transpose", "tensor_relu", "tensor_sum", "tensor_argmax":
+	case "tensor_transpose", "tensor_relu", "tensor_sigmoid", "tensor_tanh", "tensor_softmax", "tensor_sum", "tensor_argmax":
 		op := OpTensorTranspose
 		switch e.Callee {
 		case "tensor_relu":
 			op = OpTensorRelu
+		case "tensor_sigmoid":
+			op = OpTensorSigmoid
+		case "tensor_tanh":
+			op = OpTensorTanh
+		case "tensor_softmax":
+			op = OpTensorSoftmax
 		case "tensor_sum":
 			op = OpTensorSum
 		case "tensor_argmax":

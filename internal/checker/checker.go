@@ -239,6 +239,7 @@ func isReservedFuncName(name string) bool {
 		"tensor_get", "tensor_set", "tensor_fill",
 		"tensor_add", "tensor_sub", "tensor_mul", "tensor_scale",
 		"tensor_dot", "tensor_matmul", "tensor_transpose", "tensor_relu",
+		"tensor_sigmoid", "tensor_tanh", "tensor_softmax",
 		"tensor_sum", "tensor_argmax",
 		"join":
 		return true
@@ -3158,6 +3159,7 @@ func (c *checker) checkV03BuiltinCall(e *ast.CallExpr) (*types.Type, bool) {
 		"map_set", "map_get", "map_has", "map_remove", "clear_map",
 		"tensor_add", "tensor_sub", "tensor_mul", "tensor_scale",
 		"tensor_matmul", "tensor_transpose", "tensor_relu",
+		"tensor_sigmoid", "tensor_tanh", "tensor_softmax",
 		"join",
 		"Arena", "arena_reset", "arena_used", "arena_cap":
 		if c.inNoHeap() {
@@ -3668,7 +3670,10 @@ func (c *checker) checkV03BuiltinCall(e *ast.CallExpr) (*types.Type, bool) {
 		}
 		return aType.Elem, true
 
-	case "tensor_transpose", "tensor_relu":
+	case "tensor_transpose", "tensor_relu", "tensor_sigmoid", "tensor_tanh", "tensor_softmax":
+		if e.Callee != "tensor_transpose" && e.Callee != "tensor_relu" && c.info.Freestanding {
+			c.error(e.Span, "E2020", fmt.Sprintf("builtin '%s' is not available in freestanding mode", e.Callee), "use 'tensor_relu' in freestanding builds")
+		}
 		c.info.UsesAlloc = true
 		if len(e.Args) != 1 {
 			for _, arg := range e.Args {
@@ -3683,6 +3688,9 @@ func (c *checker) checkV03BuiltinCall(e *ast.CallExpr) (*types.Type, bool) {
 				c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of '%s': expected 'Tensor<T>', got '%s'", e.Callee, aType.String()), "pass a 'Tensor<T>'")
 			}
 			return types.TypeUnknown, true
+		}
+		if (e.Callee == "tensor_sigmoid" || e.Callee == "tensor_tanh" || e.Callee == "tensor_softmax") && !aType.Elem.IsFloat() {
+			c.error(e.Args[0].NodeSpan(), "E2004", fmt.Sprintf("argument 1 of '%s': expected floating-point Tensor<f32|f64>, got '%s'", e.Callee, aType.String()), "use Tensor<f64> or Tensor<f32>")
 		}
 		return aType, true
 

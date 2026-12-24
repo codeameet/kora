@@ -185,6 +185,9 @@ const (
 	OpTensorMatmul
 	OpTensorTranspose
 	OpTensorRelu
+	OpTensorSigmoid
+	OpTensorTanh
+	OpTensorSoftmax
 	OpTensorSum
 	OpTensorArgmax
 	OpStdlib
@@ -286,6 +289,9 @@ var opNames = [...]string{
 	OpTensorMatmul:    "tensor_matmul",
 	OpTensorTranspose: "tensor_transpose",
 	OpTensorRelu:      "tensor_relu",
+	OpTensorSigmoid:   "tensor_sigmoid",
+	OpTensorTanh:      "tensor_tanh",
+	OpTensorSoftmax:   "tensor_softmax",
 	OpTensorSum:       "tensor_sum",
 	OpTensorArgmax:    "tensor_argmax",
 	OpStdlib:          "stdlib",
