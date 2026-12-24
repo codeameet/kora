@@ -1,0 +1,3 @@
+[package]
+name = "drone_autopilot"
+entry = "src/main.kora"

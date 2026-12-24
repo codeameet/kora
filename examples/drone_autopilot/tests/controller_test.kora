@@ -1,0 +1,26 @@
+fn clamp_test_val(x: f64, lo: f64, hi: f64) -> f64
+    requires lo <= hi
+    ensures result >= lo and result <= hi
+{
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+@test
+fn test_clamp_bounds() {
+    assert(clamp_test_val(15.0, 0.0, 10.0) == 10.0)
+    assert(clamp_test_val(-2.0, 0.0, 10.0) == 0.0)
+    assert(clamp_test_val(4.5, 0.0, 10.0) == 4.5)
+}
+
+@test
+fn test_tensor_policy() {
+    let mut w = Tensor<f64>(1, 2)
+    let mut x = Tensor<f64>(1, 2)
+    tensor_set(w, 0, 0, 0.5)
+    tensor_set(w, 0, 1, -0.5)
+    tensor_set(x, 0, 0, 4.0)
+    tensor_set(x, 0, 1, 2.0)
+    assert(tensor_dot(w, x) == 1.0)
+}

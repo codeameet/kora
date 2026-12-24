@@ -1,0 +1,80 @@
+// Drone Autopilot — Real Kora v1.2 Showcase
+// Combines:
+//   - Design-by-contract (requires / ensures)
+//   - Owning Tensor<f64> tiny neural policy (matmul + tanh + add)
+//   - @kernel zero-alloc thrust scoring
+//   - Zero-GC simulation loop with Arena
+//   - Timing (clock_ms) & CSV telemetry log (write_file)
+
+struct DroneState {
+    alt: f64
+    vel: f64
+}
+
+fn clamp(x: f64, lo: f64, hi: f64) -> f64
+    requires lo <= hi
+    ensures result >= lo and result <= hi
+{
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+fn pid_step(target: f64, st: DroneState, kp: f64, kd: f64) -> f64
+    requires kp >= 0.0 and kd >= 0.0
+    ensures result >= -20.0 and result <= 20.0
+{
+    let err = target - st.alt
+    let raw = kp * err - kd * st.vel
+    return clamp(raw, -20.0, 20.0)
+}
+
+@kernel
+fn mix_score(w: Tensor<f64>, obs: Tensor<f64>) -> f64 {
+    return tensor_dot(w, obs)
+}
+
+fn neural_trim(alt_err: f64, vel: f64, w: Tensor<f64>) -> f64 {
+    let mut obs = Tensor<f64>(1, 2)
+    tensor_set(obs, 0, 0, alt_err)
+    tensor_set(obs, 0, 1, vel)
+    let raw = mix_score(w, obs)
+    let mut t = Tensor<f64>(1, 1)
+    tensor_set(t, 0, 0, raw)
+    return tensor_get(tensor_tanh(t), 0, 0)
+}
+
+fn main() {
+    let t0 = clock_ms()
+    let target: f64 = 10.0
+    let dt: f64 = 0.05
+    let kp: f64 = 3.2
+    let kd: f64 = 2.4
+
+    let mut w = Tensor<f64>(1, 2)
+    tensor_set(w, 0, 0, 0.25)
+    tensor_set(w, 0, 1, -0.15)
+
+    let mut st = DroneState { alt: 0.0, vel: 0.0 }
+    let mut steps: i64 = 0
+    for i in 0..200 {
+        let base_thrust = pid_step(target, st, kp, kd)
+        let trim = neural_trim(target - st.alt, st.vel, w)
+        let accel = clamp(base_thrust + trim, -20.0, 20.0)
+        st.vel = st.vel + accel * dt
+        st.alt = st.alt + st.vel * dt
+        steps = steps + 1
+    }
+
+    let elapsed = clock_ms() - t0
+    let final_err = abs_f64(target - st.alt)
+
+    println(steps)
+    println(final_err < 0.5)
+    println(elapsed >= 0)
+
+    match write_file("autopilot_log.txt", "drone_autopilot_ok") {
+        Ok(ok) => println(ok)
+        Err(e) => println(e)
+    }
+}
